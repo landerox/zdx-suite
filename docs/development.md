@@ -320,14 +320,14 @@ timing) follows [`output-spec.md`](output-spec.md). Child-process output is UI:
 it is captured or streamed to stderr and MUST NOT reach stdout unless the
 command documents it as data.
 
-Machine-readable command output uses one convention: only a read-only command
-MAY accept `--json`, and it then prints exactly one compact, single-line
-document built by `jq` (data enters as arguments or raw input, never as
-program text) whose first key is `"schema": "zdx.<command>.v<N>"`, never
-opens `fzf` or prompts, and keeps the text mode's exit status. The flag is parsed with the others
-before any probe and belongs to the command's documented arguments, help, and
-completion. The complete rules are
-[JSON output](output-spec.md#json-output).
+Only read-only reports MAY accept `--json`. The documented exception is an
+explicit `ws-status --fetch --json`, which updates remote-tracking refs before
+reporting. Print one compact, single-line document built by `jq` from data
+arguments or raw input. Keep data out of the jq program text. The first key is
+`"schema": "zdx.<command>.v<N>"`. The mode preserves the text mode's status
+and runs without prompts or fzf. Parse the flag before any probe and include
+it in the command's documented arguments, help, and completion. See the
+[complete JSON rules](output-spec.md#json-output).
 
 Use `print -r --` or `printf` instead of portable-shell-oriented `echo -e`.
 Logging helpers MUST accept arbitrary text as data, not as format strings.
@@ -454,6 +454,13 @@ boundaries, dependency checks, integrity checks, or dry-run planning.
 Canonicalize deletion targets and prove they are descendants of the expected
 base. Protect `/`, `$HOME`, the suite root, the repository root, and an empty
 path explicitly. Avoid broad shared-directory globs such as `/tmp/*`.
+
+Developer `dev-clean-*` commands MAY use the ZDX suite root as the project
+scan base. The bounded plan covers only eligible artifact descendants.
+They refuse `/`, `$HOME` and its ancestors, and a cleanup root whose final
+path component is a symlink. See the
+[Developer cleanup safety model](dev-menu.md#safety-model-for-cleanup) for
+the discovery exclusions and identity checks before each removal.
 
 ### Privilege elevation
 

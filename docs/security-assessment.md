@@ -2503,9 +2503,9 @@ or a backdoor.
   regressions inject hostile values explicitly and mock the fixed
   unattended-upgrade program validator instead of depending on host packages.
 - The `DCO` workflow checks every pull-request commit for a `Signed-off-by`
-  trailer. Web commit sign-off is required, and squash merges combine the
-  pull-request title with the commit messages, so the trailers survive in the
-  squash commit on `main`. GitHub signs the squash commit it creates.
+  trailer. Web commit sign-off is required. For a squash merge, include the
+  owner's sign-off as a parseable trailer in the final commit message.
+  Verify the trailer and GitHub's signature on the resulting squash commit.
 - Gitleaks, Zizmor, Actionlint, Markdownlint, syntax checks, and repository
   hygiene hooks are pinned in repository configuration.
 - Fork pull-request workflows use read-oriented permissions in tracked workflow
@@ -3285,6 +3285,14 @@ update recovery additionally isolates independent backends, validates partial
 hook candidates, bounds dependency-span matching, and delegates the `.venv`
 rebuild to the Python suite. Live PyPI, github.com, and most external tools
 are mocked in tests.
+
+The ZDX suite root can serve as a project cleanup scan base. Only planned
+artifact descendants are removal candidates. Protected-data checks and
+root and target revalidation guard against deleting repositories or database
+files introduced after planning. The isolated cases in
+[`dev_cleanup_safety.bats`](../test/dev_cleanup_safety.bats) cover those
+refusals and a changed root.
+
 Host-only macOS and WSL behavior is verified through mocks, external tool
 transactions cannot be rolled back generically, and portable userspace
 identity checks cannot fully exclude a hostile same-EUID race.
@@ -3383,4 +3391,4 @@ Review and update this document whenever:
 For each change, record the threat, implemented control, tests, and remaining
 risk. Do not describe a planned control as already present.
 
-Last reviewed: 2026-11-23.
+Last reviewed: 2026-11-25.

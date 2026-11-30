@@ -14,15 +14,12 @@ the reference implementations. The VPN suite is the reference
 for [report sections](#report-sections) and
 [exact-target plans](#exact-target-plans).
 
-System, Developer, Python, VPN, File, Workspace, Git, and the dependency doctor
-print headings and key-value lines through the core services when available,
-with plain standalone fallbacks. Plugin listings use the shared table service.
-The remaining gaps are:
-
-- The master `zdx` menu prints its own `ℹ [info]` and `✘ [error]` message
-  forms instead of the glyphs below.
-
-The [adoption checklist](#adoption-checklist) lists what closing a gap needs.
+System, Developer, Python, VPN, File, Workspace, Git, Environment, and the
+dependency doctor use the core heading and key-value services when available,
+with their own standalone renderers.
+Plugin listings use the shared table service. The master `zdx` router still
+uses tagged messages such as `ℹ [info]` and `✘ [error]`. The
+[adoption checklist](#adoption-checklist) covers this remaining difference.
 
 ## Streams
 
@@ -286,6 +283,13 @@ Package-manager transactions (APT, Homebrew, Snap, native backends) stream
 their output live and are not captured. Interactive children are never
 captured.
 
+Without the corresponding core capture service, the System standalone
+logger streams both child streams to stderr, even on success and without
+verbose mode. The fallback stream is unbounded, unescaped, and unredacted.
+`SYS_COMMAND_CAPTURE_MAX_BYTES` applies to captured output. The fallback
+closes stdin and preserves the child status. See the
+[System logging contract](sys-menu.md#updates).
+
 ## Durations
 
 `_zdx_format_duration <seconds>` is the only display format:
@@ -354,8 +358,9 @@ Owners adopt this capability per workflow. Keep timing at the actual action
 owner and use one existing timed route or one explicit timer for an untimed
 callback; do not wrap an already timed route in another timer. The helper is
 outside the closed 19-service [plugin API v1](plugins.md#plugin-api-v1).
-Core support does not establish adoption by Workspace, Developer, or every
-existing owner.
+Workspace uses this context for Git identity configuration during
+[`ws-clone`](ws-menu.md#ws-clone). Other owners adopt it per workflow in their
+suite contracts.
 
 ## Verbosity
 
@@ -376,9 +381,10 @@ A read-only command can print its result as one JSON document for scripts
 and other tools. Human output keeps every rule above; these rules govern
 `--json`:
 
-- Only read-only commands accept `--json`. With `--json` a command never
-  opens fzf and never prompts; when a required selection is missing it fails
-  as a usage error (status `2`).
+- Only read-only reports accept `--json`. The documented exception is
+  `ws-status --fetch --json`, which updates remote-tracking refs first.
+  JSON mode runs without fzf or prompts. A missing required selection is
+  a usage error (status `2`). See the [Workspace fetch contract](ws-menu.md#--fetch).
 - `stdout` carries exactly one JSON object followed by a newline and nothing
   else; no ANSI. Warnings and errors still go to `stderr`, and the timing
   line (the `_timed` footer) stays on `stderr`.
@@ -426,6 +432,8 @@ Clarifications that keep these rules mechanical:
   applicable document is `null`, not `"applicable": false`.
 - The reference implementation is `zdx status --json`
   (`zdx.status.v1`, documented in [`user-guide.md`](user-guide.md)).
+- [JSON contract coverage](testing.md#core-output-coverage) checks compact,
+  monochrome jq options and guarded publication for every shipped JSON mode.
 
 ## Service reference
 
