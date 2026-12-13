@@ -1,0 +1,44 @@
+#compdef zdx zdx-menu
+
+local -a zdx_suites
+zdx_suites=(
+  'dev:Project checks, updates, and cleanup'
+  'sys:System diagnostics, updates, and cleanup'
+  'help:Show wrapper help'
+  'version:Show the installed version'
+)
+
+if [[ "$service" == "zdx-menu" ]]; then
+  _arguments '(-h --help)'{-h,--help}'[show wrapper help]'
+  return
+fi
+
+local context state state_descr line
+typeset -A opt_args
+_arguments -C \
+  '(- *)'{-h,--help}'[show wrapper help]' \
+  '(- *)'{-v,--version}'[show the installed version]' \
+  '1:ZDX suite:->suite' \
+  '*::suite arguments:->suite-arguments'
+
+case "$state" in
+  suite)
+    _describe -t zdx-suites 'ZDX suite' zdx_suites
+    ;;
+  suite-arguments)
+    local suite_name="${words[1]:-}"
+    local nested_menu=""
+    case "$suite_name" in
+      dev|sys)
+        nested_menu="${suite_name}-menu"
+        ;;
+      *) return ;;
+    esac
+
+    local completion_function="_${nested_menu}"
+    (( ${+functions[$completion_function]} )) || return
+    words[1]="$nested_menu"
+    service="$nested_menu"
+    "$completion_function"
+    ;;
+esac

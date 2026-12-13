@@ -1,0 +1,168 @@
+name: CD · Release
+run-name: >-
+  Release · ${{
+    github.event.inputs.tag
+    || github.event_name == 'workflow_dispatch' && 'manual dispatch'
+    || github.ref_name
+  }}
+
+on:
+    push:
+        tags:
+            - "[0-9]+.[0-9]+.[0-9]+"
+    workflow_dispatch:
+        inputs:
+            tag:
+                description: "Existing tag to release (e.g. 0.1.0)"
+                required: true
+
+permissions:
+    contents: read
+
+# Runs for one tag never overlap and a publication in progress is never
+# cancelled. A later run waits; GitHub keeps only the newest waiting run.
+concurrency:
+    group: ${{ github.workflow }}-${{ github.ref }}
+    cancel-in-progress: false
+
+jobs:
+    sign:
+        name: Attest and release
+        runs-on: ubuntu-latest
+        timeout-minutes: 10
+        permissions:
+            contents: write # create the release and upload its assets
+            id-token: write # request the Sigstore signing certificate
+            attestations: write # store the build provenance attestation
+        env:
+            TAG: ${{ github.ref_name }}
+        steps:
+            - name: Require a numeric version tag as the workflow ref
+              env:
+                  REQUESTED_TAG: ${{ inputs.tag }}
+              run: |
+                  set -euo pipefail
+                  [[ "$GITHUB_REF" == "refs/tags/$TAG" ]]
+                  [[ "$TAG" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+                  [[ "$GITHUB_EVENT_NAME" == push || "$REQUESTED_TAG" == "$TAG" ]]
+
+            - name: Checkout repository
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  fetch-depth: 0
+                  persist-credentials: false
+
+            - name: Verify release tag, commit, and main ancestry
+              id: verified
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  set -euo pipefail
+                  ref="refs/tags/$TAG"
+                  tag_oid=$(git rev-parse --verify "$ref^{tag}")
+                  commit=$(git rev-parse --verify "$ref^{commit}")
+                  git merge-base --is-ancestor "$commit" refs/remotes/origin/main
+                  [[ "$(git rev-parse HEAD)" == "$commit" ]]
+                  [[ "$(git rev-parse --verify "$GITHUB_SHA^{commit}")" == "$commit" ]]
+                  [[ "$(git for-each-ref --format='%(contents:subject)' "$ref")" == "$TAG" ]]
+                  body=$(git for-each-ref --format='%(contents:body)' "$ref")
+                  [[ -z "$body" ]]
+                  remote_oid=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)
+                  [[ "$remote_oid" == "$tag_oid" ]]
+                  gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag_oid" |
+                      jq -e --arg commit "$commit" --arg tag "$TAG" '
+                          .verification.verified == true and .tag == $tag and
+                          .object.type == "commit" and .object.sha == $commit' >/dev/null
+                  gh api "repos/$GITHUB_REPOSITORY/git/commits/$commit" |
+                      jq -e '.verification.verified == true' >/dev/null
+                  python3 -I - "$TAG" <<'PYTHON'
+                  import sys, tomllib
+                  with open("pyproject.toml", "rb") as stream:
+                      if tomllib.load(stream)["project"]["version"] != sys.argv[1]:
+                          sys.exit("The release tag differs from the project version.")
+                  PYTHON
+                  echo "tag_oid=$tag_oid" >> "$GITHUB_OUTPUT"
+
+            - name: Archive the verified commit
+              run: |
+                  set -euo pipefail
+                  mkdir -p dist
+                  version="$TAG"
+                  archive_name="zdx-${version}.tar.gz"
+                  archive="dist/${archive_name}"
+                  git archive \
+                      --format=tar.gz \
+                      --prefix="zdx-${version}/" \
+                      -o "${archive}" \
+                      HEAD
+                  (
+                      cd dist
+                      sha256sum "${archive_name}" > "${archive_name}.sha256"
+                      sha256sum --check "${archive_name}.sha256"
+                  )
+                  ls -la dist/
+
+            # A rerun verifies an existing release and changes nothing: no new
+            # attestation and no upload. Any other failure to read the release
+            # stops the run instead of being taken as absence.
+            - name: Verify an existing release
+              id: existing
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  set -euo pipefail
+                  archive="zdx-$TAG.tar.gz"
+                  notes="$RUNNER_TEMP/release-notes.md"
+                  : > "$notes"
+                  if ! view=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
+                          --json tagName,name,body,isDraft,isPrerelease,assets 2>"$RUNNER_TEMP/view.err"); then
+                      if [[ "$(<"$RUNNER_TEMP/view.err")" == "release not found" ]]; then
+                          echo "published=false" >> "$GITHUB_OUTPUT"
+                          exit 0
+                      fi
+                      cat "$RUNNER_TEMP/view.err" >&2
+                      exit 1
+                  fi
+                  jq -e --arg tag "$TAG" --arg archive "$archive" --rawfile notes "$notes" '
+                      .tagName == $tag and .name == $tag and .body == $notes
+                      and .isDraft == false and .isPrerelease == false
+                      and ([.assets[].name] | sort) == ([$archive, $archive + ".sha256"] | sort)
+                  ' <<<"$view" >/dev/null
+                  published="$RUNNER_TEMP/published"
+                  gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$published" \
+                      --pattern "$archive" --pattern "$archive.sha256"
+                  python3 -I .github/scripts/check-release-assets.py "$published/$archive" "dist/$archive"
+                  echo "published=true" >> "$GITHUB_OUTPUT"
+
+            - name: Verify the published build provenance
+              if: ${{ ! github.event.repository.private && steps.existing.outputs.published == 'true' }}
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  set -euo pipefail
+                  gh attestation verify "$RUNNER_TEMP/published/zdx-$TAG.tar.gz" --repo "$GITHUB_REPOSITORY" \
+                      --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+                      --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA"
+
+            - name: Generate build provenance attestation
+              if: ${{ ! github.event.repository.private && steps.existing.outputs.published == 'false' }}
+              uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+              with:
+                  subject-path: dist/zdx-*.tar.gz
+
+            - name: Publish the version and its assets
+              if: ${{ steps.existing.outputs.published == 'false' }}
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  EXPECTED_TAG_OID: ${{ steps.verified.outputs.tag_oid }}
+              run: |
+                  set -euo pipefail
+                  # --verify-tag checks existence. A moved tag must also stop publication.
+                  remote_oid=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)
+                  [[ -n "$EXPECTED_TAG_OID" && "$remote_oid" == "$EXPECTED_TAG_OID" ]] || {
+                      echo "::error::The release tag changed after verification."
+                      exit 1
+                  }
+                  gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+                      --title "$TAG" --notes-file "$RUNNER_TEMP/release-notes.md" \
+                      "dist/zdx-$TAG.tar.gz" "dist/zdx-$TAG.tar.gz.sha256"

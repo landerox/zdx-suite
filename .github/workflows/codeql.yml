@@ -1,0 +1,51 @@
+name: Security · CodeQL
+run-name: >-
+  CodeQL · ${{
+    github.event_name == 'pull_request' && github.event.pull_request.title
+    || github.event_name == 'workflow_dispatch' && 'manual dispatch'
+    || github.ref_name
+  }}
+
+on:
+    push:
+        branches:
+            - main
+    pull_request:
+        branches:
+            - main
+    schedule:
+        # Mondays 09:30 UTC (same as Scorecard).
+        - cron: "30 9 * * 1"
+    workflow_dispatch:
+
+# The job below requests the only scopes this workflow uses.
+permissions: {}
+
+concurrency:
+    group: ${{ github.workflow }}-${{ github.ref }}
+    cancel-in-progress: true
+
+jobs:
+    analyze:
+        name: CodeQL
+        runs-on: ubuntu-latest
+        timeout-minutes: 10
+        permissions:
+            actions: read # read this workflow run; needed only if the repository becomes private
+            contents: read
+            security-events: write # upload the analysis to code scanning
+
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+
+            - name: Initialize CodeQL
+              uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+              with:
+                  languages: python
+                  build-mode: none
+
+            - name: Perform CodeQL Analysis
+              uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6

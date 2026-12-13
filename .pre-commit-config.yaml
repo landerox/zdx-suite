@@ -1,0 +1,137 @@
+### .pre-commit-config.yaml
+# File hooks run before commits; the complete gate runs before pushes.
+# Install every configured hook type with `just pre-commit-install`.
+# Three commit hooks inspect only the staged change, which is empty in a
+# checkout. Their `manual` variants cover committed content and run in CI
+# with `pre-commit run --hook-stage manual --all-files`.
+
+minimum_pre_commit_version: "4.7.0"
+fail_fast: false
+default_install_hook_types: [pre-commit, commit-msg, pre-push]
+default_stages: [pre-commit]
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c # frozen: v6.0.0
+    hooks:
+      - id: trailing-whitespace
+        stages: [pre-commit]
+      - id: end-of-file-fixer
+        stages: [pre-commit]
+      - id: mixed-line-ending
+        args: [--fix=lf]
+        stages: [pre-commit]
+      - id: check-merge-conflict
+        stages: [pre-commit]
+      - id: check-merge-conflict
+        alias: check-merge-conflict-tree
+        name: check every file for merge conflict markers
+        args: [--assume-in-merge]
+        stages: [manual]
+      - id: check-added-large-files
+        args: [--maxkb=1024]
+        stages: [pre-commit]
+      - id: check-added-large-files
+        alias: check-large-files-tree
+        name: check every file against the size limit
+        args: [--maxkb=1024, --enforce-all]
+        stages: [manual]
+      - id: check-yaml
+        args: [--unsafe]
+        stages: [pre-commit]
+      - id: check-json
+        stages: [pre-commit]
+      - id: check-toml
+        stages: [pre-commit]
+      - id: check-symlinks
+        stages: [pre-commit]
+      - id: destroyed-symlinks
+        stages: [pre-commit]
+      - id: check-case-conflict
+        stages: [pre-commit]
+      - id: check-executables-have-shebangs
+        stages: [pre-commit]
+
+  - repo: https://github.com/compilerla/conventional-pre-commit
+    rev: 33b50eb042bee26eac0ee96ad84aa9c1b4dccdd8 # frozen: v4.5.0
+    hooks:
+      - id: conventional-pre-commit
+        stages: [commit-msg]
+        args:
+          - --force-scope
+          - --strict
+          - --scopes
+          - sys,dev,deps,init,docs,repo
+          - feat
+          - fix
+          - docs
+          - chore
+          - refactor
+          - test
+          - perf
+          - ci
+          - build
+          - revert
+
+  - repo: https://github.com/igorshubovych/markdownlint-cli
+    rev: bf6d1792b8bc7f6cc93f10cc27735a4cb0c38e47 # frozen: v0.50.1
+    hooks:
+      - id: markdownlint
+        args: [--fix, --config, .config/markdownlint.yaml]
+        stages: [pre-commit]
+
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: 83d9cd684c87d95d656c1458ef04895a7f1cbd8e # frozen: v8.30.1
+    hooks:
+      - id: gitleaks
+        stages: [pre-commit]
+      - id: gitleaks
+        alias: gitleaks-history
+        name: Detect hardcoded secrets in committed content
+        entry: gitleaks git --redact --no-banner --verbose
+        stages: [manual]
+
+  - repo: https://github.com/rhysd/actionlint
+    rev: 914e7df21a07ef503a81201c76d2b11c789d3fca # frozen: v1.7.12
+    hooks:
+      - id: actionlint
+        stages: [pre-commit]
+
+  - repo: https://github.com/zizmorcore/zizmor-pre-commit
+    rev: c7d31dc612dffdd4d3b2f2b88b9660d3ab057ee8 # frozen: v1.33.1
+    hooks:
+      - id: zizmor
+        stages: [pre-commit]
+
+  - repo: https://github.com/shellcheck-py/shellcheck-py
+    rev: a6564f5d57444e123433a5c9af733e3975c77229 # frozen: v0.11.0.1-1
+    hooks:
+      - id: shellcheck
+        files: \.(sh|bash)$
+        stages: [pre-commit]
+      - id: shellcheck
+        alias: bats-assertions
+        name: BATS assertion checks
+        entry: bash -c 'shellcheck -s bats --severity=error "$@" && shellcheck -s bats --include=SC2314,SC2315 "$@"' --
+        files: \.bats$
+        types: [file]
+        stages: [pre-commit]
+
+  - repo: local
+    hooks:
+      - id: zsh-syntax
+        name: zsh -n (parse check)
+        description: Parse-check Zsh sources, completions and the configuration template.
+        entry: zsh -fc 'for file in "$@"; do zsh -fn -- "$file" || exit $?; done' --
+        language: unsupported
+        files: '(\.zsh$|^completions/_[^/]+-menu$|^\.config/zdx/config\.zsh\.example$)'
+        require_serial: false
+        stages: [pre-commit]
+      - id: repository-quality-gates
+        name: just check (pre-push)
+        description: Run the same complete quality gate used by CI.
+        entry: just check
+        language: unsupported
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]

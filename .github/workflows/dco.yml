@@ -1,0 +1,40 @@
+name: PR · DCO Check
+run-name: >-
+  DCO Check · ${{ github.event.pull_request.title }}
+
+on:
+    pull_request:
+        types: [opened, synchronize, reopened, edited]
+        branches:
+            - main
+
+# The validator reads the event payload and the commit comparison, which
+# needs only repository contents.
+permissions:
+    contents: read
+
+concurrency:
+    group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+    cancel-in-progress: true
+
+jobs:
+    dco:
+        name: DCO
+        runs-on: ubuntu-latest
+        timeout-minutes: 5
+        steps:
+            - name: Check out the base revision for the validator
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  ref: ${{ github.event.pull_request.base.sha }}
+                  persist-credentials: false
+
+            - name: Verify signatures, commit subjects and DCO trailers
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  BASE_SHA: ${{ github.event.pull_request.base.sha }}
+                  HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+              run: |
+                  set -euo pipefail
+                  gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/compare/$BASE_SHA...$HEAD_SHA?per_page=100" |
+                      python3 -I .github/scripts/check-pr.py "$GITHUB_EVENT_PATH"

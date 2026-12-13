@@ -1,0 +1,60 @@
+name: CI · Quality Gates
+run-name: >-
+  Quality Gates · ${{
+    github.event_name == 'pull_request' && github.event.pull_request.title
+    || github.event_name == 'workflow_dispatch' && 'manual dispatch'
+    || github.ref_name
+  }}
+
+on:
+    push:
+        branches:
+            - main
+    pull_request:
+        branches:
+            - main
+    workflow_dispatch:
+    schedule:
+        # Daily at 08:00 UTC — catches CVEs published while the repo is idle.
+        - cron: "0 8 * * *"
+
+permissions:
+    contents: read
+
+concurrency:
+    group: ${{ github.workflow }}-${{ github.ref }}
+    cancel-in-progress: true
+
+jobs:
+    lint:
+        name: lint
+        runs-on: ubuntu-latest
+        timeout-minutes: 30
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+
+            - name: Install uv
+              uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+              with:
+                  version: "0.13.15"
+                  enable-cache: true
+
+            - name: Install local gate system dependencies
+              run: |
+                  sudo apt-get update
+                  sudo apt-get install -y bats fzf just parallel zsh
+
+            - name: Install dependencies
+              run: uv sync --locked
+
+            # The commit hooks for secrets, file size and conflict markers inspect
+            # the staged change, which is empty here. Their manual variants scan
+            # the fetched commit and every tracked file instead.
+            - name: Scan the committed content
+              run: uv run --locked pre-commit run --hook-stage manual --all-files
+
+            - name: Run local quality gate
+              run: just check
