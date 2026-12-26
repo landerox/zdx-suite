@@ -4,7 +4,7 @@ All notable changes to ZDX are recorded here, newest first. The `Unreleased` sec
 
 ## [Unreleased]
 
-## [0.1.1] — 2026-12-25
+## [0.1.1] — 2026-12-26
 
 ### Overview
 
