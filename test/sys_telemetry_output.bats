@@ -111,6 +111,19 @@ JSON
   done
 }
 
+@test "sys telemetry output: a comma-radix locale keeps a dot in the success rate" {
+  use_zsh_locale de_DE
+  local exit_code
+  for exit_code in 0 0 1; do
+    printf '{"suite":"sys","command":"c","duration_ms":1500,"exit_code":%s,"timestamp":"2026-07-11T12:00:00Z"}\n' "$exit_code"
+  done > "$HOME/.config/zdx/telemetry.json"
+  f508_save_input
+  f508_observe radix "$TEST_ZSH_LOCALE"'
+    sys-telemetry --dashboard'
+  f508_primary "$F508_ROOT/radix" 0
+  grep -Eq 'Success Rate: *66\.7%$' "$F508_ROOT/radix/stderr"
+}
+
 @test "sys telemetry output: milliseconds use core units rounding and day formatting" {
   local milliseconds expected row
   local -a rows=(

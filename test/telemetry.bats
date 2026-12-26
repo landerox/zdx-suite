@@ -158,6 +158,27 @@ teardown() {
   [[ "$output" == *"Telemetry clear completed: 1 log cleared."* ]]
 }
 
+@test "telemetry: viewing, previewing and clearing the log add no record" {
+  run run_zsh '
+    builtin cd -- "$HOME" || exit 80
+    export ZDX_TELEMETRY=1 ZDX_TELEMETRY_MAX_RECORDS=1
+    _timed sys:sys-health true || exit 90
+    local log="$HOME/.config/zdx/telemetry.json" option=""
+    zmodload -F zsh/stat b:zstat
+    local before="$(<"$log")" identity="$(zstat +inode "$log")"
+    for option in --dashboard "--clear --dry-run"; do
+      zdx sys sys-telemetry ${=option} > /dev/null 2>&1 || exit 91
+      [[ "$(<"$log")" == "$before" && "$(zstat +inode "$log")" == "$identity" ]] \
+        || exit 92
+    done
+    zdx sys sys-telemetry --clear --yes > /dev/null 2>&1 || exit 93
+    [[ -e "$log" && ! -s "$log" ]] || exit 94
+    _timed sys:sys-info true || exit 95
+    [[ "$(<"$log")" == *"\"command\": \"sys-info\""* ]]
+  '
+  [ "$status" -eq 0 ]
+}
+
 @test "telemetry: unknown timer labels cannot enter the footer or persisted records" {
   run run_zsh '
     builtin cd -- "$HOME" || exit 80
@@ -247,6 +268,26 @@ teardown() {
   [ "$output" = 1 ]
   [ -d "$HOME/.config/zdx/.telemetry.lock" ]
   [ ! -e "$HOME/.config/zdx/telemetry.json" ]
+}
+
+@test "telemetry: a child of an ALL_EXPORT shell gives its own warning" {
+  mkdir -p "$HOME/.config/zdx/.telemetry.lock"
+  chmod -- 700 "$HOME/.config" "$HOME/.config/zdx" "$HOME/.config/zdx/.telemetry.lock"
+  run run_zsh '
+    builtin cd -- "$HOME" || exit 80
+    setopt all_export
+    ZDX_TELEMETRY=1
+    _timed sys:sys-info true 2> "$HOME/parent.err"
+    zsh -f -c "
+      emulate -R zsh
+      source \"\$TEST_SUITE_ROOT/functions.zsh\" || exit 90
+      _timed sys:sys-info true
+    " 2> "$HOME/child.err" || exit 91
+    command grep -c "Telemetry could not be written" "$HOME/parent.err" "$HOME/child.err"
+  '
+  [ "$status" -eq 0 ]
+  [ "$output" = "$HOME/parent.err:1
+$HOME/child.err:1" ]
 }
 
 @test "telemetry: writable ancestors are refused without permission repair" {
@@ -735,4 +776,20 @@ _telemetry_race_call() {
   [ "$status" -eq 0 ]
   [[ "$(cat "$HOME/err")" == "  sys:update-system failed after "*" (status 7)" ]]
   [ "$(wc -l < "$HOME/err")" -eq 1 ]
+}
+
+@test "telemetry: a Turkish locale records the command under its own name" {
+  use_zsh_locale tr_TR
+  run run_zsh "$TEST_ZSH_LOCALE
+    builtin cd -- \"\$HOME\" || exit 80
+    export ZDX_TELEMETRY=1
+    _timed 'sys-info' true
+    content=\$(cat \"\$HOME/.config/zdx/telemetry.json\")
+    [[ \"\$content\" == *'\"suite\": \"sys\"'* \\
+      && \"\$content\" == *'\"command\": \"sys-info\"'* ]] || {
+      print -r -- \"\$content\"
+      exit 81
+    }
+  "
+  [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; false; }
 }

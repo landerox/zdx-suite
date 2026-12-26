@@ -81,7 +81,7 @@ dev-check-outdated() {
       _dev_report_init "Outdated Dependencies Report"
       _dev_report_section "Outdated Direct Dependencies"
       _dev_report_line "_No direct dependencies are declared._"
-      _dev_report_save "outdated.md" || return 1
+      _dev_report_save "outdated.md" || return $?
     fi
     return 0
   fi
@@ -98,7 +98,7 @@ dev-check-outdated() {
 
   local outdated_output
   outdated_output=$(UV_SYSTEM_PYTHON=0 command uv pip list \
-    --python "$project_python" --outdated --format=columns) || {
+    --python "$project_python" --outdated --format=columns </dev/null) || {
     local -i query_status=$?
     (( query_status == 130 || query_status == 143 )) && return "$query_status"
     _dev_error "Could not query the project environment for outdated packages."
@@ -111,7 +111,7 @@ dev-check-outdated() {
       _dev_report_init "Outdated Dependencies Report"
       _dev_report_section "Outdated Direct Dependencies"
       _dev_report_line "_All installed packages are up to date._"
-      _dev_report_save "outdated.md" || return 1
+      _dev_report_save "outdated.md" || return $?
     fi
     return 0
   fi
@@ -170,7 +170,7 @@ dev-check-outdated() {
   fi
 
   if (( _dev_check_opt_report )); then
-    _dev_report_save "outdated.md" || return 1
+    _dev_report_save "outdated.md" || return $?
   fi
   return 0
 }
@@ -254,6 +254,7 @@ _dev_health_declared_hook_ids() {
 # Usage: _dev_health_project_markers <write-report: 0|1>
 _dev_health_project_markers() {
   emulate -L zsh
+  unsetopt force_float
   local -i write_report="${1:-0}"
   local REPLY
   local -a marker_rows=()
@@ -370,6 +371,8 @@ dev-check-health() {
   else
     local -i python_probe_status=0
     _dev_project_has_files '*.py' || python_probe_status=$?
+    (( python_probe_status == 130 || python_probe_status == 143 )) \
+      && return "$python_probe_status"
     (( python_probe_status == 2 )) && return 1
     (( python_probe_status == 0 )) && python_project=1
   fi
@@ -382,7 +385,7 @@ dev-check-health() {
       _dev_report_section "Summary"
       _dev_report_status info \
         "Not applicable: no Python or uv project markers found"
-      _dev_report_save "health.md" || return 1
+      _dev_report_save "health.md" || return $?
     fi
     return 0
   fi
@@ -401,6 +404,7 @@ dev-check-health() {
   # A missing metadata interpreter is one issue, reported with its remedy
   # under Required Tools rather than as a pyproject.toml parse failure.
   local -i metadata_python_ready=0 probe_status=0
+  local tool_program=""
   local metadata_python=""
   if _dev_python_toml_resolve; then
     metadata_python_ready=1
@@ -471,12 +475,12 @@ dev-check-health() {
   elif [[ -e ".venv" || -L ".venv" ]]; then
     local venv_python="${PWD:A}/.venv/bin/python"
     local venv_version="" venv_identity="" venv_implementation="" venv_full=""
-    venv_version=$(_dev_run_with_timeout 5 "$venv_python" --version 2>&1) \
-      || probe_status=$?
+    venv_version=$(_dev_run_with_timeout 5 "$venv_python" --version \
+      </dev/null 2>&1) || probe_status=$?
     if (( ! probe_status )); then
       venv_identity=$(_dev_run_with_timeout 5 "$venv_python" -I -c \
         'import sys; print("%s|%d.%d.%d" % ((sys.implementation.name,) + sys.version_info[:3]))' \
-        2>/dev/null) || probe_status=$?
+        </dev/null 2>/dev/null) || probe_status=$?
     fi
     (( probe_status == 130 || probe_status == 143 )) && return "$probe_status"
     if (( probe_status )) || [[ "$venv_identity" != [a-z0-9]##\|<->.<->.<-> ]]; then
@@ -519,9 +523,10 @@ dev-check-health() {
       fi
 
       if (( pyproject_metadata_valid )) && [[ -n "$requires_python" ]]; then
-        local compatibility
+        local compatibility=""
         compatibility=$(REQUIRES_PYTHON="$requires_python" \
-          VENV_VERSION="$venv_full" "$venv_python" -I - <<'PY_SPEC' 2>/dev/null
+          VENV_VERSION="$venv_full" \
+          _dev_run_with_timeout 5 "$venv_python" -I - <<'PY_SPEC' 2>/dev/null
 import os
 import re
 
@@ -590,7 +595,9 @@ except Exception:
 else:
     print("yes" if version in spec else "no")
 PY_SPEC
-        )
+        ) || probe_status=$?
+        (( probe_status == 130 || probe_status == 143 )) && return "$probe_status"
+        (( probe_status == 0 )) || compatibility=""
 
         case "$compatibility" in
           yes)
@@ -633,7 +640,7 @@ PY_SPEC
       (( _dev_check_opt_report )) && _dev_report_status fail \
         "uv.lock is not a safe readable regular file"
       issues=$(( issues + 1 ))
-    elif ! _dev_have_command uv; then
+    elif ! _dev_external_command uv; then
       _dev_success "uv.lock found."
       (( _dev_check_opt_report )) && _dev_report_status ok "uv.lock found"
       _dev_error "uv is required to validate uv.lock."
@@ -641,12 +648,23 @@ PY_SPEC
         && _dev_report_status fail "uv.lock could not be validated without uv"
       issues=$(( issues + 1 ))
     else
+      tool_program="$REPLY"
       _dev_success "uv.lock found."
       (( _dev_check_opt_report )) && _dev_report_status ok "uv.lock found"
-      if command uv lock --check --offline --no-cache >/dev/null 2>&1; then
+      probe_status=0
+      _dev_run_with_timeout 60 "$tool_program" lock --check --offline --no-cache \
+        </dev/null &>/dev/null || probe_status=$?
+      (( probe_status == 130 || probe_status == 143 )) && return "$probe_status"
+      if (( probe_status == 0 )); then
         _dev_success "uv.lock is current (verified offline without cache writes)."
         (( _dev_check_opt_report )) \
           && _dev_report_status ok "uv.lock is current (offline check)"
+      elif (( probe_status == 124 || probe_status == 137 )); then
+        _dev_error \
+          "uv.lock was not checked: uv did not finish within 60 seconds."
+        (( _dev_check_opt_report )) && _dev_report_status fail \
+          "uv.lock was not checked: uv did not finish within 60 seconds"
+        issues=$(( issues + 1 ))
       else
         _dev_error \
           "uv.lock failed the offline freshness check. Run: uv lock"
@@ -668,13 +686,26 @@ PY_SPEC
     local precommit_hook=""
     # A Command Line Tools placeholder git is never run; its hooks read as
     # not installed, and Required Tools explains the missing git.
-    if _dev_have_command git; then
+    probe_status=0
+    _dev_external_command git || probe_status=$?
+    if (( probe_status == 0 )); then
+      tool_program="$REPLY"
       precommit_hook=$(
-        command git rev-parse --git-path hooks/pre-commit 2>/dev/null
-      )
+        _dev_run_with_timeout 5 "$tool_program" \
+          rev-parse --git-path hooks/pre-commit </dev/null 2>/dev/null
+      ) || probe_status=$?
     fi
-    if [[ -n "$precommit_hook" && -f "$precommit_hook" \
-      && -x "$precommit_hook" ]]; then
+    (( probe_status == 130 || probe_status == 143 )) && return "$probe_status"
+    if (( probe_status == 124 || probe_status == 137 )); then
+      # A query that ran out of time cannot show that the hook is installed.
+      _dev_error \
+        "Pre-commit hooks were not checked: git did not finish within 5 seconds."
+      (( _dev_check_opt_report )) && _dev_report_status fail \
+        "Pre-commit hooks were not checked: git did not finish within 5 seconds"
+      issues=$(( issues + 1 ))
+    elif (( probe_status == 0 )) \
+      && [[ -n "$precommit_hook" && -f "$precommit_hook" \
+        && -x "$precommit_hook" ]]; then
       _dev_success "Pre-commit hooks installed."
       (( _dev_check_opt_report )) \
         && _dev_report_status ok "Pre-commit hooks installed"
@@ -699,8 +730,13 @@ PY_SPEC
   local -a required_tools=(uv git)
   local tool version
   for tool in "${required_tools[@]}"; do
-    if _dev_have_command "$tool"; then
-      version=$(_dev_run_with_timeout 5 "$tool" --version 2>/dev/null) || {
+    probe_status=0
+    _dev_external_command "$tool" || probe_status=$?
+    (( probe_status == 130 || probe_status == 143 )) && return "$probe_status"
+    if (( probe_status == 0 )); then
+      tool_program="$REPLY"
+      version=$(_dev_run_with_timeout 5 "$tool_program" --version \
+        </dev/null 2>/dev/null) || {
         probe_status=$?
         (( probe_status == 130 || probe_status == 143 )) && return "$probe_status"
         version=""
@@ -721,7 +757,7 @@ PY_SPEC
   if (( metadata_python_ready )); then
     version=$(_dev_run_with_timeout 5 "$metadata_python" -I -S -c \
       'import sys; print("Python %d.%d.%d" % sys.version_info[:3])' \
-      2>/dev/null) || {
+      </dev/null 2>/dev/null) || {
       probe_status=$?
       (( probe_status == 130 || probe_status == 143 )) && return "$probe_status"
       version=""
@@ -777,7 +813,7 @@ PY_SPEC
     (( _dev_check_opt_report )) \
       && _dev_report_status ok "All checks passed — 0 issues"
     if (( _dev_check_opt_report )); then
-      _dev_report_save "health.md" || return 1
+      _dev_report_save "health.md" || return $?
     fi
     return 0
   fi
@@ -787,7 +823,7 @@ PY_SPEC
   _dev_warn "Project health: $issues_label found — review the output above."
   (( _dev_check_opt_report )) && _dev_report_status warn "$issues_label found"
   if (( _dev_check_opt_report )); then
-    _dev_report_save "health.md" || return 1
+    _dev_report_save "health.md" || return $?
   fi
   return 1
 }
@@ -865,6 +901,8 @@ dev-check-types() {
 
   local -i python_probe_status=0
   _dev_project_has_files '*.py' || python_probe_status=$?
+  (( python_probe_status == 130 || python_probe_status == 143 )) \
+    && return "$python_probe_status"
   (( python_probe_status == 2 )) && return 1
   if (( python_probe_status == 1 )); then
     _dev_info "No Python files found in this project."
@@ -976,8 +1014,43 @@ _dev_run_ruff_mode() {
   shift
 
   _dev_validate_scan_depth || return 1
+  # Only a run without inputs may end here. An operand can name a stub, a
+  # notebook, a pruned path or stdin, which this inventory does not list. An
+  # option's value and the -- terminator are not operands.
+  local -a operands=()
+  local word=""
+  local -i value_next=0 names_only=0
+  for word in "$@"; do
+    if (( value_next )); then
+      value_next=0
+      continue
+    fi
+    if (( names_only )); then
+      operands+=("$word")
+      continue
+    fi
+    case "$word" in
+      --) names_only=1 ;;
+      # Naming standard input makes Ruff read it.
+      --stdin-filename=*) operands+=("$word") ;;
+      --stdin-filename) operands+=("$word"); value_next=1 ;;
+      --cache-dir|--color|--config|--dummy-variable-rgx|--exclude|\
+      --extend-exclude|--extend-fixable|--extend-ignore|\
+      --extend-per-file-ignores|--extend-select|--extend-unfixable|\
+      --extension|--fixable|--ignore|--line-length|--output-format|\
+      --per-file-ignores|--range|--select|--target-version|--unfixable)
+        value_next=1
+        ;;
+      -?*) ;;
+      *) operands+=("$word") ;;
+    esac
+  done
   local -i python_probe_status=0
-  _dev_project_has_files '*.py' || python_probe_status=$?
+  if (( ! ${#operands} )); then
+    _dev_project_has_files '*.py' || python_probe_status=$?
+  fi
+  (( python_probe_status == 130 || python_probe_status == 143 )) \
+    && return "$python_probe_status"
   (( python_probe_status == 2 )) && return 1
   if (( python_probe_status == 1 )); then
     _dev_report_result skipped "no Python files" \
@@ -989,8 +1062,10 @@ _dev_run_ruff_mode() {
   _dev_python_tool_runner ruff "uv add --dev ruff" || return $?
   local -a runner=("${reply[@]}")
 
+  # A project can enable fix and fix-only; neither flag disables the other.
   local -a mode_arguments=("$mode")
-  [[ "$mode" == "check" ]] && mode_arguments+=(--no-fix --no-cache)
+  [[ "$mode" == "check" ]] \
+    && mode_arguments+=(--no-fix --no-fix-only --no-cache)
 
   # Ruff defaults to the current directory when no path is given; appending
   # "." would widen an explicit file selection to the whole project.
@@ -1029,9 +1104,12 @@ dev-run-ruff() {
 
   local argument
   for argument in "$@"; do
+    # Ruff reads every word after the terminator as a file name.
+    [[ "$argument" == -- ]] && break
     case "$argument" in
       --fix|--fix=*|--fix-only|--fix-only=*|--unsafe-fixes|--unsafe-fixes=*|\
-      --add-noqa|--add-noqa=*|--output-file|--output-file=*|-o|-o?*|\
+      --add-noqa|--add-noqa=*|--add-ignore|--add-ignore=*|\
+      --output-file|--output-file=*|-o|-o?*|\
       --cache-dir|--cache-dir=*|-[!-]*o*)
         _dev_error \
           "dev-run-ruff is read-only; refusing mutating option: $argument"
@@ -1144,6 +1222,7 @@ _dev_tflint_effective_config() {
 # changed while it was read.
 _dev_tflint_config_snapshot() {
   emulate -L zsh
+  unsetopt force_float
   local config_path="$1" content="" chunk=""
   local -i config_fd=-1 content_bytes=0 chunk_bytes=0 read_status=0 close_rc=0
   local -A opened=() after=() named=()
@@ -1151,8 +1230,10 @@ _dev_tflint_config_snapshot() {
 
   zmodload -F zsh/stat b:zstat 2>/dev/null || return 1
   zmodload -F zsh/system b:sysopen b:sysread 2>/dev/null || return 1
-  sysopen -r -o nonblock,cloexec -u config_fd -- "$config_path" 2>/dev/null \
-    || return 1
+  # TFLint follows a linked configuration, so this read does too.
+  [[ -f "$config_path" ]] \
+    && sysopen -r -o "${_DEV_OPEN_OPTIONS#nofollow,}" -u config_fd \
+      -- "$config_path" 2>/dev/null || return 1
   {
     zstat -H opened -f "$(( config_fd ))" 2>/dev/null || return 1
     (( (opened[mode] & 8#170000) == 8#100000 \
@@ -1252,12 +1333,16 @@ dev-run-tflint() {
   # TFLint ignores OpenTofu sources even beside Terraform in the same module.
   local -i tofu_probe_status=0
   _dev_project_has_files '*.tofu' '*.tofu.json' || tofu_probe_status=$?
+  (( tofu_probe_status == 130 || tofu_probe_status == 143 )) \
+    && return "$tofu_probe_status"
   (( tofu_probe_status == 2 )) && return 1
   (( tofu_probe_status == 0 )) && _dev_warn \
     "TFLint analyzes only .tf and .tf.json files. OpenTofu .tofu and .tofu.json files are not linted."
 
   local -i terraform_probe_status=0
   _dev_project_has_files '*.tf' '*.tf.json' || terraform_probe_status=$?
+  (( terraform_probe_status == 130 || terraform_probe_status == 143 )) \
+    && return "$terraform_probe_status"
   (( terraform_probe_status == 2 )) && return 1
   if (( terraform_probe_status == 1 )); then
     _dev_report_result skipped "no Terraform files" \
@@ -1265,7 +1350,8 @@ dev-run-tflint() {
     return 0
   fi
 
-  _dev_require_command tflint || return 1
+  _dev_require_external tflint || return $?
+  local tflint_program="$REPLY"
 
   if (( initialize )); then
     _dev_tflint_config_state "$requested_config" || {
@@ -1278,7 +1364,7 @@ dev-run-tflint() {
       fi
       return 1
     }
-    local -a config_state=("${reply[@]}") init_command=(tflint --init)
+    local -a config_state=("${reply[@]}") init_command=("$tflint_program" --init)
     local config_display="none (TFLint built-in defaults)"
     if [[ "${config_state[1]}" != none ]]; then
       # Initialization is told to read exactly the reviewed file, so it does
@@ -1294,7 +1380,7 @@ dev-run-tflint() {
     _dev_warn \
       "TFLint plugin initialization downloads and executes configured plugins."
     _dev_label "Configuration" "$config_display"
-    _dev_command_display "${init_command[@]}"
+    _dev_command_display tflint "${(@)init_command[2,-1]}"
     _dev_info "Planned command: $REPLY"
 
     if (( ! auto_yes )); then
@@ -1335,7 +1421,7 @@ dev-run-tflint() {
   fi
 
   _dev_info "Linting Terraform files..."
-  command tflint --recursive "${arguments[@]}" >&2
+  command "$tflint_program" --recursive "${arguments[@]}" >&2
   local -i exit_code=$?
   (( exit_code == 130 || exit_code == 143 )) && return "$exit_code"
 
@@ -1382,7 +1468,7 @@ dev-run-markdownlint() {
   # trees, and nested repositories; a bare '**/*.md' glob would lint (and with
   # --fix rewrite) all of them.
   local -a reply=()
-  _dev_project_files 512 '*.md' || return 1
+  _dev_project_files 512 '*.md' || return $?
   local -a markdown_files=("${reply[@]}")
   if (( ${#markdown_files[@]} == 0 )); then
     _dev_report_result skipped "no Markdown files" \
@@ -1391,7 +1477,7 @@ dev-run-markdownlint() {
   fi
 
   reply=()
-  _dev_node_tool_runner markdownlint markdownlint-cli || return 1
+  _dev_node_tool_runner markdownlint markdownlint-cli || return $?
   local -a runner=("${reply[@]}")
 
   local -a arguments=()
@@ -1412,14 +1498,17 @@ dev-run-markdownlint() {
     if (( batch_status == 130 || batch_status == 143 )); then
       return $batch_status
     fi
-    (( batch_status != 0 && exit_code == 0 )) && exit_code=$batch_status
+    # A batch that could not be linted outranks issues in another batch.
+    (( batch_status > exit_code )) && exit_code=$batch_status
     offset=$(( offset + 64 ))
   done
 
   if (( exit_code == 0 )); then
     _dev_success "Markdownlint passed."
+  elif (( exit_code == 1 )); then
+    _dev_warn "Markdownlint reported issues (exit status: 1)."
   else
-    _dev_warn "Markdownlint reported issues (exit status: $exit_code)."
+    _dev_error "Markdownlint failed (exit status: $exit_code)."
   fi
   return $exit_code
 }
@@ -1444,7 +1533,7 @@ dev-run-shellcheck() {
 
   _dev_header "Running ShellCheck"
   local -a reply=()
-  _dev_project_files 512 '*.sh' '*.bash' '*.zsh' || return 1
+  _dev_project_files 512 '*.sh' '*.bash' '*.zsh' || return $?
   local -a files=("${reply[@]}")
 
   if (( ${#files[@]} == 0 )); then
@@ -1467,7 +1556,8 @@ dev-run-shellcheck() {
   local -i shellcheck_status=0 parse_status=0
 
   if (( ${#posix_files[@]} > 0 )); then
-    _dev_require_command shellcheck || return 1
+    _dev_require_external shellcheck || return $?
+    local shellcheck_program="$REPLY"
     _dev_count_noun "${#posix_files[@]}" "shell file"
     _dev_info "Analyzing $REPLY with ShellCheck..."
     local -i offset=1
@@ -1475,7 +1565,7 @@ dev-run-shellcheck() {
     while (( offset <= ${#posix_files[@]} )); do
       batch=("${posix_files[@][$offset,$(( offset + 63 ))]}")
       local -i batch_status=0
-      command shellcheck -- "${batch[@]}" >&2 || batch_status=$?
+      command "$shellcheck_program" -- "${batch[@]}" >&2 || batch_status=$?
       (( batch_status == 130 || batch_status == 143 )) && return $batch_status
       (( batch_status == 0 )) || shellcheck_status=1
       offset=$(( offset + 64 ))
@@ -1768,7 +1858,8 @@ dev-run-coverage() {
   (( ${+_DEV_RUN_PYTHON} )) || local _DEV_RUN_PYTHON=""
 
   local -i html=0
-  local -i min_coverage=0
+  # -1 means no threshold was given. An explicit 0 overrides a configured one.
+  local -i min_coverage=-1
   local -i explicit_pytest_arguments=0
   local -a pytest_args=()
   local requested=""
@@ -1892,7 +1983,7 @@ dev-run-coverage() {
     _dev_info "Running pytest with coverage (pytest-cov)..."
     local -a coverage_args=(--cov --cov-report=term-missing)
     (( html )) && coverage_args+=(--cov-report=html)
-    (( min_coverage > 0 )) \
+    (( min_coverage >= 0 )) \
       && coverage_args+=("--cov-fail-under=$min_coverage")
 
     "${pytest_runner[@]}" \
@@ -1920,7 +2011,7 @@ dev-run-coverage() {
     # An interrupted report is returned as it is, even after failing tests,
     # and no later report starts.
     local -a report_arguments=(report -m)
-    (( min_coverage > 0 )) \
+    (( min_coverage >= 0 )) \
       && report_arguments+=("--fail-under=$min_coverage")
     "${coverage_runner[@]}" "${report_arguments[@]}" >&2 || {
       local -i report_status=$?
@@ -1983,6 +2074,7 @@ _dev_check_result_file() {
 # bounded in characters and bytes; removing a suffix never splits a character.
 _dev_check_result_write() {
   emulate -L zsh
+  unsetopt force_float
   local result_file="$1" expected_id="$2"
   shift 2
   local outcome="$_DEV_CHECK_RESULT_OUTCOME" detail="$_DEV_CHECK_RESULT_DETAIL"
@@ -2004,7 +2096,7 @@ _dev_check_result_write() {
   done
   _dev_check_result_file "$result_file" "$expected_id" "$@" || return 1
   zmodload -F zsh/system b:sysopen 2>/dev/null || return 1
-  sysopen -w -o nofollow,nonblock,cloexec -u result_fd \
+  sysopen -w -o "$_DEV_OPEN_OPTIONS" -u result_fd \
     -- "$result_file" 2>/dev/null || return 1
   {
     local -A opened=()
@@ -2026,6 +2118,7 @@ _dev_check_result_write() {
 # reply=(none|skipped detail), only after one complete bounded stable read.
 _dev_check_result_read() {
   emulate -L zsh
+  unsetopt force_float
   local result_file="$1" expected_id="$2"
   shift 2
   reply=()
@@ -2033,7 +2126,7 @@ _dev_check_result_read() {
   local -i result_fd=-1 record_bytes=0 close_rc=0
   _dev_check_result_file "$result_file" "$expected_id" "$@" || return 1
   zmodload -F zsh/system b:sysopen b:sysread 2>/dev/null || return 1
-  sysopen -r -o nofollow,nonblock,cloexec -u result_fd \
+  sysopen -r -o "$_DEV_OPEN_OPTIONS" -u result_fd \
     -- "$result_file" 2>/dev/null || return 1
   {
     local -A opened=() after=()
@@ -2076,7 +2169,7 @@ _dev_check_capture_callback() {
   shift 6
   local -i _DEV_CHECK_RESULT_SHELL=$ZSH_SUBSHELL command_rc=0 write_rc=0
   local _DEV_CHECK_RESULT_OUTCOME=none _DEV_CHECK_RESULT_DETAIL=-
-  "$@" || command_rc=$?
+  _dev_call_step "$@" || command_rc=$?
   _dev_check_result_write "$result_file" "$result_identity" \
     "${result_workspace[@]}" || write_rc=$?
   (( command_rc == 0 )) || return $command_rc
@@ -2090,7 +2183,9 @@ _dev_check_run_captured() {
   local display="$1"
   shift
   local -a reply=() result_workspace=()
-  _dev_update_workspace_create || return 1
+  # The workspace helper records a stopped program here and returns its status.
+  local -i interrupted=0
+  _dev_update_workspace_create || return $?
   result_workspace=("${reply[@]}")
   local result_file="${result_workspace[3]}/result" result_identity="" REPLY=""
   local result_outcome=none result_detail=-
@@ -2182,7 +2277,7 @@ _dev_run_check() {
 #   Status:    0 when every executed check passed, 1 otherwise, or the status
 #              of an interrupted check.
 dev-run-all-checks() {
-  emulate -L zsh
+  local -a _DEV_CALLER_OPTIONS=("$(builtin set +o)") && emulate -L zsh
   _dev_validate_help_alone "$@" || return 2
   # Resolved once here, the interpreter is inherited by every captured gate.
   (( ${+_DEV_RUN_PYTHON} )) || local _DEV_RUN_PYTHON=""
@@ -2217,6 +2312,8 @@ dev-run-all-checks() {
   local -a checks=()
   local -i project_probe_status=0
   _dev_project_has_files '*.py' || project_probe_status=$?
+  (( project_probe_status == 130 || project_probe_status == 143 )) \
+    && return "$project_probe_status"
   (( project_probe_status == 2 )) && return 1
   if (( project_probe_status == 0 )); then
     checks+=($'Ruff (lint)\tdev-run-ruff')
@@ -2250,17 +2347,23 @@ dev-run-all-checks() {
 
   project_probe_status=0
   _dev_project_has_files '*.tf' '*.tf.json' || project_probe_status=$?
+  (( project_probe_status == 130 || project_probe_status == 143 )) \
+    && return "$project_probe_status"
   (( project_probe_status == 2 )) && return 1
   (( project_probe_status == 0 )) && checks+=($'TFLint\tdev-run-tflint')
 
   project_probe_status=0
   _dev_project_has_files '*.sh' '*.bash' '*.zsh' \
     || project_probe_status=$?
+  (( project_probe_status == 130 || project_probe_status == 143 )) \
+    && return "$project_probe_status"
   (( project_probe_status == 2 )) && return 1
   (( project_probe_status == 0 )) && checks+=($'ShellCheck\tdev-run-shellcheck')
 
   project_probe_status=0
   _dev_project_has_files '*.md' || project_probe_status=$?
+  (( project_probe_status == 130 || project_probe_status == 143 )) \
+    && return "$project_probe_status"
   (( project_probe_status == 2 )) && return 1
   (( project_probe_status == 0 )) \
     && checks+=($'Markdownlint\tdev-run-markdownlint')

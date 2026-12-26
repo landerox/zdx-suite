@@ -123,6 +123,15 @@ teardown() {
     "[$project_version]: https://github.com/landerox/zdx-suite/releases/tag/$project_version" \
     "$TEST_SUITE_ROOT/CHANGELOG.md"
 
+  # The documents that name the current release name this one.
+  local document named
+  for document in AGENTS.md README.md docs/README.md docs/installation.md docs/suites.md; do
+    named=$(grep -Eo '(ZDX |Version \*\*|the signed |verify-tag |refs/tags/)[0-9]+[.][0-9]+[.][0-9]+' \
+      "$TEST_SUITE_ROOT/$document" | sed 's/.*[^0-9.]//' | sort -u)
+    [ "$named" = "$project_version" ] \
+      || { printf '%s names %s\n' "$document" "$named"; false; }
+  done
+
   run zsh -f -c '
     emulate -R zsh
     source "$1/functions/zdx-menu.zsh" || exit

@@ -114,7 +114,8 @@ _launcher_refusal() {
 
 # The expected report of _launcher_refusal for an unsafe directory.
 _launcher_directory_refused() {
-  printf '%s\n%s\n%s\n%s' "zdx-suite.plugin.zsh: $1" \
+  local reason="${1:-refusing an unsafe completions directory: $LAUNCHER_COPY/completions must be a directory of yours that no other user can write. To restrict the checkout: chmod -R -- go-w $LAUNCHER_COPY}"
+  printf '%s\n%s\n%s\n%s' "zdx-suite.plugin.zsh: $reason" \
     'registered=' 'defined=' 'fpath=absent'
 }
 
@@ -472,6 +473,21 @@ ZSH
   [ "$output" = 'zdx-suite.plugin.zsh: functions.zsh loaded incompletely' ]
 }
 
+@test "launcher loading: the wrapper can be retried after its commands disappeared" {
+  run env -u TEST_TEMP_DIR -u BATS_TEST_DIRNAME ZDX_LAZY_LOAD=1 zsh -f -c '
+    emulate -R zsh
+    source "$1/zdx-suite.plugin.zsh" || exit 90
+    unfunction sys-menu
+    source "$1/zdx-suite.plugin.zsh"
+    print -r -- "first=$?"
+    source "$1/zdx-suite.plugin.zsh"
+    print -r -- "retry=$? command=${+functions[sys-menu]}"
+  ' _ "$TEST_SUITE_ROOT"
+
+  [ "$status" -eq 0 ]
+  [ "$output" = $'zdx-suite.plugin.zsh: functions.zsh loaded incompletely\nfirst=1\nretry=0 command=1' ]
+}
+
 @test "launcher loading: the wrapper keeps the status of a failing core" {
   _launcher_copy
   printf '%s\n' 'return 7' > "$LAUNCHER_COPY/functions.zsh"
@@ -548,6 +564,7 @@ ZSH
 }
 
 @test "launcher loading: a failed completion registration can be retried in the same shell" {
+  use_test_accounts shared
   _launcher_copy
   chmod -- 664 "$LAUNCHER_COPY/completions/_sys-menu"
 
@@ -600,6 +617,23 @@ ZSH
   [ "$output" = 'registered=_dev-menu,_sys-menu,_zdx-menu' ]
 }
 
+@test "launcher loading: user aliases do not change a registered completion" {
+  run env -u TEST_TEMP_DIR -u BATS_TEST_DIRNAME ZDX_LAZY_LOAD=1 zsh -f -c '
+    emulate -R zsh
+    source "$LAUNCHER_FIXTURE" || exit 90
+    alias _describe="print -r -- ALIASED; _describe"
+    source "$1/zdx-suite.plugin.zsh" || exit 91
+    _launcher_registered
+    for name in _dev-menu _sys-menu _zdx-menu; do
+      [[ "${functions[$name]}" == *_describe* \
+        && "${functions[$name]}" != *ALIASED* ]] || exit 92
+    done
+  ' _ "$TEST_SUITE_ROOT"
+
+  [ "$status" -eq 0 ]
+  [ "$output" = 'registered=_dev-menu,_sys-menu,_zdx-menu' ]
+}
+
 @test "launcher loading: a compiled companion cannot replace a verified completion" {
   mkdir "$HOME/shadow"
   printf '%s\n' '#compdef zdx zdx-menu' 'print -r -- SHADOW_COMPLETION' \
@@ -641,7 +675,7 @@ ZSH
   run _launcher_refusal
 
   [ "$status" -eq 0 ]
-  [ "$output" = "$(_launcher_directory_refused 'refusing an unsafe completions directory')" ]
+  [ "$output" = "$(_launcher_directory_refused)" ]
 
   _launcher_copy file
   mv "$LAUNCHER_COPY/completions" "$LAUNCHER_COPY/completions-real"
@@ -650,10 +684,11 @@ ZSH
   run _launcher_refusal
 
   [ "$status" -eq 0 ]
-  [ "$output" = "$(_launcher_directory_refused 'refusing an unsafe completions directory')" ]
+  [ "$output" = "$(_launcher_directory_refused)" ]
 }
 
 @test "launcher loading: a completions directory that group or others can write is refused" {
+  use_test_accounts shared
   local mode
   for mode in 775 757; do
     _launcher_copy "$mode"
@@ -662,8 +697,30 @@ ZSH
     run _launcher_refusal
 
     [ "$status" -eq 0 ]
-    [ "$output" = "$(_launcher_directory_refused 'refusing an unsafe completions directory')" ]
+    [ "$output" = "$(_launcher_directory_refused)" ]
   done
+}
+
+@test "launcher loading: a checkout written under umask 002 loads unless its group has another member" {
+  use_test_accounts private
+  _launcher_copy
+  chmod -R -- go=u-w,g+w "$LAUNCHER_COPY"
+  [ "$(file_mode "$LAUNCHER_COPY/completions")" = 775 ]
+  [ "$(file_mode "$LAUNCHER_COPY/completions/_sys-menu")" = 664 ]
+
+  run env -u TEST_TEMP_DIR -u BATS_TEST_DIRNAME ZDX_LAZY_LOAD=1 zsh -f -c '
+    emulate -R zsh
+    source "$LAUNCHER_FIXTURE" || exit 90
+    source "$LAUNCHER_COPY/zdx-suite.plugin.zsh" || exit 91
+    _launcher_registered
+  '
+  [ "$status" -eq 0 ]
+  [ "$output" = 'registered=_dev-menu,_sys-menu,_zdx-menu' ]
+
+  use_test_accounts shared
+  run _launcher_refusal
+  [ "$status" -eq 0 ]
+  [ "$output" = "$(_launcher_directory_refused)" ]
 }
 
 @test "launcher loading: a completions directory owned by another user is refused" {
@@ -672,7 +729,7 @@ ZSH
   run _launcher_refusal "$LAUNCHER_COPY/completions"
 
   [ "$status" -eq 0 ]
-  [ "$output" = "$(_launcher_directory_refused 'refusing an unsafe completions directory')" ]
+  [ "$output" = "$(_launcher_directory_refused)" ]
 }
 
 @test "launcher loading: a missing completions directory is reported and nothing is registered" {
@@ -697,6 +754,7 @@ ZSH
 }
 
 @test "launcher loading: a completion file that group or others can write is refused" {
+  use_test_accounts shared
   local mode
   for mode in 664 646; do
     _launcher_copy "$mode"
@@ -832,5 +890,44 @@ ZSH
     [ "$output" = 'status=1' ]
     [ "$(cat "$HOME/menu.stderr")" = "✘ fzf is required for the interactive launcher.
 ➜ Install fzf with your platform package manager, or run 'zdx <suite>' directly." ]
+  done
+}
+
+@test "launcher loading: neither a Windows nor a world-writable fzf opens the launcher" {
+  local entrypoint unusable
+  mv "$TEST_MOCK_BIN/fzf" "$HOME/fzf"
+  mkdir -p "$HOME/windows/app" "$HOME/windows/tools" "$HOME/opt"
+  ln -s "$HOME/windows/app" "$HOME/opt/app"
+  for unusable in windows dotted shared; do
+    rm -f "$TEST_MOCK_BIN/fzf"
+    if [[ "$unusable" == windows ]]; then
+      cp "$HOME/fzf" "$TEST_MOCK_BIN/windows.EXE"
+      ln -s windows.EXE "$TEST_MOCK_BIN/fzf"
+    elif [[ "$unusable" == dotted ]]; then
+      # opt/app/../tools reads as opt/tools, but the link leads elsewhere.
+      cp "$HOME/fzf" "$HOME/windows/tools/fzf.exe"
+      ln -s fzf.exe "$HOME/windows/tools/fzf"
+    else
+      # The link hides the mode of the program behind it.
+      chmod -- 777 "$HOME/fzf"
+      ln -s "$HOME/fzf" "$TEST_MOCK_BIN/fzf"
+    fi
+    # The launcher keeps the rule when it loads without the core.
+    for entrypoint in functions.zsh functions/zdx-menu.zsh; do
+      run zsh -f -c '
+        emulate -R zsh
+        [[ "$3" == shared ]] || { OSTYPE=linux-gnu; WSL_DISTRO_NAME=sandbox; }
+        [[ "$3" != dotted ]] || path=("$HOME/opt/app/../tools" $path)
+        source "$1/$2" || exit 90
+        zdx > "$HOME/menu.stdout" 2> "$HOME/menu.stderr"
+        print -r -- "status=$?"
+      ' _ "$TEST_SUITE_ROOT" "$entrypoint" "$unusable"
+
+      [ "$status" -eq 0 ]
+      [ "$output" = 'status=1' ] || { printf '%s %s: %s\n' "$unusable" "$entrypoint" "$output" >&2; false; }
+      [ ! -s "$HOME/menu.stdout" ]
+      [ ! -s "$MOCK_FZF_ARGS_FILE" ]
+      [[ "$(cat "$HOME/menu.stderr")" == *'fzf is required for the interactive launcher.'* ]]
+    done
   done
 }

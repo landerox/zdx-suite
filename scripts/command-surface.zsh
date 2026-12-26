@@ -108,6 +108,13 @@ _zdx_surface_lines() {
   reply=("${(@f)content}")
 }
 
+# reply: the same lines with whole-line comments blanked, so a surface that was
+# commented out is missing and every other line keeps its number.
+_zdx_surface_code_lines() {
+  _zdx_surface_lines "$1" || return 1
+  reply=("${(@)reply/#[[:space:]]#\#*/}")
+}
+
 # reply: the distinct kebab-case tokens of the text, such as `sys-info`.
 # tr splits the largest documents far faster than a Zsh substitution.
 _zdx_surface_tokens() {
@@ -243,8 +250,8 @@ _zdx_surface_load_suite() {
   _ZS[contract]="test/${suite}_contract.bats"
   _zdx_surface_load_fixture "$suite" || return 1
 
-  _zdx_surface_lines "$_zs_root/${_ZS[menu]}" && _ZS_L_menu=("${reply[@]}")
-  _zdx_surface_lines "$_zs_root/${_ZS[common]}" && _ZS_L_common=("${reply[@]}")
+  _zdx_surface_code_lines "$_zs_root/${_ZS[menu]}" && _ZS_L_menu=("${reply[@]}")
+  _zdx_surface_code_lines "$_zs_root/${_ZS[common]}" && _ZS_L_common=("${reply[@]}")
   _zdx_surface_lines "$_zs_root/${_ZS[comp]}" && _ZS_L_comp=("${reply[@]}")
   _zdx_surface_lines "$_zs_root/functions.zsh" && _ZS_L_lazy=("${reply[@]}")
 
@@ -369,7 +376,7 @@ _zdx_surface_load_suite() {
   # The frozen count asserted by the contract test, when it states one.
   _ZS[count]=""
   _ZS[count_line]=""
-  if _zdx_surface_lines "$_zs_root/${_ZS[contract]}"; then
+  if _zdx_surface_code_lines "$_zs_root/${_ZS[contract]}"; then
     index=0
     for line in "${reply[@]}"; do
       (( index++ ))
@@ -394,7 +401,7 @@ _zdx_surface_load_shared() {
     _zdx_surface_tokens "$text"
     for token in "${reply[@]}"; do _ZS_GUIDE[$token]=1; done
   fi
-  if _zdx_surface_lines "$_zs_root/functions/zdx-common.zsh"; then
+  if _zdx_surface_code_lines "$_zs_root/functions/zdx-common.zsh"; then
     for line in "${reply[@]}"; do
       if [[ "$line" == '_zdx_dispatch_suite() {' ]]; then
         in_router=1
@@ -787,7 +794,10 @@ _zdx_surface_read() {
   zstat -LH before -- "$file" || return 1
   (( before[nlink] == 1 )) || return 1
   zmodload -F zsh/system b:sysopen b:sysread || return 1
-  sysopen -r -o nofollow,nonblock,cloexec -u fd -- "$file" || return 1
+  # Zsh has nonblock since 5.9; the type is checked above.
+  local open_options=nofollow,cloexec
+  [[ "$ZSH_VERSION" != (5.<9->*|<6->.*) ]] || open_options+=,nonblock
+  sysopen -r -o "$open_options" -u fd -- "$file" || return 1
   {
     zstat -H opened -f "$fd" || return 1
     (( opened[device] == before[device] && opened[inode] == before[inode] &&
@@ -1671,6 +1681,12 @@ _zdx_surface_new_main() {
 _zdx_surface_main() {
   emulate -L zsh
   setopt extendedglob
+  # Every parser reads ASCII names. Turkish collation leaves i outside [a-z]
+  # and capitalizes it as İ, and other locales widen the ranges.
+  local LC_ALL=C
+  # emulate -L does not isolate these; every parser below runs in this scope.
+  local MATCH MBEGIN MEND
+  local -a match mbegin mend
   _zs_root="${_ZDX_SURFACE_SOURCE_FILE:h:h}"
   _zs_problems=0
   _zs_warnings=0

@@ -61,8 +61,9 @@ _sys_update_lock_directory_safe() {
   zmodload -F zsh/stat b:zstat 2>/dev/null || return 1
   local -A directory_state=()
   zstat -H directory_state -- "$literal" 2>/dev/null || return 1
-  (( directory_state[uid] == EUID \
-    && (directory_state[mode] & 8#22) == 0 )) || return 1
+  (( directory_state[uid] == EUID )) \
+    && _sys_owner_only_write "${directory_state[uid]}" \
+      "${directory_state[gid]}" "${directory_state[mode]}" || return 1
   REPLY="$literal"
 }
 
@@ -218,7 +219,7 @@ _sys_update_step_scope() {
   case "$command_name" in
     update-apt)
       REPLY="APT packages · sudo"
-      [[ "${SYS_APT_KEY_RENEWAL:-1}" == 1 ]] \
+      [[ "${SYS_APT_KEY_RENEWAL-1}" == 1 ]] \
         && REPLY+=" · key renewal for known repositories"
       [[ "$phased" == 1 ]] && REPLY+=" · phased updates included"
       ;;
@@ -337,6 +338,32 @@ _sys_update_render_policy() {
     "Execution lock: $(_sys_display_escape "$lock_path") (per user, non-blocking; --dry-run does not take it)."
 }
 
+# Runs one public step with the options of the caller of update-system, so an
+# override behaves as it does in a direct dispatch. The aggregate saved the
+# listing of `set +o` on entry: a caller's local named options would hide the
+# parameter of that name. The listing came from a subshell, where job control
+# and the line editor are off, and no emulation changes either. Only different
+# options are assigned, because zsh refuses to set some of them. The inner scope
+# takes them, and LOCAL_OPTIONS gives the aggregate its own back on return.
+# Usage: _sys_update_call_step <command> [arguments...]
+_sys_update_call_step() {
+  local _sys_line _sys_option
+  local -a _sys_set=() _sys_unset=()
+  for _sys_line in "${(@f)_SYS_UPDATE_CALLER_OPTIONS[1]}"; do
+    _sys_option="${_sys_line##* }"
+    case "$_sys_line" in
+      *" "(monitor|zle)) ;;
+      "set -o "*) [[ -o "$_sys_option" ]] || _sys_set+=("$_sys_option") ;;
+      "set +o "*) [[ ! -o "$_sys_option" ]] || _sys_unset+=("$_sys_option") ;;
+    esac
+  done
+  () {
+    [[ -z "${_sys_unset[*]}" ]] || unsetopt "${_sys_unset[@]}"
+    [[ -z "${_sys_set[*]}" ]] || setopt "${_sys_set[@]}"
+    "$@"
+  } "$@"
+}
+
 _sys_run_update_step() {
   local command_name="$1"
   local assume_yes="${2:-0}"
@@ -353,7 +380,7 @@ _sys_run_update_step() {
     (( include_phased_updates )) \
       && apt_args+=(--include-phased-updates)
     (( verbose )) && apt_args+=(--verbose)
-    "$command_name" "${apt_args[@]}"
+    _sys_update_call_step "$command_name" "${apt_args[@]}"
   elif [[ "$command_name" == "update-snap" \
     || "$command_name" == "update-brew" \
     || "$command_name" == "update-awscli" \
@@ -362,12 +389,12 @@ _sys_run_update_step() {
     || "$command_name" == "update-omz" \
     || "$command_name" == "update-zsh-plugins" ]]; then
     if (( assume_yes )); then
-      "$command_name" --yes
+      _sys_update_call_step "$command_name" --yes
     else
-      "$command_name"
+      _sys_update_call_step "$command_name"
     fi
   else
-    "$command_name"
+    _sys_update_call_step "$command_name"
   fi
 }
 
@@ -587,8 +614,8 @@ _sys_update_run_previews() {
     esac
     _sys_step_banner "$index" "${#previews[@]}" "$label"
     preview_rc=0
-    _sys_step_exec "$command_name" "${preview_args[@]}" </dev/null \
-      || preview_rc=$?
+    _sys_step_exec _sys_update_call_step \
+      "$command_name" "${preview_args[@]}" </dev/null || preview_rc=$?
     outcome="${reply[1]:-done}"
     detail="${reply[2]:-}"
     seconds="${reply[3]:-}"
@@ -618,7 +645,7 @@ _sys_update_run_previews() {
 }
 
 update-system() {
-  emulate -L zsh
+  local -a _SYS_UPDATE_CALLER_OPTIONS=("$(builtin set +o)") && emulate -L zsh
   local REPLY
   local -i fail_fast=0 assume_yes=0 dry_run=0 include_remote_code=1
   local -i include_phased_updates=0 verbose=0
@@ -700,6 +727,7 @@ update-system() {
     shift
   done
 
+  _sys_update_require_temp_root || return 1
   _sys_capabilities_refresh_for_command || return 1
   # --verbose also streams captured step output for this run only.
   local ZDX_VERBOSE="${ZDX_VERBOSE:-}"

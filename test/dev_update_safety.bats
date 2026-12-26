@@ -125,6 +125,26 @@ EOF
   [ "$(cat "$DEV_PROJECT/pre-commit.candidate.yaml")" = "$before" ]
 }
 
+@test "dev update safety: a Latin-1 locale plans a config with characters it cannot encode" {
+  use_zsh_locale en_US ISO-8859-1
+  local old=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  local new=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+  printf 'repos:\n  - repo: https://example.invalid/\xe8\xa6\x8f\n    rev: %s # frozen: v1.0.0\n    hooks:\n      - id: demo\n' \
+    "$old" > "$DEV_PROJECT/pre-commit.original.yaml"
+  printf 'repos:\n  - repo: https://example.invalid/\xe8\xa6\x8f\n    rev: %s # frozen: v1.1.0\n    hooks:\n      - id: demo\n' \
+    "$new" > "$DEV_PROJECT/pre-commit.candidate.yaml"
+  chmod -- 600 "$DEV_PROJECT/pre-commit.original.yaml" "$DEV_PROJECT/pre-commit.candidate.yaml"
+
+  run run_zsh "$TEST_ZSH_LOCALE"'
+    _dev_precommit_sanitize_plan \
+      "$DEV_PROJECT/pre-commit.original.yaml" \
+      "$DEV_PROJECT/pre-commit.candidate.yaml"
+  '
+
+  [ "$status" -eq 0 ]
+  [[ "$output" == $'updated\t'*$'\tv1.0.0\tv1.1.0\t-' ]]
+}
+
 @test "dev update safety: a non-version hook ref freezes only at matching provenance" {
   cat > "$DEV_PROJECT/pre-commit.original.yaml" <<'EOF'
 repos:
@@ -166,6 +186,30 @@ EOF
   [ "$status" -eq 1 ]
   [ "$(cat "$DEV_PROJECT/pre-commit.candidate.yaml")" = \
     "$mismatched_before" ]
+}
+
+@test "dev update safety: a comment beside a branch or tag is not its version" {
+  local expected reference proposal
+  while IFS='|' read -r expected reference proposal; do
+    printf 'repos:\n  - repo: https://example.invalid/hooks\n    rev: %s\n' \
+      "$reference" > "$DEV_PROJECT/pre-commit.original.yaml"
+    printf 'repos:\n  - repo: https://example.invalid/hooks\n    rev: %s # frozen: %s\n' \
+      bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb "$proposal" \
+      > "$DEV_PROJECT/pre-commit.candidate.yaml"
+    run run_zsh '
+      _dev_precommit_sanitize_plan \
+        "$DEV_PROJECT/pre-commit.original.yaml" \
+        "$DEV_PROJECT/pre-commit.candidate.yaml"
+    '
+    printf '%s -> %s: status %s\n' "$reference" "$proposal" "$status"
+    [ "$status" -eq "$expected" ]
+  done <<'EOF'
+1|main  # v1.0.0|v2.0.0
+1|main  # frozen: v1.0.0|v2.0.0
+1|v2.0.0  # frozen: v1.0.0|v1.5.0
+0|main  # v1.0.0|main
+0|abcdef1  # v1.0.0|v2.0.0
+EOF
 }
 
 @test "dev update safety: full maintenance decline starts no mutation" {
@@ -252,6 +296,12 @@ EOF
 
 @test "dev update safety: full maintenance executes its advertised infrastructure set" {
   write_precommit_project
+  # Only programs on PATH count, and the host may have neither.
+  local tool
+  for tool in terraform tflint; do
+    printf '#!/bin/sh\nexit 0\n' > "$TEST_MOCK_BIN/$tool"
+    chmod -- 755 "$TEST_MOCK_BIN/$tool"
+  done
   printf 'version = 1\n' > "$DEV_PROJECT/uv.lock"
 
   run run_zsh '
@@ -1409,7 +1459,12 @@ PRECOMMIT
 fi
 exit 0
 EOF
-  chmod +x "$TEST_MOCK_BIN/uv"
+  # The tag of the retagged hook now names a third object.
+  cat > "$TEST_MOCK_BIN/git" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\trefs/tags/v2.0.0^{}\n' 7777777777777777777777777777777777777777
+EOF
+  chmod +x "$TEST_MOCK_BIN/uv" "$TEST_MOCK_BIN/git"
 
   run run_zsh '
     cd "$DEV_PROJECT"
@@ -1443,6 +1498,107 @@ EOF
   run_line=$(grep -n '^run --all-files --config ' "$PRECOMMIT_PHASE_LOG" \
     | cut -d: -f1)
   [ "$install_line" -lt "$run_line" ]
+}
+
+@test "dev update safety: a hook pinned to the commit of an annotated tag is current" {
+  write_precommit_project
+  # Autoupdate proposes the ID of the tag object for each of these tags.
+  cat > "$DEV_PROJECT/.pre-commit-config.yaml" <<'EOF'
+repos:
+  - repo: https://example.invalid/annotated
+    rev: 5555555555555555555555555555555555555555 # frozen: v2.0.0
+    hooks:
+      - id: annotated
+  - repo: https://example.invalid/retagged
+    rev: 7777777777777777777777777777777777777777 # frozen: v2.0.0
+    hooks:
+      - id: retagged
+  - repo: https://example.invalid/unreadable
+    rev: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # frozen: v2.0.0
+    hooks:
+      - id: unreadable
+  - repo: https://example.invalid/oversized
+    rev: cccccccccccccccccccccccccccccccccccccccc # frozen: v2.0.0
+    hooks:
+      - id: oversized
+  - repo: https://example.invalid/twin
+    rev: dddddddddddddddddddddddddddddddddddddddd # frozen: v2.0
+    hooks:
+      - id: twin
+  - repo: https://example.invalid/other-twin
+    rev: eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee # frozen: v2.0
+    hooks:
+      - id: other-twin
+EOF
+  cp "$DEV_PROJECT/.pre-commit-config.yaml" "$HOME/original.yaml"
+
+  cat > "$TEST_MOCK_BIN/uv" <<'EOF'
+#!/usr/bin/env bash
+[[ "${1:-}" == sync ]] || exit 0
+mkdir -p .venv/bin
+cat > .venv/bin/python <<'PYTHON'
+#!/usr/bin/env bash
+[[ "${4:-}" != pre_commit ]]
+PYTHON
+cat > .venv/bin/pre-commit <<'PRECOMMIT'
+#!/usr/bin/env bash
+[[ "${1:-}" == autoupdate ]] || exit 0
+sed -e 's/rev: 5\{40\}/rev: 6666666666666666666666666666666666666666/' \
+  -e 's/rev: 7\{40\}/rev: 8888888888888888888888888888888888888888/' \
+  -e 's/rev: a\{40\}/rev: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/' \
+  -e 's/rev: [cde]\{40\}/rev: 1212121212121212121212121212121212121212/' \
+  -e 's/v2\.0$/v2.0.0/' "$4" > "$HOME/proposed.yaml"
+cat "$HOME/proposed.yaml" > "$4"
+PRECOMMIT
+chmod +x .venv/bin/python .venv/bin/pre-commit
+EOF
+  cat > "$TEST_MOCK_BIN/git" <<'EOF'
+#!/usr/bin/env bash
+printf '%s|%s|%s\n' "$PWD" "${GIT_DIR-unset}" "$*" >> "$HOME/git.log"
+case "$*" in
+  'ls-remote -- https://example.invalid/annotated refs/tags/v2.0.0^{}')
+    printf '%s\trefs/tags/v2.0.0^{}\n' 5555555555555555555555555555555555555555 ;;
+  'ls-remote -- https://example.invalid/retagged refs/tags/v2.0.0^{}')
+    printf '%s\trefs/tags/v2.0.0^{}\n' 9999999999999999999999999999999999999999 ;;
+  'ls-remote -- https://example.invalid/oversized refs/tags/v2.0.0^{}')
+    printf '%s\trefs/tags/v2.0.0^{}\n%5000s\n' cccccccccccccccccccccccccccccccccccccccc x ;;
+  # A process that outlives git holds its output open.
+  'ls-remote -- https://example.invalid/twin refs/tags/v2.0.0^{}')
+    sleep 30 2>/dev/null 3>&- &
+    printf '%s\n' "$!" > "$HOME/left-behind.pid"
+    printf '%s\trefs/tags/v2.0.0^{}\n' dddddddddddddddddddddddddddddddddddddddd ;;
+  'ls-remote -- https://example.invalid/other-twin refs/tags/v2.0^{}')
+    printf '%s\trefs/tags/v2.0^{}\n' eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee ;;
+  'ls-remote -- https://example.invalid/other-twin refs/tags/v2.0.0^{}')
+    printf '%s\trefs/tags/v2.0.0^{}\n' 3434343434343434343434343434343434343434 ;;
+  *) exit 128 ;;
+esac
+EOF
+  chmod +x "$TEST_MOCK_BIN/uv" "$TEST_MOCK_BIN/git"
+
+  run run_zsh '
+    cd "$DEV_PROJECT"
+    export GIT_DIR="$DEV_PROJECT/.git"
+    _dev_pypi_latest() { print -r -- "1.0.0"; }
+    _dev_pypi_check_connectivity() { return 0; }
+    dev-update-precommit --yes
+  '
+
+  [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; false; }
+  cmp "$DEV_PROJECT/.pre-commit-config.yaml" "$HOME/original.yaml"
+  grep -Eq 'https://example.invalid/annotated +v2\.0\.0 +✔ current' <<<"$output"
+  [[ "$output" != *"Kept https://example.invalid/annotated"* ]]
+  [[ "$output" == *"Kept https://example.invalid/retagged at v2.0.0: tag moved to a different object."* ]]
+  [[ "$output" == *"Kept https://example.invalid/unreadable at v2.0.0: tag has another object ID and its commit could not be read."* ]]
+  [[ "$output" == *"Kept https://example.invalid/oversized at v2.0.0: tag has another object ID and its commit could not be read."* ]]
+  # The proposed tag decides, also when it spells the version in another way.
+  grep -Eq 'https://example.invalid/twin +v2\.0 +✔ current' <<<"$output"
+  [[ "$output" == *"Kept https://example.invalid/other-twin at v2.0: tag of the same version names another commit."* ]]
+  kill -0 "$(cat "$HOME/left-behind.pid")"
+  kill -KILL "$(cat "$HOME/left-behind.pid")"
+  # The query runs outside the project and its repository.
+  [ "$(grep -c '|/dev/null|ls-remote -- ' "$HOME/git.log")" -eq 6 ]
+  ! grep -Fq "$DEV_PROJECT|" "$HOME/git.log" || false
 }
 
 @test "dev update safety: hook findings are reported after publication and never discard it" {
@@ -1865,6 +2021,32 @@ EOF
   [[ "$output" == *"project pre-commit runner is unavailable"* ]]
   grep -Fxq 'sync --all-groups' "$UV_UPDATE_LOG"
   [ ! -e "$GLOBAL_PRECOMMIT_LOG" ]
+}
+
+@test "dev update safety: an interrupted hook sync is not reported as a failed one" {
+  write_precommit_project
+  cat > "$TEST_MOCK_BIN/uv" <<'EOF'
+#!/usr/bin/env bash
+[[ "${1:-}" != sync ]] || exit "$SYNC_STATUS"
+exit 0
+EOF
+  chmod +x "$TEST_MOCK_BIN/uv"
+  export SYNC_STATUS
+  for SYNC_STATUS in 130 143 1; do
+    run run_zsh '
+      cd "$DEV_PROJECT"
+      _dev_pypi_latest() { print -r -- "1.0.0"; }
+      _dev_pypi_check_connectivity() { return 0; }
+      dev-update-precommit --yes
+    '
+    [ "$status" -eq "$SYNC_STATUS" ]
+    if [[ "$SYNC_STATUS" == 1 ]]; then
+      [[ "$output" == *"Sync failed"* ]]
+    else
+      [[ "$output" == *"Sync interrupted; the environment may be partial."* ]]
+      [[ "$output" != *"Sync failed"* ]]
+    fi
+  done
 }
 
 @test "dev update safety: toolchain delegates uv and never invokes ambient pip" {
@@ -2328,4 +2510,109 @@ MOCK
   grep -q 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb # frozen: v1.1.0' \
     "$DEV_PROJECT/pre-commit.candidate.yaml"
   grep -q 'rev: v2.0.0' "$DEV_PROJECT/pre-commit.candidate.yaml"
+}
+
+@test "dev update safety: a shell function cannot stand in for the uv program" {
+  [[ ! -x /usr/bin/uv && ! -x /bin/uv ]] || skip "a system uv is on the base PATH"
+  write_dependency_project
+  cp "$DEV_PROJECT/pyproject.toml" "$HOME/original"
+  ln -s "$(_zdx_test_python_path 11)" "$TEST_MOCK_BIN/python3"
+
+  run run_zsh '
+    cd "$DEV_PROJECT"
+    path=("$TEST_MOCK_BIN" /usr/bin /bin)
+    uv() { print -r -- FUNCTION-UV; }
+    _dev_pypi_check_connectivity() { return 0; }
+    _dev_pypi_prefetch() { return 0; }
+    _dev_pypi_latest() { print -r -- 2.0.0; }
+    dev-update-deps --yes
+    integer deps_status=$?
+    dev-update-lock
+    integer lock_status=$?
+    print -r -- "repos: []" > .pre-commit-config.yaml
+    dev-update-precommit --yes
+    print -r -- "statuses=$deps_status/$lock_status/$?"
+  '
+
+  [[ "$output" == *"statuses=1/1/1"* ]]
+  [ "$(printf '%s\n' "$output" | grep -c 'uv is not installed as a program')" -eq 3 ]
+  [[ "$output" != *"FUNCTION-UV"* && "$output" != *"Backup saved"* ]]
+  cmp "$HOME/original" "$DEV_PROJECT/pyproject.toml"
+}
+
+@test "dev update safety: the uv checked before consent is the one that runs" {
+  write_python_venv_project
+  export UV_UPDATE_LOG="$TEST_TEMP_DIR/uv-update.log"
+  : > "$UV_UPDATE_LOG"
+  write_python_update_uv_mock
+  mkdir -p "$HOME/later-bin"
+  cat > "$HOME/later-bin/uv" <<'EOF'
+#!/usr/bin/env bash
+printf 'later %s\n' "$*" >> "$UV_UPDATE_LOG"
+EOF
+  chmod +x "$HOME/later-bin/uv"
+
+  run run_zsh '
+    cd "$DEV_PROJECT"
+    _dev_confirm_outcome() {
+      path=("$HOME/later-bin" $path)
+      REPLY=confirmed
+    }
+    dev-update-python
+  '
+
+  [ "$status" -eq 0 ]
+  [ "$(cat "$UV_UPDATE_LOG")" = "python install --upgrade 3.11" ]
+}
+
+@test "dev update safety: an interrupted ownership query stops the tool inspection" {
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$TEST_MOCK_BIN/terraform"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$TEST_MOCK_BIN/tflint"
+  cat > "$TEST_MOCK_BIN/brew" <<'EOF'
+#!/usr/bin/env bash
+[[ "${STOPPED_QUERY:-}" == brew ]] && exit 130
+printf '%s\n' /nonexistent-brew
+EOF
+  cat > "$TEST_MOCK_BIN/dpkg-query" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+  -W) printf '%s' 'install ok installed'; [[ "${STOPPED_QUERY:-}" != status ]] || exit 130 ;;
+  -S) printf 'terraform: %s\n' "${2:-}"; [[ "${STOPPED_QUERY:-}" != owner ]] || exit 143 ;;
+esac
+EOF
+  chmod +x "$TEST_MOCK_BIN"/{terraform,tflint,brew,dpkg-query}
+
+  run run_zsh '
+    export STOPPED_QUERY=status
+    dev-update-terraform
+    print -r -- "status_query=$?"
+    export STOPPED_QUERY=owner
+    dev-update-terraform
+    print -r -- "owner_query=$?"
+    export STOPPED_QUERY=brew
+    dev-update-tflint
+    print -r -- "prefix_query=$?"
+  '
+
+  [[ "$output" == *"status_query=130"* ]]
+  [[ "$output" == *"owner_query=143"* ]]
+  [[ "$output" == *"prefix_query=130"* ]]
+  [[ "$output" != *"Managed by"* && "$output" != *"manual"* ]]
+}
+
+@test "dev update safety: a wrapper function does not hide the Terraform program's owner" {
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$TEST_MOCK_BIN/terraform"
+  cat > "$TEST_MOCK_BIN/dpkg-query" <<'EOF'
+#!/usr/bin/env bash
+[[ "${1:-}" == -W ]] && { printf '%s' 'install ok installed'; exit 0; }
+[[ -n "${2:-}" ]] || exit 2
+printf 'terraform: %s\n' "$2"
+EOF
+  chmod +x "$TEST_MOCK_BIN/terraform" "$TEST_MOCK_BIN/dpkg-query"
+
+  run run_zsh 'terraform() { command terraform "$@"; }; dev-update-terraform'
+
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Managed by APT"* ]]
+  [[ "$output" != *"installed manually"* ]]
 }

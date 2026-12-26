@@ -323,7 +323,7 @@ _sys_apt_minimal_steps_enabled() {
 }
 
 _sys_apt_automatic_takeover_enabled() {
-  case "${SYS_APT_AUTOMATIC_TAKEOVER:-1}" in
+  case "${SYS_APT_AUTOMATIC_TAKEOVER-1}" in
     1) return 0 ;;
     0) return 1 ;;
     *)
@@ -461,6 +461,7 @@ _sys_apt_plan_blocker() {
   if (( eligibility_rc != 0 )); then
     _sys_dim \
       "An automatic unattended-upgrade is active, but a safe minimal-step stop could not be verified; no signal is planned."
+    REPLY=""
     return 0
   fi
 
@@ -648,9 +649,12 @@ _sys_apt_announce_operation() {
 # in REPLY for diagnosis. It must be the last pipeline element so it runs in
 # this shell. It drains its input to end of file, so APT never receives
 # SIGPIPE, and it never reopens stderr, so a redirected log is not truncated.
+# APT prints its transaction summary before the package lines, so the last
+# summary that leaves the tail is kept in front of it.
 _sys_apt_relay_output() {
   emulate -L zsh
-  local LC_ALL=C chunk="" tail=""
+  local LC_ALL=C chunk="" tail="" dropped="" summary=""
+  local -a reply=()
   local -i limit="${1:-65536}" read_rc=0
   if ! zmodload zsh/system 2>/dev/null; then
     command cat >&2
@@ -664,25 +668,35 @@ _sys_apt_relay_output() {
     (( read_rc == 0 )) || break
     print -rn -u2 -- "$chunk"
     tail+="$chunk"
-    (( ${#tail} > limit )) && tail="${tail[-limit,-1]}"
+    (( ${#tail} > limit )) || continue
+    # Only whole lines leave the tail, so no summary is cut in two.
+    dropped="${tail[1,-limit-1]}"
+    tail="${tail[-limit,-1]}"
+    dropped+="${tail%%$'\n'*}"
+    tail="${tail#*$'\n'}"
+    _sys_apt_transaction_counts "$dropped" && summary="$REPLY"$'\n'
   done
-  REPLY="$tail"
+  REPLY="$summary$tail"
 }
 
-# reply=(upgraded installed removed held) from APT's transaction summary line.
-# Returns 1 when no summary line is present.
+# reply=(upgraded installed reinstalled downgraded removed held) from APT's
+# transaction summary line, which REPLY holds. APT omits a zero reinstalled or
+# downgraded count. Returns 1 when no summary line is present.
 _sys_apt_transaction_counts() {
   emulate -L zsh
   local line MATCH MBEGIN MEND
   local -a match=() mbegin=() mend=() counts=()
+  REPLY=""
   reply=()
   for line in "${(@f)1}"; do
     line="${line%$'\r'}"
     if [[ "$line" =~ '^([0-9]+) upgraded, ([0-9]+) newly installed, ([0-9]+ reinstalled, )?([0-9]+ downgraded, )?([0-9]+) to remove and ([0-9]+) not upgraded[.]$' ]]; then
-      counts=("${match[1]}" "${match[2]}" "${match[5]}" "${match[6]}")
+      REPLY="$line"
+      counts=("${match[1]}" "${match[2]}" "${${match[3]%% *}:-0}"
+        "${${match[4]%% *}:-0}" "${match[5]}" "${match[6]}")
     fi
   done
-  (( ${#counts} == 4 )) || return 1
+  (( ${#counts} == 6 )) || return 1
   reply=("${counts[@]}")
 }
 
@@ -692,6 +706,7 @@ _sys_apt_display_source() {
   emulate -L zsh
   setopt EXTENDED_GLOB
   local source="${1-}"
+  local -a match=() mbegin=() mend=()
   source="${source//(#b)([a-zA-Z][a-zA-Z0-9+.-]#:\/\/)[^\/@[:space:]]##@/${match[1]}}"
   (( ${#source} > 120 )) && source="${source[1,119]}…"
   REPLY="${(V)source}"
@@ -784,13 +799,13 @@ _sys_apt_index_failures() {
       pending_source="${match[1]}"
     elif [[ "$line" =~ 'GPG error: ([^ ]+ [^ :]+)[^:]*: (.*)$' ]]; then
       _sys_apt_index_record "${match[1]}" "${match[2]}"
-    elif [[ "$line" =~ "The repository '([^']+)' (.*)$" ]]; then
-      source="${match[1]% Release}"
+    elif [[ "$line" =~ "(The repository|^E: Repository) '([^']+)' (.*)$" ]]; then
+      source="${match[2]% Release}"
       source="${source% InRelease}"
-      _sys_apt_index_record "$source" "${match[2]}"
-    elif [[ "$line" =~ '^E: Failed to fetch ([^ ]+)[[:space:]]+(.*)$' ]]; then
-      source="${match[1]}"
-      reason="${match[2]}"
+      _sys_apt_index_record "$source" "${match[3]}"
+    elif [[ "$line" =~ '^E: (Failed to fetch|Release file for) ([^ ]+)[[:space:]]+(.*)$' ]]; then
+      source="${match[2]}"
+      reason="${match[3]}"
       if [[ "$source" =~ '^(.+)/dists/([^/]+)/' ]]; then
         source="${match[1]} ${match[2]}"
       fi
@@ -913,19 +928,27 @@ _sys_apt_report_index_failure() {
 # Usage: _sys_apt_transaction_outcome <upgrade-tail> <autoremove-tail> <reboot>
 #   [<renewed-key-label>]
 _sys_apt_transaction_outcome() {
+  # FORCE_FLOAT would turn the counts into decimal fractions.
+  setopt LOCAL_OPTIONS NO_FORCE_FLOAT
   local upgrade_tail="${1-}" autoremove_tail="${2-}" reboot_state="${3-}"
   local renewed_label="${4-}"
   local -a counts=() removed=()
   local outcome=done detail="transaction completed" suffix="."
-  if _sys_apt_transaction_counts "$upgrade_tail"; then
-    counts=("${reply[@]}")
-    removed=(0 0 0 0)
-    _sys_apt_transaction_counts "$autoremove_tail" && removed=("${reply[@]}")
-    local -i upgraded="${counts[1]}" installed="${counts[2]}" held="${counts[4]}"
-    local -i removed_total=$(( counts[3] + removed[3] ))
-    if (( upgraded + installed + removed_total > 0 )); then
+  _sys_apt_transaction_counts "$upgrade_tail" && counts=("${reply[@]}")
+  _sys_apt_transaction_counts "$autoremove_tail" && removed=("${reply[@]}")
+  if (( ${#counts} && ${#removed} )); then
+    # Both summaries count the packages that stay held back.
+    local -i index changes=0
+    local -i held=$(( counts[6] > removed[6] ? counts[6] : removed[6] ))
+    for index in {1..5}; do
+      (( counts[index] += removed[index], changes += counts[index] ))
+    done
+    if (( changes > 0 )); then
       outcome=updated
-      detail="$upgraded upgraded, $installed newly installed, $removed_total removed"
+      detail="${counts[1]} upgraded, ${counts[2]} newly installed, "
+      (( counts[3] == 0 )) || detail+="${counts[3]} reinstalled, "
+      (( counts[4] == 0 )) || detail+="${counts[4]} downgraded, "
+      detail+="${counts[5]} removed"
     else
       outcome=current
       detail="no package changes"
@@ -933,7 +956,7 @@ _sys_apt_transaction_outcome() {
     (( held > 0 )) && detail+=", $held held back"
   fi
   if [[ -n "$renewed_label" ]]; then
-    if [[ "$outcome" == done ]]; then
+    if [[ "$detail" == "transaction completed" ]]; then
       detail="$renewed_label"
     else
       detail+=", $renewed_label"
@@ -944,19 +967,31 @@ _sys_apt_transaction_outcome() {
     required) detail+=", reboot required" ;;
     unknown)  detail+=", reboot status unknown" ;;
   esac
-  if [[ "$outcome" == current ]]; then
-    suffix="; no package changes were needed."
-    [[ "$detail" == "no package changes" ]] || suffix=": $detail."
-  elif [[ "$outcome" == updated ]]; then
-    suffix=": $detail."
-  fi
+  case "$detail" in
+    "transaction completed"*) ;;
+    "no package changes") suffix="; no package changes were needed." ;;
+    *) suffix=": $detail." ;;
+  esac
   reply=("$outcome" "$detail" "$suffix")
 }
 
-# Runs one announced `apt-get update --error-on=any` with update-apt's
-# dynamically scoped privilege prefix, trusted env program, environment, and
-# policy. Its output stays live. REPLY: the bounded output tail. Returns APT's
-# status.
+# Runs one APT operation as the first stage of the pipeline into the relay, with
+# update-apt's dynamically scoped privilege prefix, trusted env program,
+# environment and policy. This process outlives a Ctrl-C and waits for APT to
+# stop, so update-apt can still audit the package state. Status 194 stands for
+# an interruption (see _sys_pipe_producer).
+_sys_apt_operation() {
+  local -i stopped=0 operation_rc=0
+  trap 'stopped=1' INT
+  command "${privilege_prefix[@]}" "$apt_env_program" -i \
+    "${apt_environment[@]}" \
+    apt-get "${apt_policy[@]}" "$@" </dev/null 2>&1 || operation_rc=$?
+  (( ! stopped && operation_rc != 130 )) || return 194
+  return $operation_rc
+}
+
+# Runs one announced `apt-get update --error-on=any`. Its output stays live.
+# REPLY: the bounded output tail. Returns APT's status.
 _sys_apt_index_update() {
   local -a phase_status=()
   _sys_apt_announce_operation "$verbose" "$privilege_label" \
@@ -965,11 +1000,9 @@ _sys_apt_index_update() {
   # APT otherwise returns success for some download failures while retaining
   # old indexes. The supported flag makes an incomplete refresh fail before
   # package mutation; older APT versions refuse the unsupported option.
-  { command "${privilege_prefix[@]}" "$apt_env_program" -i \
-      "${apt_environment[@]}" \
-      apt-get "${apt_policy[@]}" update --error-on=any </dev/null 2>&1 } \
-    | _sys_apt_relay_output
+  _sys_apt_operation update --error-on=any | _sys_apt_relay_output
   phase_status=("${pipestatus[@]}")
+  (( phase_status[1] == 194 )) && return 130
   return "${phase_status[1]}"
 }
 
@@ -1084,6 +1117,17 @@ update-apt() {
       "APT is not the active package manager"
     return
   }
+  # An invalid setting fails closed before APT runs, even for a simulation.
+  local setting_check
+  local -i setting_rc=0
+  for setting_check in _sys_apt_automatic_takeover_enabled \
+    _sys_apt_key_renewal_enabled; do
+    setting_rc=0
+    "$setting_check" || setting_rc=$?
+    (( setting_rc <= 1 )) || return $setting_rc
+  done
+  local ZDX_VERBOSE="${ZDX_VERBOSE:-}"
+  (( verbose )) && ZDX_VERBOSE=1
   # Pin PATH only after the shared capability registry is populated, so a
   # direct first invocation cannot cache host probes taken under this narrow
   # PATH for the rest of the shell session.
@@ -1122,7 +1166,7 @@ update-apt() {
   local simulation candidate_count=""
   local -i simulation_rc=0
   simulation=$(
-    _sys_run_with_timeout 30 \
+    _sys_run_bounded_probe 30 16777216 \
       "$apt_env_program" -i "${apt_environment[@]}" \
       apt-get "${apt_policy[@]}" -s full-upgrade </dev/null 2>/dev/null
   ) || simulation_rc=$?
@@ -1263,11 +1307,9 @@ update-apt() {
       _sys_apt_announce_operation "$verbose" "$privilege_label" \
         "$apt_env_program" "$apt_environment_label" "$apt_policy_label" \
         full-upgrade -y || return 2
-      { command "${privilege_prefix[@]}" "$apt_env_program" -i \
-          "${apt_environment[@]}" \
-          apt-get "${apt_policy[@]}" full-upgrade -y </dev/null 2>&1 } \
-        | _sys_apt_relay_output
+      _sys_apt_operation full-upgrade -y | _sys_apt_relay_output
       phase_status=("${pipestatus[@]}")
+      (( phase_status[1] == 194 )) && phase_status[1]=130
       upgrade_tail="$REPLY"
       if (( phase_status[1] == 130 || phase_status[1] == 143 )); then
         transaction_rc=${phase_status[1]}
@@ -1281,11 +1323,9 @@ update-apt() {
       _sys_apt_announce_operation "$verbose" "$privilege_label" \
         "$apt_env_program" "$apt_environment_label" "$apt_policy_label" \
         autoremove -y || return 2
-      { command "${privilege_prefix[@]}" "$apt_env_program" -i \
-          "${apt_environment[@]}" \
-          apt-get "${apt_policy[@]}" autoremove -y </dev/null 2>&1 } \
-        | _sys_apt_relay_output
+      _sys_apt_operation autoremove -y | _sys_apt_relay_output
       phase_status=("${pipestatus[@]}")
+      (( phase_status[1] == 194 )) && phase_status[1]=130
       autoremove_tail="$REPLY"
       if (( phase_status[1] == 130 || phase_status[1] == 143 )); then
         transaction_rc=${phase_status[1]}

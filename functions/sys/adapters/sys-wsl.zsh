@@ -91,16 +91,19 @@ _sys_wsl_cmd_program() {
   REPLY="$program"
 }
 
-# True when <path>, or the file it resolves to, lies on a Windows drive that
-# WSL mounts below /mnt/<drive letter>/, such as a program the appended
-# Windows PATH provides. It runs on Windows through interop, so Linux tool
-# steps and diagnostics never treat it as this host's tool.
+# True when <path>, or the file it resolves to, is a .exe file or lies on a
+# Windows drive that WSL mounts below /mnt/<drive letter>/, such as a program
+# the appended Windows PATH provides. It runs on Windows through interop, so
+# Linux tool steps and diagnostics never treat it as this host's tool.
 _sys_wsl_windows_program() {
-  local program="${1:-}" REPLY
+  local program="${1:-}" candidate REPLY
   [[ "$program" == /* ]] || return 1
   _sys_wsl_drive_root
-  [[ "$program" == "$REPLY"/[a-z]/* \
-    || "${program:A}" == "$REPLY"/[a-z]/* ]]
+  for candidate in "$program" "${program:P}"; do
+    [[ "$candidate" == "$REPLY"/[a-zA-Z]/* || "${candidate:l}" == *.exe ]] \
+      && return 0
+  done
+  return 1
 }
 
 _sys_wsl_diag_os_name() {
@@ -159,7 +162,8 @@ _sys_wsl_diag_release() {
   fi
 }
 
-# stdout: Windows version when interop is available.
+# stdout: Windows version when interop is available. Interop queries get a
+# closed stdin, because a Windows program can drain the caller's input.
 _sys_wsl_diag_windows_version() {
   emulate -L zsh
   local MATCH MBEGIN MEND
@@ -170,7 +174,7 @@ _sys_wsl_diag_windows_version() {
   _sys_wsl_cmd_program || return 3
   cmd_program="$REPLY"
   version_output=$(
-    _sys_run_bounded_probe 5 65536 "$cmd_program" /c ver 2>/dev/null
+    _sys_run_bounded_probe 5 65536 "$cmd_program" /c ver </dev/null 2>/dev/null
   ) \
     || return 1
   version_output="${version_output//$'\r'/}"
@@ -203,6 +207,7 @@ _sys_wsl_interface_name_valid() {
   emulate -L zsh
   local MATCH MBEGIN MEND
   local -a match=() mbegin=() mend=()
+  local LC_ALL=C
   [[ "${1:-}" =~ '^[A-Za-z0-9_.:@-]{1,15}$' \
     && "${1:-}" != . && "${1:-}" != .. ]]
 }
@@ -256,10 +261,11 @@ _sys_wsl_read_config_text() {
 # stdout TSV records parsed from INI text such as /etc/wsl.conf or .wslconfig,
 # with lines counted from 1:
 #   setting<TAB>line<TAB>section<TAB>key<TAB>value
-#   malformed<TAB>line<TAB>reason
+#   malformed<TAB>line<TAB>reason[<TAB>section<TAB>key]
 # Comments start with # or ;. Keys and values lose surrounding whitespace, and
 # a value loses one pair of surrounding double quotes. A value that still
-# holds a control character is malformed, so a record never spans fields.
+# holds a control character is malformed, so a record never spans fields; its
+# record names the setting instead of the value.
 _sys_wsl_diag_ini_records() {
   emulate -L zsh
   local MATCH MBEGIN MEND
@@ -275,7 +281,12 @@ _sys_wsl_diag_ini_records() {
     trimmed="${${line##[[:space:]]#}%%[[:space:]]#}"
     [[ -z "$trimmed" || "$trimmed" == [\#\;]* ]] && continue
     if [[ "$trimmed" == \[* ]]; then
-      if [[ "$trimmed" =~ '^\[[[:space:]]*([A-Za-z0-9._-]+)[[:space:]]*\]$' ]]; then
+      # Only the names are matched in the C locale: it would not see the C1
+      # control characters that the value check below rejects.
+      if () {
+        local LC_ALL=C
+        [[ "$trimmed" =~ '^\[[[:space:]]*([A-Za-z0-9._-]+)[[:space:]]*\]$' ]]
+      }; then
         section="${match[1]}"
         section_state=1
       else
@@ -291,7 +302,7 @@ _sys_wsl_diag_ini_records() {
     fi
     key="${${${trimmed%%=*}##[[:space:]]#}%%[[:space:]]#}"
     value="${${${trimmed#*=}##[[:space:]]#}%%[[:space:]]#}"
-    if [[ ! "$key" =~ '^[A-Za-z0-9._-]+$' ]]; then
+    if ! () { local LC_ALL=C; [[ "$key" =~ '^[A-Za-z0-9._-]+$' ]] }; then
       print -r -- "malformed"$'\t'"$line_number"$'\t'"invalid key"
       continue
     fi
@@ -307,7 +318,7 @@ _sys_wsl_diag_ini_records() {
       value="${value[2,-2]}"
     fi
     if [[ "$value" == *[[:cntrl:]]* ]]; then
-      print -r -- "malformed"$'\t'"$line_number"$'\t'"control character in value"
+      print -r -- "malformed"$'\t'"$line_number"$'\t'"control character in value"$'\t'"$section"$'\t'"$key"
       continue
     fi
     print -r -- "setting"$'\t'"$line_number"$'\t'"$section"$'\t'"$key"$'\t'"$value"
@@ -433,7 +444,8 @@ _sys_wsl_diag_enabled_service_units() {
   local -i unit_count=0
   for unit in "$wants_dir"/*.service(N); do
     unit_name="${unit:t}"
-    [[ "$unit_name" =~ '^[A-Za-z0-9@._:-]{1,128}$' ]] || continue
+    () { local LC_ALL=C; [[ "$unit_name" =~ '^[A-Za-z0-9@._:-]{1,128}$' ]] } \
+      || continue
     (( ++unit_count <= 64 )) || break
     print -r -- "$unit_name"
   done
@@ -451,9 +463,11 @@ _sys_wsl_windows_path_valid() {
   REPLY=""
   windows_path="${windows_path//$'\r'/}"
   windows_path="${${windows_path##[[:space:]]#}%%[[:space:]]#}"
-  [[ ${#windows_path} -le 260 \
-    && "$windows_path" =~ '^[A-Za-z]:\\[^"<>|?*%]*$' \
-    && "$windows_path" != *[[:cntrl:]]* ]] || return 1
+  [[ ${#windows_path} -le 260 && "$windows_path" != *[[:cntrl:]]* ]] \
+    && () {
+      local LC_ALL=C
+      [[ "$windows_path" =~ '^[A-Za-z]:\\[^"<>|?*%]*$' ]]
+    } || return 1
   REPLY="$windows_path"
 }
 
@@ -477,7 +491,7 @@ _sys_wsl_diag_windows_profile() {
     program="$REPLY"
     answer=$(
       _sys_run_bounded_probe "$deadline" 4096 "$program" USERPROFILE \
-        2>/dev/null
+        </dev/null 2>/dev/null
     ) || answer=""
     _sys_wsl_windows_path_valid "$answer" && windows_path="$REPLY"
   fi
@@ -486,7 +500,7 @@ _sys_wsl_diag_windows_profile() {
     answer=$(
       builtin cd -q -- "${program:h}" 2>/dev/null
       _sys_run_bounded_probe "$deadline" 4096 \
-        "$program" /c echo '%USERPROFILE%' 2>/dev/null
+        "$program" /c echo '%USERPROFILE%' </dev/null 2>/dev/null
     ) || answer=""
     _sys_wsl_windows_path_valid "$answer" && windows_path="$REPLY"
   fi
@@ -496,7 +510,8 @@ _sys_wsl_diag_windows_profile() {
   if _sys_tool_program wslpath; then
     program="$REPLY"
     linux_path=$(
-      _sys_run_bounded_probe 3 4096 "$program" -u "$windows_path" 2>/dev/null
+      _sys_run_bounded_probe 3 4096 "$program" -u "$windows_path" \
+        </dev/null 2>/dev/null
     ) || linux_path=""
     linux_path="${linux_path//$'\r'/}"
   fi
@@ -505,8 +520,10 @@ _sys_wsl_diag_windows_profile() {
       _sys_wsl_drive_root
       drive_root="$REPLY"
     fi
-    local rest="${windows_path[4,-1]}"
-    linux_path="${drive_root%/}/${(L)windows_path[1]}${rest:+/${rest//\\//}}"
+    local rest="${windows_path[4,-1]}" drive=""
+    # The drive letter is ASCII; a Turkish locale would fold I to a dotless i.
+    () { local LC_ALL=C; drive="${(L)windows_path[1]}" }
+    linux_path="${drive_root%/}/${drive}${rest:+/${rest//\\//}}"
   fi
   linux_path="${linux_path%/}"
   [[ "$linux_path" == /?* && "$linux_path" != *[[:cntrl:]]* \

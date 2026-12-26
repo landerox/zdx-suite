@@ -15,7 +15,8 @@ setup() {
   git -C "$AGENT_ROOT" init -q
   printf '.tmp/\n.claude/\n' > "$AGENT_ROOT/.gitignore"
   printf 'print -r -- original\n' > "$AGENT_ROOT/example.zsh"
-  git -C "$AGENT_ROOT" add -- .gitignore example.zsh
+  git -C "$AGENT_ROOT" add -- .gitignore example.zsh agent-tools
+  git -C "$AGENT_ROOT" -c user.name=Test -c user.email=test@example.invalid commit -qm base
   : > "$AGENT_CALLS"
   cat > "$TEST_MOCK_BIN/just" <<SH
 #!$BASH
@@ -73,6 +74,60 @@ SH
   [ "$status" -eq 0 ]
   [ -z "$output" ]
   [ ! -s "$AGENT_CALLS" ]
+}
+
+@test "agent tools: inherited load guards skip neither an entrypoint nor its helpers" {
+  export _ZDX_AGENT_CHECK_SOURCED=1 _ZDX_AGENT_HOOK_SOURCED=1 _ZDX_AGENT_INSTALL_SOURCED=1
+  export _ZDX_AGENT_CHECKS_SOURCED=1 _ZDX_AGENT_POLICY_SOURCED=1
+  run -2 zsh -f "$AGENT_ROOT/agent-tools/check.zsh" extra
+  run -0 zsh -f "$AGENT_ROOT/agent-tools/check.zsh"
+  [ "$(cat "$AGENT_CALLS")" = check ]
+  [ -f "$AGENT_ROOT/.tmp/agent-tools/gate.json" ]
+  run -0 zsh -f "$AGENT_ROOT/agent-tools/install.zsh" --dry-run
+  [[ "$output" == *"link the five repository skills"* ]]
+  agent_payload PreToolUse Write
+  run -0 agent_hook claude
+  run -0 jq -e '.hookSpecificOutput.hookEventName == "PreToolUse"' "$AGENT_RESPONSE"
+}
+
+@test "agent tools: loading under ALL_EXPORT exports no guard or repository root" {
+  run -0 zsh -f -c '
+    emulate -R zsh
+    setopt all_export
+    scripts=(hook install check hooks/checks hooks/policy)
+    for pass in first second; do
+      for script in $scripts; do
+        source "$AGENT_ROOT/agent-tools/$script.zsh" || exit 1
+      done
+      for name in ${(ok)parameters[(I)_ZDX_AGENT_*]}; do
+        [[ "${parameters[$name]}" == *export* ]] && print -r -- "$pass: $name"
+      done
+      # A guard exported by hand is reset by the next load.
+      export ${(k)parameters[(I)_ZDX_AGENT_*_SOURCED]}
+    done
+    exit 0
+  '
+  [ -z "$output" ]
+}
+
+@test "agent tools: every section a skill names exists in a document it links" {
+  local skill document section headings="$TEST_TEMP_DIR/headings" checked=0
+  for skill in "$AGENT_ROOT"/agent-tools/skills/*/SKILL.md; do
+    : > "$headings"
+    while IFS= read -r document; do
+      document="$TEST_SUITE_ROOT/${document#*../../../}"
+      [ -f "$document" ]
+      sed -n 's/^##* //p' "$document" >> "$headings"
+    done < <(grep -oE '\]\([^)#]+\.md' "$skill")
+    while IFS= read -r section; do
+      grep -Fxq -- "$section" "$headings" || {
+        printf '%s names a missing section: %s\n' "${skill#"$AGENT_ROOT/"}" "$section"
+        return 1
+      }
+      checked=$((checked + 1))
+    done < <(tr '\n' ' ' < "$skill" | grep -oE '[*][*][^*]+[*][*]' | sed 's/[*]//g; s/  */ /g')
+  done
+  [ "$checked" -gt 0 ]
 }
 
 @test "agent tools: installer dry run previews without publishing directories or files" {
@@ -157,6 +212,24 @@ SH
   [ ! -e "$HOME/.codex" ]
 }
 
+@test "agent tools: input that is not exactly one JSON document is refused" {
+  local settings="$AGENT_ROOT/.claude/settings.local.json" content
+  mkdir -m 700 "$AGENT_ROOT/.claude"
+  for content in '{"kept":1}{"kept":2}' '[]{}' '[]' ''; do
+    printf '%s\n' "$content" > "$settings"
+    chmod 600 "$settings"
+    run -1 zsh -f "$AGENT_ROOT/agent-tools/install.zsh" --yes
+    [ "$(cat "$settings")" = "$content" ]
+    [ ! -e "$HOME/.codex" ]
+  done
+
+  agent_payload PreToolUse Write one-call
+  cat "$AGENT_PAYLOAD" "$AGENT_PAYLOAD" > "$TEST_TEMP_DIR/two-events.json"
+  cat "$TEST_TEMP_DIR/two-events.json" > "$AGENT_PAYLOAD"
+  run -2 agent_hook claude
+  [ ! -s "$AGENT_RESPONSE" ]
+}
+
 @test "agent tools: concurrent configuration edits are preserved when a merge is refused" {
   mkdir -m 700 "$HOME/.codex"
   printf '{"original":true}\n' > "$HOME/.codex/hooks.json"
@@ -230,6 +303,44 @@ SH
     [ -f "$state_file" ] || continue
     [[ "$(cat "$state_file")" != *fixture-private-tool-identifier* ]]
   done
+}
+
+@test "agent tools: a full snapshot store never hides a change made by a shell command" {
+  local state="$AGENT_ROOT/.tmp/agent-tools" evicted index
+  for evicted in no yes; do
+    rm -rf "$state"
+    agent_payload PreToolUse Bash shell-call
+    run -0 agent_hook claude
+    touch -t 200101010101 "$state"/before-*
+    for ((index = 0; index < 255; index++)); do
+      printf 'outstanding\n' > "$state/before-$index"
+    done
+    chmod -- 600 "$state"/before-*
+    if [[ "$evicted" == yes ]]; then
+      # A newer call makes room by dropping the oldest comparison.
+      agent_payload PreToolUse Bash newer-call
+      run -0 agent_hook claude
+    fi
+    [ "$(find "$state" -name 'before-*' | wc -l)" -eq 256 ]
+
+    printf 'print -r -- "changed %s"\n' "$evicted" > "$AGENT_ROOT/example.zsh"
+    agent_payload PostToolUse Bash shell-call
+    run -0 agent_hook claude
+    agent_payload Stop Bash
+    run -0 agent_hook claude
+    run -0 jq -e '.decision == "block"' "$AGENT_RESPONSE"
+  done
+}
+
+@test "agent tools: a finished shell call without a tool ID counts as a change" {
+  agent_payload PreToolUse Bash
+  run -0 agent_hook claude
+  printf 'print -r -- changed\n' > "$AGENT_ROOT/example.zsh"
+  agent_payload PostToolUse Bash
+  run -0 agent_hook claude
+  agent_payload Stop Bash
+  run -0 agent_hook claude
+  run -0 jq -e '.decision == "block"' "$AGENT_RESPONSE"
 }
 
 @test "agent tools: typed edits report syntax failures with clean JSON protocol output" {

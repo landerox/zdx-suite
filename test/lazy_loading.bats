@@ -190,12 +190,12 @@ ZSH
 emulate -R zsh
 command mkdir -p "$HOME/fake-modules"
 _ZDX_FUNCTIONS_DIR="$HOME/fake-modules"
-print -r -- 'return 23' > "$_ZDX_FUNCTIONS_DIR/dev-menu.zsh"
-dev-menu >/dev/null 2>&1
-[[ $? == 23 && ${+functions[dev-menu]} == 1 ]] || exit 31
-print -r -- 'dev-menu() { printf "<%s>\n" "$@"; }' > "$_ZDX_FUNCTIONS_DIR/dev-menu.zsh"
+print -r -- 'return 23' > "$_ZDX_FUNCTIONS_DIR/zdx-menu.zsh"
+zdx-menu >/dev/null 2>&1
+[[ $? == 23 && ${+functions[zdx-menu]} == 1 ]] || exit 31
+print -r -- 'zdx zdx-menu() { printf "<%s>\n" "$@"; }' > "$_ZDX_FUNCTIONS_DIR/zdx-menu.zsh"
 setopt ksh_arrays
-dev-menu 'one two' --literal > "$HOME/retry.data"
+zdx-menu 'one two' --literal > "$HOME/retry.data"
 local call_rc=$? kept="${options[ksharrays]}"
 unsetopt ksh_arrays
 [[ $call_rc == 0 && "$kept" == on ]] || exit 32
@@ -269,6 +269,63 @@ _loading_recovery_copy() {
   '
   [ "$status" -eq 0 ]
   [ "$output" = $'first=7 retry=0\npreserved' ]
+}
+
+@test "loading recovery: an eager load without a suite's commands fails and can be retried" {
+  _loading_recovery_copy
+  # An empty file sources cleanly and defines nothing.
+  : > "$LOADING_COPY/functions/sys-menu.zsh"
+  run zsh -f -c '
+    emulate -R zsh
+    cd "$HOME" || exit 90
+    ZDX_EAGER_LOAD=1
+    source "$LOADING_COPY/functions.zsh"
+    print -r -- "first=$? loaded=${_ZDX_FUNCTIONS_SOURCED-no}"
+    command cp -- "$TEST_SUITE_ROOT/functions/sys-menu.zsh" "$LOADING_COPY/functions/" \
+      || exit 91
+    source "$LOADING_COPY/functions.zsh"
+    print -r -- "retry=$? loaded=${_ZDX_FUNCTIONS_SOURCED-no}"
+    sys-menu --help > /dev/null 2>&1
+    print -r -- "help=$?"
+  '
+  [ "$status" -eq 0 ]
+  [ "$output" = $'zdx: failed to load sys-menu.zsh\nfirst=1 loaded=no\nretry=0 loaded=1\nhelp=0' ]
+}
+
+@test "loading recovery: a suite that misses one command fails in both modes and loads once repaired" {
+  _loading_recovery_copy
+  local module=functions/sys/sys-diag.zsh
+  perl -pi -e 's/^sys-info\(\)/sys-renamed()/' "$LOADING_COPY/$module"
+  grep -q '^sys-renamed()' "$LOADING_COPY/$module"
+  cp "$LOADING_COPY/$module" "$TEST_TEMP_DIR/incomplete.zsh"
+  run zsh -f -c '
+    emulate -R zsh
+    ZDX_EAGER_LOAD=1
+    source "$LOADING_COPY/functions.zsh"
+    print -r -- "first=$? loaded=${_ZDX_FUNCTIONS_SOURCED-no}"
+    command cp -- "$TEST_SUITE_ROOT/$1" "$LOADING_COPY/$1" || exit 91
+    source "$LOADING_COPY/functions.zsh"
+    print -r -- "retry=$? loaded=${_ZDX_FUNCTIONS_SOURCED-no}"
+    sys-info --help > /dev/null 2>&1
+    print -r -- "help=$?"
+  ' _ "$module"
+  [ "$status" -eq 0 ]
+  [ "$output" = $'zdx: failed to load sys-menu.zsh\nfirst=1 loaded=no\nretry=0 loaded=1\nhelp=0' ]
+
+  cp "$TEST_TEMP_DIR/incomplete.zsh" "$LOADING_COPY/$module"
+  run env -u TEST_TEMP_DIR -u BATS_TEST_DIRNAME ZDX_LAZY_LOAD=1 zsh -f -c '
+    emulate -R zsh
+    source "$LOADING_COPY/functions.zsh" || exit 90
+    sys-menu --help > /dev/null
+    print -r -- "first=$? guards=${(j:,:)${(@k)parameters[(I)_SYS_*_SOURCED]}}"
+    command cp -- "$TEST_SUITE_ROOT/$1" "$LOADING_COPY/$1" || exit 91
+    sys-info --help > /dev/null 2>&1
+    print -r -- "info=$?"
+    sys-menu --help > /dev/null 2>&1
+    print -r -- "menu=$?"
+  ' _ "$module"
+  [ "$status" -eq 0 ]
+  [ "$output" = $'zdx: failed to load sys-menu from sys-menu.zsh\nfirst=1 guards=\ninfo=0\nmenu=0' ]
 }
 
 @test "loading recovery: a completed source is a silent no-op preserving real commands" {
@@ -357,4 +414,53 @@ _loading_recovery_copy() {
   '
   [ "$status" -eq 0 ]
   [ "$output" = sources=1 ]
+}
+
+@test "loading: a Turkish locale does not stop a suite from loading" {
+  local locale_name
+  locale_name=$(locale -a 2>/dev/null | grep -im1 '^tr_TR\.utf-\{0,1\}8$') || true
+  if [ -z "$locale_name" ]; then
+    # A private copy of the locale needs no change to the host.
+    locale_name=tr_TR.UTF-8
+    export LOCPATH="$TEST_TEMP_DIR/locale"
+    mkdir "$LOCPATH"
+    localedef --no-archive -i tr_TR -f UTF-8 "$LOCPATH/$locale_name" 2>/dev/null \
+      || skip "needs the Turkish locale or its source files"
+  fi
+  run env -u TEST_TEMP_DIR -u BATS_TEST_DIRNAME LC_ALL="$locale_name" zsh -f -c '
+    emulate -R zsh
+    source "$TEST_SUITE_ROOT/functions.zsh" || exit 90
+    local suite="" LC_ALL="$LC_ALL"
+    for suite in sys dev; do
+      zdx "$suite" --help > /dev/null 2>&1
+      print -r -- "$suite=$?"
+    done
+    print -r -- "locale=${LC_ALL%%.*}"
+  '
+  [ "$status" -eq 0 ]
+  [ "$output" = $'sys=0\ndev=0\nlocale=tr_TR' ]
+}
+
+@test "loading: a Turkish locale keeps direct commands and their completions" {
+  use_zsh_locale tr_TR
+  local custom="$HOME/shell config"
+  mkdir -p "$custom/plugins"
+  ln -s "$TEST_SUITE_ROOT" "$custom/plugins/zdx-suite"
+  unset FPATH
+  run zsh -f -c "$TEST_ZSH_LOCALE"'
+    emulate -R zsh
+    unset TEST_TEMP_DIR BATS_TEST_DIRNAME
+    export ZSH_CUSTOM="$1" ZDOTDIR="$HOME" ZDX_LAZY_LOAD=1
+    autoload -Uz compinit
+    compinit -D -i || exit 1
+    source "$ZSH_CUSTOM/plugins/zdx-suite/zdx-suite.plugin.zsh" || exit 2
+    local name=""
+    for name in sys-info dev-run-bandit update-pipx; do
+      (( ${+functions[$name]} )) || { print -r -- "no stub for $name"; exit 3 }
+    done
+    [[ "$_comps[dev-update-actions]" == _dev-menu \
+      && "$_comps[sys-info]" == _sys-menu ]] || exit 4
+    sys-info --help > /dev/null 2>&1 || exit 5
+  ' _ "$custom"
+  [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; false; }
 }

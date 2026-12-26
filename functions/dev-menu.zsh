@@ -33,7 +33,12 @@ _dev_menu_source_module() {
   done
 
   builtin source "$module_file" || return $?
-  local sentinel="_${${module_name:r:u}//-/_}_SOURCED"
+  # Guard names are ASCII. A Turkish locale would turn i into a dotted capital.
+  local sentinel=""
+  () {
+    local LC_ALL=C
+    sentinel="_${${module_name:r:u}//-/_}_SOURCED"
+  }
   [[ "${(P)sentinel}" == 1 && "${parameters[$sentinel]-}" != *export* ]]
 }
 
@@ -359,8 +364,9 @@ _dev_interactive_select() {
 
   if ! _dev_have_command fzf; then
     _dev_error "fzf is required for the interactive Developer menu."
-    _dev_info \
-      "Install fzf with your platform package manager, or run a direct subcommand."
+    _dev_command_unusable_hint fzf \
+      || _dev_info \
+        "Install fzf with your platform package manager, or run a direct subcommand."
     return 1
   fi
 

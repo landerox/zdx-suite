@@ -92,7 +92,9 @@ A compatible existing browser and font remain prerequisites.
 VHS, creates a unique directory with mode 700 under `${TMPDIR:-/tmp}`, and
 starts the renderer with `env -i`. The recorded process gets private `HOME`,
 `ZDOTDIR`, `TMPDIR`, and XDG directories, the path
-`<recording root>/bin:/usr/bin:/bin`, a UTF-8 locale, and empty fzf defaults.
+`<recording root>/bin:/usr/bin:/bin:/usr/sbin:/sbin`, a UTF-8 locale, and empty
+fzf defaults. macOS keeps `sysctl`, `softwareupdate`, `pkgutil`, and `lsof` in
+`/usr/sbin`.
 Inherited shell startup variables, Git and uv environment overrides,
 credentials, and theme overrides do not enter that process.
 

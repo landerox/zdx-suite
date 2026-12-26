@@ -505,6 +505,9 @@ planning_failure() {
   ln -s "$TEST_MOCK_BIN/brew" "$lookup/relative-manager/brew"
   ln -s "$F505_PREFIX/Cellar/uv/1/bin/uv" "$lookup/base/uv"
   ln -s "$F505_PREFIX/Caskroom/gcloud-cli/1/bin/gcloud" "$lookup/base/gcloud"
+  # Without a manager, the same uv counts as the standalone installation.
+  mkdir -p "$HOME/.config/uv"
+  printf '{"install_prefix":"%s"}\n' "$F505_PREFIX/Cellar/uv/1" > "$HOME/.config/uv/uv-receipt.json"
   export F505_LOOKUP_ROOT="$lookup" F505_LOOKUP_MODE
   for mode in absolute relative absent function-only; do
     export F505_LOOKUP_MODE="$mode" F505_CASE="$lookup/$mode-results"

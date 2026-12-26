@@ -31,6 +31,11 @@ _SYS_CAPABILITIES=(
 )
 _SYS_CAPABILITIES_READY=1
 _sys_capabilities_refresh() { return 0; }
+# Root does not own the sandbox mocks.
+_sys_update_resolve_trusted_program() {
+  [[ "$1" == (snap|zypper) ]] || return 97
+  REPLY="$TEST_MOCK_BIN/$1"
+}
 ZSH
 }
 
@@ -413,15 +418,17 @@ write_stateful_snap() {
     'other 4.0 50 latest/stable fixture classic' \
     'other 3.0 49 latest/stable fixture classic,disabled' \
     > "$HOME/snap-revisions"
+  printf '%s\n' \
+    'Name Version Rev Size Publisher Notes' \
+    'fixture 2.0 12 1MB fixture -' \
+    'other 5.0 51 2MB fixture classic' \
+    > "$HOME/snap-plan"
   printf '#!%s\n' "$BASH" > "$TEST_MOCK_BIN/snap"
   cat >> "$TEST_MOCK_BIN/snap" <<'MOCK'
 printf 'snap %s\n' "$*" >> "$SETTLE_LOG"
 case "$*" in
   'refresh --list')
-    printf '%s\n' \
-      'Name Version Rev Size Publisher Notes' \
-      'fixture 2.0 12 1MB fixture -' \
-      'other 5.0 51 2MB fixture classic'
+    cat "$HOME/snap-plan"
     ;;
   'list --all')
     if [[ -e "$HOME/snap-refreshed" ]]; then
@@ -512,6 +519,68 @@ run_snap_step() {
   [ "$status" -eq 0 ]
   [[ "$output" == *"outcome:updated|1 snap refreshed (fixture)"* ]]
   [[ "$output" != *"other)"* ]]
+}
+
+@test "sys update settlement: Snap refreshes parallel instances under their full name" {
+  write_stateful_snap
+  cat > "$HOME/snap-plan" <<'EOF'
+Name Version Rev Size Publisher Notes
+fixture_beta1 2.0 12 1MB fixture -
+EOF
+  printf '%s\n' \
+    'Name Version Rev Tracking Publisher Notes' \
+    'fixture 1.0 11 latest/stable fixture -' \
+    'fixture_beta1 1.0 11 latest/beta fixture -' \
+    > "$HOME/snap-revisions"
+  sed 's/^fixture_beta1 1.0 11/fixture_beta1 2.0 12/' "$HOME/snap-revisions" \
+    > "$HOME/snap-revisions.next"
+
+  run run_snap_step
+
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"outcome:updated|1 snap refreshed (fixture_beta1)"* ]]
+
+  # A key is 1 to 10 lowercase letters or digits; anything else is no instance.
+  local name
+  for name in fixture_ fixture_Beta fixture_a_b fixture_12345678901; do
+    printf 'Name Version Rev Size Publisher Notes\n%s 2.0 12 1MB fixture -\n' \
+      "$name" > "$HOME/snap-plan"
+    : > "$SETTLE_LOG"
+    run run_snap_step
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"Snap returned an incomplete refresh-plan row."* ]]
+    [ "$(cat "$SETTLE_LOG")" = 'snap refresh --list' ]
+  done
+}
+
+@test "sys update settlement: Snap runs only the program that was reviewed" {
+  write_stateful_snap
+  export SETTLE_LATE_BIN="$TEST_TEMP_DIR/late-bin"
+  mkdir -p "$SETTLE_LATE_BIN"
+
+  # Another snap appears first in PATH while the user authorizes the refresh.
+  run run_zsh '
+    source "$SETTLE_CONTEXT" || return $?
+    path=("$SETTLE_LATE_BIN" $path)
+    snap() { print -r -- "function snap $*" >> "$SETTLE_LOG"; }
+    _sys_privilege_authorize() {
+      print -r -- "authorize $*" >> "$SETTLE_LOG"
+      print -rl -- "#!/bin/sh" "echo \"late snap \$*\" >> \"\$SETTLE_LOG\"" \
+        > "$SETTLE_LATE_BIN/snap"
+      chmod -- 777 "$SETTLE_LATE_BIN/snap"
+      rehash
+      reply=()
+    }
+    update-snap --yes
+  '
+
+  [ "$status" -eq 0 ]
+  [ "$(cat "$SETTLE_LOG")" = "snap refresh --list
+authorize $TEST_MOCK_BIN/snap refresh
+snap list --all
+snap refresh
+snap list --all" ]
+  [[ "$output" == *"Privileged operation: $TEST_MOCK_BIN/snap refresh"* ]]
 }
 
 @test "sys update settlement: Snap reports a neutral result without revision evidence" {
@@ -804,17 +873,9 @@ run_apt_update() {
     }
     _sys_run_with_timeout() { shift; "$@"; }
     _sys_apt_plan_blocker() { REPLY=""; }
-    _sys_resolve_privilege_prefix() { reply=(sudo -n); }
-    # update-apt fixes PATH. Keep the test executable at that boundary and
+    # update-apt fixes PATH. Name the test executable at that boundary and
     # fail the test if a bare sudo call ever reaches the shadow function.
-    command() {
-      if [[ "$1" == sudo ]]; then
-        shift
-        "$TEST_MOCK_BIN/sudo" "$@"
-      else
-        builtin command "$@"
-      fi
-    }
+    _sys_resolve_privilege_prefix() { reply=("$TEST_MOCK_BIN/sudo" -n); }
     sudo() { return 96; }
     _sys_apt_dpkg_state_clean() { return 0; }
     _sys_apt_report_reboot_requirement() { REPLY=""; }
@@ -1152,18 +1213,10 @@ assert_replaced_keyring_preserved() {
 
   run run_zsh '
     source "$ZSH_CUSTOM/functions/sys-menu.zsh" || exit 98
-    # update-apt fixes PATH. Keep the test executable at that boundary and
-    # fail the test if a bare sudo call ever reaches the shadow function.
-    command() {
-      if [[ "$1" == sudo ]]; then
-        shift
-        "$TEST_MOCK_BIN/sudo" "$@"
-      else
-        builtin command "$@"
-      fi
-    }
+    # Name the test executable and fail the test if a bare sudo call ever
+    # reaches the shadow function.
     sudo() { return 96; }
-    local -a privilege_prefix=(sudo -n) apt_key_renewed=()
+    local -a privilege_prefix=("$TEST_MOCK_BIN/sudo" -n) apt_key_renewed=()
     local -A apt_key_context=(install "$TEST_MOCK_BIN/install") apt_key_outcomes=()
     local tab=$'"'"'\t'"'"'
     local -a apt_key_pending=(
@@ -1312,10 +1365,11 @@ ZSH
   prepare_aliased_home
   # A HOME that is itself a link owned by the user.
   ln -s "$LOCK_PHYSICAL/home" "$TEST_TEMP_DIR/home-link"
-  # An owned alias inside a directory that its group can write.
+  # An owned alias inside a directory that another user can write.
+  use_test_accounts shared
   mkdir -m 770 "$TEST_TEMP_DIR/shared"
   ln -s "$LOCK_PHYSICAL" "$TEST_TEMP_DIR/shared/alias"
-  # A canonical HOME that its group can write.
+  # A canonical HOME that another user can write.
   mkdir -m 770 "$LOCK_PHYSICAL/open-home"
 
   run run_zsh '
@@ -1430,4 +1484,21 @@ MOCK
   flattened=$(printf '%s\n' "$output" | tr -s '[:space:]' ' ')
   [[ "$flattened" == *"-v, --verbose Stream tool output live and show additional detail for this run."* ]]
   [[ "$output" != *"APT invocations"* ]]
+}
+
+@test "sys update settlement: a Turkish locale names upgraded packages spelled with i" {
+  use_zsh_locale tr_TR
+  write_stateful_brew
+  printf '%s\n' sqlite > "$HOME/brew-outdated"
+  printf '%s\n' 'sqlite 3.45.0' > "$HOME/brew-versions"
+  printf '%s\n' 'sqlite 3.45.1' > "$HOME/brew-versions.next"
+
+  run run_zsh "$TEST_ZSH_LOCALE"'
+    source "$SETTLE_CONTEXT" || return $?
+    local -a reply=()
+    _sys_step_exec update-brew --yes
+    print -r -- "outcome:${reply[1]}|${reply[2]}"
+  '
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"outcome:updated|1 package upgraded (sqlite)"* ]]
 }

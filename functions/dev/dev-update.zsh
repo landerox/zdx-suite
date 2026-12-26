@@ -51,7 +51,9 @@ dev-update-terraform() {
   _dev_require_command terraform || return 1
 
   local manager
-  manager=$(_dev_detect_terraform_manager 2>/dev/null)
+  local -i detect_status=0
+  manager=$(_dev_detect_terraform_manager 2>/dev/null) || detect_status=$?
+  (( detect_status == 130 || detect_status == 143 )) && return "$detect_status"
 
   case "$manager" in
     tfenv)
@@ -107,7 +109,9 @@ dev-update-tflint() {
   _dev_require_command tflint || return 1
 
   local manager=""
-  manager=$(_dev_detect_tflint_manager 2>/dev/null)
+  local -i detect_status=0
+  manager=$(_dev_detect_tflint_manager 2>/dev/null) || detect_status=$?
+  (( detect_status == 130 || detect_status == 143 )) && return "$detect_status"
   if [[ "$manager" == "brew" ]]; then
     _dev_report_result delegated "Homebrew → sys-menu update-brew" \
       "Managed by Homebrew. Update it there: sys-menu update-brew"
@@ -153,9 +157,9 @@ _dev_update_all_step() {
   local -a reply=()
   local -i step_status=0
   if [[ -n "$timed_label" ]]; then
-    _dev_step_exec _dev_timed "$timed_label" "$@" || step_status=$?
+    _dev_step_exec _dev_timed "$timed_label" _dev_call_step "$@" || step_status=$?
   else
-    _dev_step_exec "$@" || step_status=$?
+    _dev_step_exec _dev_call_step "$@" || step_status=$?
   fi
   local outcome="${reply[1]:-done}" detail="${reply[2]:-}"
   local seconds="${reply[3]:-}"
@@ -260,7 +264,7 @@ _dev_update_all_report() {
 #   Status:    0 when every step succeeded, 1 when any step failed or was
 #              blocked, or the status of an interrupted step.
 dev-update-all() {
-  emulate -L zsh
+  local -a _DEV_CALLER_OPTIONS=("$(builtin set +o)") && emulate -L zsh
   _dev_validate_help_alone "$@" || return 2
 
   local -i auto_yes=0 dry_run=0 verbose=0
@@ -303,6 +307,8 @@ dev-update-all() {
   # Dynamically scoped for the step helpers above.
   local -i failures=0 interrupted_status=0 step_index=0 step_total=0
   local -a summary_records=() failed_labels=() retry_commands=()
+  # The fingerprint helper records a stopped program here, not in the caller.
+  local -i interrupted=0
 
   if (( dry_run )); then
     _dev_warn "DRY-RUN — dependency, hook, action, and cleanup steps only preview their plans."
@@ -405,6 +411,7 @@ dev-update-all() {
     unplanned_rows+=($'⊘\tPre-commit hooks\tnot applicable (no .pre-commit-config.yaml)')
   elif (( ! hook_scope_ready )); then
     unplanned_rows+=($'✘\tPre-commit hooks\tblocked (configuration identity or hash unavailable)')
+    blocked_steps=$(( blocked_steps + 1 ))
   else
     plan_rows+=("Pre-commit hooks"$'\t'"Trust dynamic upstream pre-commit packages and configured hook repositories; install and execute their code, including local hooks and file rewrites.")
   fi
@@ -463,7 +470,7 @@ dev-update-all() {
   # evidence to this step. Ambient Python and pip are never touched.
   _dev_update_all_step "Host toolchain" "" _dev_delegate_sys update-uv-system
 
-  if (( blocked_steps )); then
+  if (( ! network_ready )); then
     summary_records+=($'Dependency specifiers\tblocked\t\tPyPI unreachable')
     failed_labels+=("Dependency specifiers — PyPI unreachable")
     retry_commands+=("dev-menu dev-update-deps")

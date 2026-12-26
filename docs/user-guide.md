@@ -3,7 +3,7 @@
 [Launcher](#launcher-zdx-menu) · [Controls and output](#menus-and-output) · [System](#system-suite-sys-menu) · [Developer](#developer-suite-dev-menu) · [All docs](README.md)
 
 ZDX runs in Zsh on Linux, WSL and macOS.
-[Install and activate the plugin](installation.md), then open a new shell. Start
+[Install and activate the plugin](installation.md), then run `exec zsh` or open a new terminal that starts Zsh. Start
 a fresh shell after updates too. Reloading your startup file can leave earlier
 function definitions in place.
 
@@ -12,10 +12,11 @@ directly. For example, `sys-info`, `sys-menu sys-info` and `zdx sys sys-info`
 run the same report. Use `sys-menu --help` or `dev-menu --help` for the command
 lists and `<command> --help` for flags.
 
-On WSL, keep projects in the Linux filesystem. Windows drives mounted without
-DrvFs metadata can report permissions that are too broad for Developer's private
-backups, reports and update workspaces. Run `sys-wsl` to check the automount
-settings in `/etc/wsl.conf`.
+On WSL, keep the checkout and private files in the Linux filesystem if a
+Windows drive lacks Unix metadata. Windows drives mounted under `/mnt` often
+lack Unix permissions, so Developer's private backups, reports and update
+workspaces can fail there. Run `sys-wsl` to check the automount settings in
+`/etc/wsl.conf`.
 
 ## Launcher (`zdx-menu`)
 
@@ -32,11 +33,10 @@ zdx --help                           # also -h or help
 zdx --version                        # also -v or version
 ```
 
-`zdx --version` prints one line on stdout, such as
-`ZDX (Zsh Developer Experience) v0.1.0`. When Git can inspect the ZDX checkout,
+`zdx --version` prints one line on stdout,
+`ZDX (Zsh Developer Experience) vX.Y.Z`. When Git can inspect the ZDX checkout,
 the line includes the abbreviated commit and adds `modified` for changes to
-tracked files. For example, the version might end in
-`v0.1.0 (1a2b3c4, modified)`.
+tracked files. For example, it might end in `vX.Y.Z (1a2b3c4, modified)`.
 
 Use `zdx` for suite routes and version information. The only arguments
 `zdx-menu` accepts are `-h` or `--help` alone. Successful help, version output
@@ -79,7 +79,7 @@ backends. These checks are preliminary. The command checks its own requirements
 when you select it and may report an error or skip an optional tool.
 
 When a command asks for approval, **No** is the first choice. Select **Yes** to
-confirm. Without fzf, type `y` or `Y` at the text prompt. For unattended use,
+confirm. Without a usable fzf, type `y` or `Y` at the text prompt. For unattended use,
 check whether the command offers `--yes` and review its scope first. That flag
 bypasses only the confirmation prompt.
 
@@ -107,7 +107,9 @@ Plans, prompts, help, progress and diagnostics go to stderr. Documented data
 goes to stdout, including JSON reports, tab-separated `--list` records and the
 version line. `dev-check-outdated` writes only the matching
 `uv pip list --outdated` rows for direct dependencies, without a header. An
-empty result or a failed listing leaves stdout empty.
+empty result or a failed listing leaves stdout empty. `dev-run-audit` and
+`dev-run-bandit` write the tool's own report to stdout and their messages to
+stderr.
 
 `update-system`, `clean-system` and `dev-update-all` show a numbered plan before
 execution. `dev-run-all-checks` starts the applicable checks immediately. Run it
@@ -154,7 +156,7 @@ start a new shell after editing it.
 | `ZDX_VERBOSE` | `0` | `1` streams eligible captured output live without redaction. |
 | `ZDX_DIRECT_COMMANDS` | `1` | In lazy mode, `0` registers only `zdx`, `zdx-menu`, `sys-menu` and `dev-menu` at startup. Direct commands appear when their suite loads. |
 | `ZDX_EAGER_LOAD` | unset | `1` loads both suites immediately at shell startup. |
-| `ZDX_TELEMETRY` | unset | `1` records each timed command's suite, name, duration, exit status and UTC time in `~/.config/zdx/telemetry.json`. Records stay on this host. |
+| `ZDX_TELEMETRY` | unset | `1` records each timed command's suite, name, duration, exit status and UTC time in `~/.config/zdx/telemetry.json`, except `sys-telemetry` itself. Records stay on this host. |
 
 ---
 
@@ -197,7 +199,9 @@ optional tools are missing. An unknown command or option returns `2`.
   browser and clear action. Use `--dashboard` or `--browse` to open a view
   directly. Recording is [opt-in](#completion-and-settings). The views skip
   malformed and incomplete records, show readable durations and keep raw JSON
-  out of the preview. A failed write warns once per shell and preserves the
+  out of the preview. They refuse a history file above 5 MiB. Set
+  `SYS_TELEMETRY_MAX_READ_BYTES` to change that limit, up to `134217728` bytes.
+  A failed write warns once per shell and preserves the
   command's status. Before clearing history, review the path with
   `sys-telemetry --clear --dry-run`. Unattended clearing requires `--yes`.
 
@@ -254,17 +258,19 @@ never execute a command inside fzf.
   rechecks it before signaling. Linux prefers `ss`, which can report a hidden
   owner as `-` and let ZDX refuse the operation. Non-root `lsof`, used on macOS
   and as the Linux fallback, can omit other users' sockets entirely.
-- **Services.** `--show ID` is read-only. Start, stop, restart, enable and
-  disable require an exact service identifier. On macOS, launchd actions target
-  your `gui/<uid>` or `user/<uid>` domain. Stopping a job sends SIGTERM and
-  leaves the job loaded. Its `KeepAlive` policy may restart it.
+- **Services.** `--show ID` is read-only. `--start`, `--stop`, `--restart`,
+  `--enable` and `--disable` require an exact service identifier. Use the ID
+  that `--list` prints: a systemd unit with its suffix, such as `ssh.service`,
+  or a launchd label. On macOS, launchd actions target your `gui/<uid>` or
+  `user/<uid>` domain. Stopping a job sends SIGTERM and leaves the job loaded.
+  Its `KeepAlive` policy may restart it.
 
 For an approved operation on another user's process or a systemd service, ZDX
 checks the target, authenticates with `sudo -v` and checks the target again.
-Only the final `kill` or `systemctl` action uses `sudo -n`. ZDX runs the sudo
-program selected by `PATH`. Passing `--yes` skips only ZDX's confirmation and
-leaves identity and privilege checks in place. See the
-[resource contract](sys-menu.md#resources).
+Only the final `kill` or `systemctl` action uses `sudo -n`. ZDX runs the `sudo`
+program selected by `PATH` and shows the exact command first. Passing `--yes`
+skips only ZDX's confirmation and leaves identity and privilege checks in place.
+See the [resource contract](sys-menu.md#resources).
 
 ### System Updates
 
@@ -354,9 +360,15 @@ APT follows the same policy in `update-system` and `update-apt`.
 DNF, Pacman, Zypper and APK run without prompts. ZDX limits lock waits and
 network retries where the backend supports it. DNF4 keeps one network retry.
 DNF5, Pacman and Zypper retain their own retry behavior. Configure a DNF5 proxy
-in root-owned DNF configuration.
+in root-owned DNF configuration. When Zypper updates itself, ZDX asks you to
+run the update again for the remaining patches.
 
-Homebrew uses `brew upgrade --no-ask`. A macOS cask that needs a password fails
+These package managers, Snap and `softwareupdate` run as root. ZDX uses one
+only if root owns the program and its directories and nobody else can write to
+them. Otherwise the step is blocked.
+
+Homebrew uses `brew upgrade --no-ask`, which needs Homebrew 6.0.0 or newer.
+`update-brew` updates Homebrew first. A macOS cask that needs a password fails
 instead of prompting mid-run. macOS `softwareupdate` installs only updates that
 need no restart. Review skipped updates in System Settings. ZDX lets an active
 package transaction finish.
@@ -374,6 +386,9 @@ See the contracts for [APT](sys-menu.md#apt),
 | `SYS_APT_AUTOMATIC_TAKEOVER` | `1` | `0` disables the request to stop an automatic `unattended-upgrade`. |
 | `SYS_APT_KEY_RENEWAL` | `1` | `0` disables signing-key renewal and retains manual guidance. |
 | `SYS_COMMAND_CAPTURE_MAX_BYTES` | `262144` | Limits each step's privately captured output to between `4096` and `16777216` bytes. |
+
+The two APT settings accept only `0` or `1`. Any other value, also an empty
+one, stops the update with status `2` before APT runs.
 
 ### Developer Tools
 
@@ -426,7 +441,7 @@ See [Git-owned updates](sys-menu.md#git-owned-updates),
 | `update-node` | Current Node.js LTS through fnm or an nvm already loaded in your shell | None |
 | `update-pipx` | `pipx upgrade-all` | None |
 | `update-rust` | `rustup update` | None |
-| `update-uv-system` | `uv self update` or the Homebrew formula when Homebrew owns the active uv | None |
+| `update-uv-system` | `uv self update` for a uv from its standalone installer, or the Homebrew formula when Homebrew owns the active uv | None |
 
 **The last five commands start immediately.** They have no dry run or
 confirmation. They skip a missing tool and return `0`. For commands that offer a
@@ -435,9 +450,12 @@ you pass `--yes`.
 
 Each installation has one owner in the aggregate. Homebrew handles its own
 installations of Starship, fzf, uv, AWS CLI and Google Cloud SDK. APT handles
-its own SDK installation. On WSL the tool steps ignore Windows programs on
-`PATH`. An inapplicable command such as `update-apt` on macOS or `update-snap`
-without a running snapd returns `1` when called directly. See
+its own SDK installation. ZDX skips a uv from another installer, such as pacman,
+pipx or Cargo: update it with that tool. If uv's own `uv-receipt.json` is
+unreadable or incomplete, ZDX names the file and does not update uv. On WSL the
+tool steps ignore Windows programs on `PATH`. An inapplicable command such as
+`update-apt` on macOS or `update-snap` without a running snapd returns `1` when
+called directly. See
 [One updater per installation](sys-menu.md#one-updater-per-installation) and the
 [platform command matrix](sys-menu.md#platform-command-matrix).
 
@@ -460,12 +478,13 @@ clean-journal --dry-run
 clean-snaps --dry-run
 ```
 
-- **Quick cleanup** covers common package and language caches, unused pre-commit
-  hook environments, superseded tool versions, the systemd journal where
-  available, the Linux thumbnail cache and `~/.cache/tmp`.
-- **Deep cleanup** adds slower Homebrew, Rust and Go cleanup. Homebrew removes
-  caches with `cleanup --prune=all`. Dependency removal belongs to
-  `update-brew`.
+- **Quick cleanup** covers common package and language caches, including the
+  Cargo registry cache, unused pre-commit hook environments, superseded tool
+  versions, the systemd journal where available, the Linux thumbnail cache and
+  `~/.cache/tmp`.
+- **Deep cleanup** adds slower Homebrew cleanup, rustup downloads and the Go
+  module cache. Homebrew removes caches with `cleanup --prune=all`. Dependency
+  removal belongs to `update-brew`.
 - **Journal cleanup** removes systemd journal entries older than three days.
 - **Snap cleanup** lists disabled Snap revisions individually for review.
 
@@ -491,21 +510,23 @@ guidance. Interrupting cleanup stops later steps.
 CLI releases, AWS CLI v2 bundles left by the bundled updater, and nvm runtimes
 older than the default on the same major line. ZDX protects active and newer
 versions, the previous CLI release, versions used by running programs and locked
-Claude sessions. An incomplete process inventory protects all older versions.
+Claude sessions. An incomplete process inventory protects all older versions,
+and unreadable installer locks protect every Claude version.
 ZDX rechecks each removal and stops if you interrupt the inventory.
 
-For nvm, aliases, project pins, the current `PATH` and missing global packages
-can protect an older runtime. ZDX also checks nested aliases. It keeps runtimes
-when it cannot read the complete alias inventory. Set `ZDX_VERBOSE=1` to see why
-a candidate stays.
+For nvm, aliases, project pins, the current `PATH` and active `node`, and global
+packages that are missing from the default or unreadable can protect an older
+runtime. ZDX also checks nested aliases. It keeps runtimes when it cannot read
+the complete alias inventory or the default has no working `node` of its own. Set
+`ZDX_VERBOSE=1` to see why a candidate stays.
 
 ZDX looks for `.nvmrc`, `.node-version` and `node` entries in `package.json`
 under `<platform>/<identity>/<repo>` below `WS_BASE_DIR`, which defaults to
 `~/workspaces`. For example, it checks `~/workspaces/github/me/app`. Set
 `WS_BASE_DIR` in `config.zsh` if your checkouts live elsewhere. An unreadable,
-binary or oversized pin file protects all older runtimes on that line. If a
-different terminal still points to a removed runtime, run `nvm use default`
-there.
+binary or oversized pin file, or a directory of yours there that ZDX cannot
+open or reach, protects all older runtimes on that line. If a different terminal
+still points to a removed runtime, run `nvm use default` there.
 
 **Disabled Snap revisions.** After authentication, ZDX checks each selected name
 and revision again immediately before removal. Only the validated `snap remove`
@@ -590,7 +611,7 @@ checks.
 | Menu action | Command | What to expect |
 | --- | --- | --- |
 | Check Types | `dev-check-types` | Runs each declared checker, `ty` or `pyright`. A regular, non-symlink `pyrightconfig.json` also selects Pyright. If neither is configured, the direct command looks for an installed checker. It takes no arguments. |
-| Lint With Ruff | `dev-run-ruff` | Checks the supplied paths or the current directory. It rejects write options and clears `RUFF_OUTPUT_FILE`. |
+| Lint With Ruff | `dev-run-ruff` | Checks the supplied files as given, or the current directory if the project has `.py` files. It rejects write options, overrides project `fix` and `fix-only` settings and clears `RUFF_OUTPUT_FILE`. |
 | Lint Shell Scripts | `dev-run-shellcheck` | Runs ShellCheck on `.sh` and `.bash` files and `zsh -n` on `.zsh` files. |
 | Lint Markdown | `dev-run-markdownlint` | Checks Markdown by default. `--fix` rewrites files in place. |
 | Lint Terraform | `dev-run-tflint` | Recursively checks `.tf` and `.tf.json`. It warns about OpenTofu `.tofu` and `.tofu.json` files, which TFLint skips. |
@@ -611,6 +632,7 @@ directory produces a warning. Other discovery errors stop the check.
 Declared Python quality tools must be installed in the project's `.venv`.
 For an undeclared tool ZDX can use an installed executable, then `uvx`.
 Markdownlint tries `node_modules/.bin`, an installed executable, then `npx`.
+On WSL it skips a Windows launcher in either place.
 The `uvx` and `npx` fallbacks can download and run code from a package index.
 They require both the runner and an explicit `DEV_ALLOW_EPHEMERAL=1`.
 See [Remote-code policy](dev-menu.md#remote-code-policy).
@@ -621,8 +643,9 @@ See [Remote-code policy](dev-menu.md#remote-code-policy).
   pytest arguments unchanged.
 - **Run Tests With Coverage (`dev-run-coverage`)** requires `pytest-cov` or
   `coverage` in the same environment. Use `--html` to generate an HTML report
-  and `--fail-under=N` to set a threshold from 0 to 100. If `coverage run` is
-  interrupted, ZDX skips the reports and leaves an existing `htmlcov/` intact.
+  and `--fail-under=N` to set a threshold from 0 to 100 in place of the
+  configured one. If `coverage run` is interrupted, ZDX skips the reports and
+  leaves an existing `htmlcov/` intact.
 
 Both commands use the project's `.venv`. Neither installs missing packages.
 Explicit pytest arguments bypass ZDX's test discovery and preserve pytest's
@@ -645,7 +668,9 @@ It requires `pip_audit` to be importable through `.venv/bin/python` in isolated
 mode. A global executable or ephemeral runner would inspect a different
 environment. `--fix` asks before upgrading packages, then checks that the
 project, environment and interpreter still match what you authorized.
-`--yes` is valid only with `--fix`.
+`--yes` is valid only with `--fix`. Status `1` means that pip-audit found
+vulnerabilities or could not finish, for example without network access. Read
+its report before you use `--fix`.
 
 **Scan Code With Bandit (`dev-run-bandit`)** checks Python source for insecure
 patterns. `--high-only` selects high severity and high confidence. Bandit
@@ -672,6 +697,7 @@ Choose at most one of `--major-only`, `--minor-only` or `--patch-only`.
 ZDX preserves comments, unrelated metadata, compound constraints, environment
 markers and newer minimum versions. The summary distinguishes current
 packages from skipped ones. A failed package query makes the preview fail.
+If ZDX cannot plan one package's requirements, it changes none.
 
 The plan compares private copies of the original and candidate, even outside
 a Git checkout. It hides lines that may contain credentials. After confirmation
@@ -829,7 +855,9 @@ the prompt and retains the safety checks.
   protected data keeps the entire directory. These checks extend beyond the
   artifact discovery depth and repeat before removal.
 - The plan records each target's type and identity, the root and all
-  intermediate directories. A changed directory blocks removal below it.
+  intermediate directories. A changed directory blocks removal below it. A
+  repository created there after the plan blocks everything but OS junk. dbt
+  and Cargo output needs its project marker until it is removed.
   A plan that exceeds the target limit stops before confirmation.
 - Results follow plan order. An interruption returns `130` or `143` and marks
   the remaining targets as `not run`. See the
@@ -904,9 +932,11 @@ not prevent a backup or report from being saved. See
 [Persisted state](dev-menu.md#persisted-state) for naming and retention.
 
 Update workspaces and PyPI caches require a safe `TMPDIR`. Use a writable
-directory you own with no group or other write permissions, or a root-owned,
+directory of yours that no other user can write, or a root-owned,
 world-writable directory with the sticky bit set, such as `/tmp`. Trusted
-macOS aliases such as `/var/folders` are supported. `dev-update-deps`
+macOS aliases such as `/var/folders` are supported. Every directory above it
+must belong to you or root, and one that others can write must be root-owned
+and sticky. `dev-update-deps`
 checks this directory before its own Python and PyPI probes and again when
 creating its workspace. PyPI caches are private to one invocation. Each
 response is limited to 20 MiB while it downloads.

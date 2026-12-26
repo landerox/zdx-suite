@@ -968,3 +968,18 @@ teardown() {
   [[ "$(cat "$HOME/err")" == "  sys:sys-info completed with partial failures in "*" (status 7)" ]]
   [ "$(wc -l < "$HOME/err")" -eq 1 ]
 }
+
+@test "output: redaction folds uppercase keywords under a Turkish locale" {
+  use_zsh_locale tr_TR
+  run run_zsh "$TEST_ZSH_LOCALE"'
+    local line=""
+    for line in "API_KEY=sk_live_1" "APIKEY=abc" "AUTHORIZATION: Basic dXNl" \
+      "PRIVATE_KEY=MIIE" "SIGNATURE=abc" "COOKIE: id=1"; do
+      _zdx_capture_line_sensitive "$line" || print -r -- "visible: $line"
+    done
+    _zdx_capture_line_sensitive "Installing pip" && print -r -- "hidden: plain"
+    return 0
+  '
+  [ "$status" -eq 0 ]
+  [ -z "$output" ] || { printf '%s\n' "$output" >&2; false; }
+}

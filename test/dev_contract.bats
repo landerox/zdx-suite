@@ -312,3 +312,62 @@ assert_contract_matches() {
   [ "$status" -eq 0 ]
   [[ "$output" != *"OPERATIONAL_PROBE:"* ]]
 }
+
+@test "dev contract: public commands leave the caller's REPLY, reply and match variables" {
+  export TMPDIR="$TEST_TEMP_DIR/tmp"
+  local project="$HOME/project" tool
+  mkdir -m 700 -p "$TMPDIR"
+  # A nested repository adds an exclusion to every project file search.
+  mkdir -p "$project/.venv/bin" "$project/.github/workflows" "$project/nested/.git"
+  for tool in uv uvx npx ruff bandit shellcheck markdownlint pre-commit terraform tflint tofu; do
+    printf '#!/bin/sh\nexit 0\n' > "$TEST_MOCK_BIN/$tool"
+  done
+  printf '#!/bin/sh\necho /nonexistent-brew\n' > "$TEST_MOCK_BIN/brew"
+  printf '#!/bin/sh\nexit 1\n' > "$TEST_MOCK_BIN/dpkg-query"
+  chmod +x "$TEST_MOCK_BIN"/*
+  printf '[project]\nname = "demo"\nversion = "1.0.0"\ndependencies = ["demo>=1.0.0"]\n' \
+    > "$project/pyproject.toml"
+  printf 'version = 1\n' > "$project/uv.lock"
+  printf 'repos: []\n' > "$project/.pre-commit-config.yaml"
+  : > "$project/app.py"
+  : > "$project/README.md"
+  : > "$project/run.sh"
+  : > "$project/main.tf"
+  printf '#!/bin/sh\nexit 0\n' > "$project/.venv/bin/python"
+  chmod +x "$project/.venv/bin/python"
+  printf 'implementation = CPython\nversion_info = 3.11.9\n' > "$project/.venv/pyvenv.cfg"
+
+  run run_zsh '
+    cd "$HOME/project" || return 90
+    _dev_pypi_check_connectivity() { return 0; }
+    _dev_pypi_prefetch() { return 0; }
+    _dev_pypi_latest() { print -r -- 1.0.0; }
+    check() {
+      REPLY=outer; reply=(outer); MATCH=outer; match=(outer)
+      MBEGIN=7; MEND=8; mbegin=(7); mend=(8)
+      "$@" </dev/null >/dev/null 2>&1
+      local seen="$REPLY ${reply[*]} $MATCH ${match[*]} $MBEGIN $MEND ${mbegin[*]} ${mend[*]}"
+      [[ "$seen" == "outer outer outer outer 7 8 7 8" ]] || print -r -- "$*: $seen"
+    }
+    local name rest
+    local -i checked=0
+    local -a extra_args
+    while read -r -u 3 name rest; do
+      [[ "$name" == dev-* ]] || continue
+      extra_args=()
+      case "$name" in
+        dev-run-ruff-format) extra_args=(--check) ;;
+        dev-clean-*|dev-update-actions|dev-update-all|dev-update-deps|dev-update-precommit|dev-update-python)
+          extra_args=(--dry-run)
+          ;;
+      esac
+      check "$name" "${extra_args[@]}"
+      (( checked += 1 ))
+    done 3< "$TEST_SUITE_ROOT/test/fixtures/dev-public-commands.tsv"
+    check dev-menu dev-update-deps --dry-run
+    print -r -- "checked=$checked"
+  '
+
+  [ "$status" -eq 0 ]
+  [ "$output" = "checked=26" ]
+}

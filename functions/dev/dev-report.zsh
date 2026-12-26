@@ -97,17 +97,24 @@ _dev_report_save() {
 
   (( _DEV_REPORT_ACTIVE )) || return 0
 
-  if [[ ! "$filename" =~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.md$' \
-    || "$filename" == *..* ]]; then
+  # The name is ASCII; a Turkish locale would refuse I, and others accept
+  # letters such as an a with a diaeresis.
+  if ! () {
+    local LC_ALL=C
+    [[ "$filename" =~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.md$' ]]
+  } || [[ "$filename" == *..* ]]; then
     _dev_error "Invalid report filename: $filename"
     _dev_report_reset
     return 1
   fi
 
+  # A stopped step keeps its status, so the command ends as interrupted.
+  local -i step_status=0
   local report_dir directory_identity
   report_dir=$(_dev_report_dir_path) || {
+    step_status=$?
     _dev_report_reset
-    return 1
+    return $(( step_status == 130 || step_status == 143 ? step_status : 1 ))
   }
   directory_identity=$(
     _dev_state_directory_identity "$report_dir" "report"
@@ -118,16 +125,18 @@ _dev_report_save() {
 
   local timestamp
   timestamp=$(_dev_state_timestamp) || {
+    step_status=$?
     _dev_error "Could not generate a report timestamp."
     _dev_report_reset
-    return 1
+    return $(( step_status == 130 || step_status == 143 ? step_status : 1 ))
   }
 
   local temp_file=""
   temp_file=$(command mktemp "${report_dir}/.report.XXXXXX" 2>/dev/null) || {
+    step_status=$?
     _dev_error "Could not create a temporary report file."
     _dev_report_reset
-    return 1
+    return $(( step_status == 130 || step_status == 143 ? step_status : 1 ))
   }
 
   local temp_identity=""
@@ -141,8 +150,9 @@ _dev_report_save() {
     _dev_state_assert_directory_identity \
       "$report_dir" "report" "$directory_identity" || return 1
     command chmod -- 600 "$temp_file" 2>/dev/null || {
+      step_status=$?
       _dev_error "Could not make the report owner-only."
-      return 1
+      return $(( step_status == 130 || step_status == 143 ? step_status : 1 ))
     }
     print -rl -- "${_DEV_REPORT_LINES[@]}" > "$temp_file" || {
       _dev_error "Could not write the temporary report."
@@ -173,8 +183,11 @@ _dev_report_save() {
 
       link_status=0
       _dev_state_link_publish "$temp_file" "$filepath" || link_status=$?
+      (( link_status == 130 || link_status == 143 )) && return $link_status
       if (( link_status == 0 )); then
-        command rm -f -- "$temp_file" || {
+        _dev_state_link_finish "$temp_file" || {
+          step_status=$?
+          (( step_status == 130 || step_status == 143 )) && return $step_status
           _dev_error "Could not finalize the report publication."
           return 1
         }

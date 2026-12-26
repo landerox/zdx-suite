@@ -60,6 +60,8 @@ _sys_wsl_value_sensitive() {
   emulate -L zsh
   local MATCH MBEGIN MEND
   local -a match=() mbegin=() mend=()
+  # A Turkish locale folds I to a dotless i and would miss PRIVATE_KEY.
+  local LC_ALL=C
   local normalized="${(L)1-}"
   [[ "$normalized" == *(password|passwd|passphrase|token|secret|authorization|signature|credential|bearer|api-key|api_key|apikey|access-key|access_key|private-key|private_key|cookie)* \
     || "$normalized" == *"private key"* ]] \
@@ -72,8 +74,18 @@ _sys_wsl_snake_case() {
   emulate -L zsh
   setopt EXTENDED_GLOB
   local -a match=() mbegin=() mend=()
+  local LC_ALL=C
   local separated="${${1-}//(#b)([A-Z])/_${match[1]}}"
   REPLY="${(L)separated}"
+}
+
+# REPLY: "section.key" without letter case, the form under which the review
+# stores and looks up a setting. Folded in the C locale: a Turkish locale
+# would fold I to a dotless i.
+_sys_wsl_setting_key() {
+  emulate -L zsh
+  local LC_ALL=C
+  REPLY="${(L)1}.${(L)2}"
 }
 
 # True when DrvFs mount options include metadata.
@@ -81,6 +93,7 @@ _sys_wsl_options_have_metadata() {
   emulate -L zsh
   setopt EXTENDED_GLOB
   local option
+  local LC_ALL=C
   for option in "${(@s:,:)1-}"; do
     option="${${option##[[:space:]]#}%%[[:space:]]#}"
     [[ "${(L)option}" == metadata ]] && return 0
@@ -156,27 +169,34 @@ _sys_wsl_boot_mtu_pin() {
 
 # Indexes one file's INI records into the caller's review state: wsl_values
 # and wsl_lines by "<file>:<section>.<key>" without letter case, the last
-# occurrence winning, plus wsl_other and wsl_malformed records. A reviewed
-# boolean or count that does not parse is malformed and leaves the setting
-# unset, also when an earlier line had set it.
+# occurrence winning, plus wsl_other and wsl_malformed records. A value with a
+# control character, or a reviewed boolean or count that does not parse, is
+# malformed and leaves the setting unset, also when an earlier line had set it.
 # Usage: _sys_wsl_review_index <file-id> <records> <settings-array-name>
 _sys_wsl_review_index() {
   emulate -L zsh
   local MATCH MBEGIN MEND
   local -a match=() mbegin=() mend=()
   local file_id="$1" records="$2" settings_name="$3"
-  local spec record line_number section key value lookup kind
+  local spec record line_number section key value lookup kind REPLY
   local -a spec_fields=() record_fields=()
   local -A kinds=()
   for spec in "${(@P)settings_name}"; do
     spec_fields=("${(@s:|:)spec}")
-    kinds[${(L)spec_fields[1]}.${(L)spec_fields[2]}]="${spec_fields[3]}"
+    _sys_wsl_setting_key "${spec_fields[1]}" "${spec_fields[2]}"
+    kinds[$REPLY]="${spec_fields[3]}"
   done
 
   for record in "${(@f)records}"; do
     case "${record%%$'\t'*}" in
       malformed)
-        wsl_malformed+=("$file_id"$'\t'"${record#malformed$'\t'}")
+        record_fields=("${(@ps:\t:)record}")
+        wsl_malformed+=("$file_id"$'\t'"${record_fields[2]}"$'\t'"${record_fields[3]}")
+        if (( ${#record_fields} == 5 )); then
+          _sys_wsl_setting_key "${record_fields[4]}" "${record_fields[5]}"
+          lookup="$REPLY"
+          unset "wsl_values[$file_id:$lookup]" "wsl_lines[$file_id:$lookup]"
+        fi
         ;;
       setting)
         record_fields=("${(@ps:\t:)record}")
@@ -184,7 +204,8 @@ _sys_wsl_review_index() {
         section="${record_fields[3]}"
         key="${record_fields[4]}"
         value="${record#*$'\t'*$'\t'*$'\t'*$'\t'}"
-        lookup="${(L)section}.${(L)key}"
+        _sys_wsl_setting_key "$section" "$key"
+        lookup="$REPLY"
         kind="${kinds[$lookup]-}"
         case "$kind" in
           bool)
@@ -228,7 +249,7 @@ _sys_wsl_review_collect() {
 
   value=$(_sys_wsl_diag_release 2>/dev/null) || value=""
   wsl_facts[generation]="$value"
-  value=$(_sys_run_bounded_probe 3 65536 uname -r 2>/dev/null) || value=""
+  value=$(_sys_run_native_probe 3 65536 uname -r 2>/dev/null) || value=""
   wsl_facts[kernel]="$value"
   value="${WSL_DISTRO_NAME:-}"
   [[ ${#value} -le 128 && "$value" != *[[:cntrl:]]* ]] || value=""
@@ -316,7 +337,7 @@ _sys_wsl_review_collect() {
       if _sys_wsl_value_sensitive "$value"; then
         wsl_facts[networking_mode]=""
       else
-        wsl_facts[networking_mode]="${(L)value}"
+        () { local LC_ALL=C; wsl_facts[networking_mode]="${(L)value}" }
       fi
       wsl_facts[networking_mode_source]=wslconfig
     else
@@ -470,6 +491,7 @@ _sys_wsl_compaction_steps() {
   local MATCH MBEGIN MEND
   local -a match=() mbegin=() mend=()
   local distribution="${1-}"
+  local LC_ALL=C
   [[ "$distribution" =~ '^[A-Za-z0-9._-]{1,64}$' ]] \
     || distribution="<distribution>"
   reply=(
@@ -500,7 +522,8 @@ _sys_wsl_review_render_settings() {
   local -a spec_fields=() rows=() other_names=()
   for spec in "${(@P)settings_name}"; do
     spec_fields=("${(@s:|:)spec}")
-    lookup="$file_id:${(L)spec_fields[1]}.${(L)spec_fields[2]}"
+    _sys_wsl_setting_key "${spec_fields[1]}" "${spec_fields[2]}"
+    lookup="$file_id:$REPLY"
     if (( ${+wsl_values[$lookup]} )); then
       source="line ${wsl_lines[$lookup]}"
       _sys_wsl_review_display_value "${wsl_values[$lookup]}"
@@ -679,7 +702,8 @@ _sys_wsl_review_json_settings() {
   local -a spec_fields=()
   for spec in "${(@P)settings_name}"; do
     spec_fields=("${(@s:|:)spec}")
-    lookup="$file_id:${(L)spec_fields[1]}.${(L)spec_fields[2]}"
+    _sys_wsl_setting_key "${spec_fields[1]}" "${spec_fields[2]}"
+    lookup="$file_id:$REPLY"
     _sys_wsl_snake_case "${spec_fields[1]}"
     snake_section="$REPLY"
     _sys_wsl_snake_case "${spec_fields[2]}"
@@ -725,9 +749,10 @@ _sys_wsl_review_json_malformed() {
   done
 }
 
-# Prints the zdx.sys-wsl.v1 document for the caller's review state. Every
-# value reaches jq through --arg; TSV rows hold only fields that cannot
-# contain a TAB or newline.
+# Prints the zdx.sys-wsl.v1 document for the caller's review state. Values
+# reach jq through --arg; TSV rows hold only fields that cannot contain a TAB
+# or newline. The lists that grow with a configuration file use --rawfile,
+# because Linux limits one program argument to 128 KiB.
 _sys_wsl_review_json() {
   emulate -L zsh
   local REPLY document metadata=""
@@ -756,8 +781,8 @@ _sys_wsl_review_json() {
     --arg conf_state "${wsl_facts[conf_state]-}" \
     --arg conf_reason "${wsl_facts[conf_reason]-}" \
     --arg conf_settings "$(_sys_wsl_review_json_settings wsl.conf _SYS_WSL_CONF_SETTINGS)" \
-    --arg conf_other "$(_sys_wsl_review_json_other wsl.conf)" \
-    --arg conf_malformed "$(_sys_wsl_review_json_malformed wsl.conf)" \
+    --rawfile conf_other <(_sys_wsl_review_json_other wsl.conf) \
+    --rawfile conf_malformed <(_sys_wsl_review_json_malformed wsl.conf) \
     --arg metadata "$metadata" \
     --arg default_interface "${wsl_facts[default_interface]-}" \
     --arg default_mtu "${wsl_facts[default_mtu]-}" \
@@ -774,8 +799,8 @@ _sys_wsl_review_json() {
     --arg wslconfig_state "${wsl_facts[wslconfig_state]-}" \
     --arg wslconfig_reason "${wsl_facts[wslconfig_reason]-}" \
     --arg wslconfig_settings "$(_sys_wsl_review_json_settings .wslconfig _SYS_WSL_WSLCONFIG_SETTINGS)" \
-    --arg wslconfig_other "$(_sys_wsl_review_json_other .wslconfig)" \
-    --arg wslconfig_malformed "$(_sys_wsl_review_json_malformed .wslconfig)" \
+    --rawfile wslconfig_other <(_sys_wsl_review_json_other .wslconfig) \
+    --rawfile wslconfig_malformed <(_sys_wsl_review_json_malformed .wslconfig) \
     --arg steps "${(F)reply}" \
     --arg findings "${(F)wsl_findings}" \
     "$_SYS_JSON_DEFS"'
@@ -787,9 +812,10 @@ _sys_wsl_review_json() {
     def settings: rows | reduce .[] as $row ({};
       .[$row[0]] = ((.[$row[0]] // {}) + {($row[1]): ($row | setting_value)}));
     def withheld: rows | map(select(.[3] == "withheld") | "[\(.[0])] \(.[1])");
-    def other_keys: rows | map({line: (.[0] | num), section: .[1], key: .[2],
+    def file_rows: rtrimstr("\n") | rows;
+    def other_keys: file_rows | map({line: (.[0] | num), section: .[1], key: .[2],
       value: (if .[4] == "1" then null else .[3] end), withheld: (.[4] == "1")});
-    def malformed: rows | map({line: (.[0] | num), reason: .[1]});
+    def malformed: file_rows | map({line: (.[0] | num), reason: .[1]});
     {
       schema: "zdx.sys-wsl.v1",
       applicable: true,
@@ -885,13 +911,13 @@ sys-wsl() {
     shift
   done
 
-  if (( json )); then
-    _sys_json_require || return 1
-  fi
   _sys_capabilities_refresh_for_command || {
     _sys_error "Unable to detect host capabilities."
     return 1
   }
+  if (( json )); then
+    _sys_json_require || return 1
+  fi
 
   local reason="not a WSL host"
   if ! _sys_has_capability "environment:wsl"; then

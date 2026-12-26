@@ -53,17 +53,71 @@ _zdx_register_lazy_stub() {
   local name="${1-}"
   local MATCH="" MBEGIN=0 MEND=0
   local -a match=() mbegin=() mend=()
+  # Names are ASCII. Turkish collation leaves i outside [a-z].
+  local LC_ALL=C
   [[ "$name" =~ '^[a-z0-9_-]+$' ]] || return 1
   functions[$name]="_zdx_lazy_dispatch ${(qq)name} \"\$@\""
+}
+
+# --- File Descriptors --------------------------------------------------------
+# sysopen options for a file that exists: follow no link, do not wait on a FIFO
+# and leave no descriptor to a child. Zsh has nonblock since 5.9, so a
+# caller checks the file type before it opens the file.
+() {
+  emulate -L zsh
+  typeset -g _ZDX_OPEN_OPTIONS=nofollow,cloexec
+  [[ "$ZSH_VERSION" != (5.<9->*|<6->.*) ]] || _ZDX_OPEN_OPTIONS+=,nonblock
+  typeset -g +x _ZDX_OPEN_OPTIONS
 }
 
 # --- Trust Helpers -----------------------------------------------------------
 # User configuration and overrides are sourced only after these
 # checks, so they come before the first user file.
 
+# >>> zdx-primitive owner-only-write
+# Private: true when only its owner and root can write an object with this
+# owner, group and mode. Group write access passes only on an object of the
+# current user, and only for a group that lets no other account in:
+# - Linux: the current user is its only member. Debian, Ubuntu and Fedora give
+#   every user such a group and the umask 002, so new files are group-writable.
+#   /etc/passwd and /etc/group must name both, which excludes network accounts.
+# - macOS: admin (80), the group of Homebrew's directories. Its members can
+#   already become root.
+# Access control lists are not read. Usage: _zdx_owner_only_write UID GID MODE
+_zdx_owner_only_write() {
+  emulate -L zsh
+  setopt extended_glob
+  local uid="${1-}" gid="${2-}" mode="${3-}"
+  [[ "$uid" == <-> && "$gid" == <-> && "$mode" == <-> ]] || return 1
+  (( (mode & 8#22) != 0 )) || return 0
+  (( (mode & 8#22) == 8#20 && uid == EUID && EUID != 0 )) || return 1
+  case "${OSTYPE:-}" in
+    darwin*) (( gid == 80 )); return ;;
+    linux*) ;;
+    *) return 1 ;;
+  esac
+  [[ -r /etc/passwd && -r /etc/group ]] || return 1
+  local -a accounts=(${(f)"$(</etc/passwd)"}) entries=() names=() members=()
+  local -a malformed=()
+  names=(${(M)accounts:#[^:]#:[^:]#:${EUID}(|:*)})
+  members=(${(M)accounts:#[^:]#:[^:]#:[^:]#:${gid}(|:*)})
+  entries=(${(M)${(f)"$(</etc/group)"}:#[^:]#:[^:]#:${gid}(|:*)})
+  # A record that lacks its name or a field, or has one too many, proves nothing.
+  accounts=($names $members)
+  malformed=(${accounts:#[^:]##(:[^:]#)(#c6)} ${entries:#[^:]##(:[^:]#)(#c3)})
+  (( ${#names} && ${#entries} && ! ${#malformed} )) || return 1
+  # Its members are the accounts that have it as primary group and those listed.
+  names=(${names%%:*})
+  members=(${members%%:*} ${(s:,:)${(j:,:)entries##*:}})
+  (( ${#members} )) || return 1
+  members=(${members:|names})
+  (( ${#members} == 0 ))
+}
+# <<< zdx-primitive owner-only-write
+
 # Private: true when every ancestor of a canonical path is a real directory
-# owned by root or the current user that group and other users cannot write,
-# except a root-owned sticky world-writable directory such as /tmp.
+# owned by root or the current user that no other user can write, except a
+# root-owned sticky world-writable directory such as /tmp.
 _zdx_ancestors_trusted() {
   emulate -L zsh
   zmodload -F zsh/stat b:zstat 2>/dev/null || return 1
@@ -76,14 +130,13 @@ _zdx_ancestors_trusted() {
     parent_state=()
     [[ -d "$parent_path" && ! -L "$parent_path" ]] \
       && zstat -LH parent_state -- "$parent_path" 2>/dev/null || return 1
-    if (( (parent_state[uid] != root_state[uid] \
-        && parent_state[uid] != EUID) \
-      || ((parent_state[mode] & 8#22) != 0 \
-        && ! (parent_state[uid] == root_state[uid] \
-          && (parent_state[mode] & 8#1000) != 0 \
-          && (parent_state[mode] & 8#2) != 0)) )); then
-      return 1
-    fi
+    (( parent_state[uid] == root_state[uid] || parent_state[uid] == EUID )) \
+      || return 1
+    _zdx_owner_only_write "${parent_state[uid]}" "${parent_state[gid]}" \
+      "${parent_state[mode]}" \
+      || (( parent_state[uid] == root_state[uid] \
+        && (parent_state[mode] & 8#1000) != 0 \
+        && (parent_state[mode] & 8#2) != 0 )) || return 1
     child_path="$parent_path"
   done
 }
@@ -99,14 +152,13 @@ _zdx_directory_trusted() {
     && -d "$directory" && ! -L "$directory" ]] \
     && zstat -LH directory_state -- "$directory" 2>/dev/null \
     && zstat -LH root_state -- / 2>/dev/null || return 1
-  if (( (directory_state[uid] != root_state[uid] \
-      && directory_state[uid] != EUID) \
-    || ((directory_state[mode] & 8#22) != 0 \
-      && ! (directory_state[uid] == root_state[uid] \
-        && (directory_state[mode] & 8#1000) != 0 \
-        && (directory_state[mode] & 8#2) != 0)) )); then
-    return 1
-  fi
+  (( directory_state[uid] == root_state[uid] || directory_state[uid] == EUID )) \
+    || return 1
+  _zdx_owner_only_write "${directory_state[uid]}" "${directory_state[gid]}" \
+    "${directory_state[mode]}" \
+    || (( directory_state[uid] == root_state[uid] \
+      && (directory_state[mode] & 8#1000) != 0 \
+      && (directory_state[mode] & 8#2) != 0 )) || return 1
   [[ "$directory" == / ]] || _zdx_ancestors_trusted "$directory"
 }
 
@@ -174,9 +226,9 @@ _zdx_nix_store_file_trusted() {
 
 # Private: true when the file at the absolute PATH may hold user code: every
 # link on the way is trusted, and the resolved target is a readable regular
-# file owned by the current user or root, with one hard link and no group or
-# other write permission, in a trusted directory. A root-owned, read-only file
-# below /nix/store is also accepted (see _zdx_nix_store_file_trusted).
+# file with one hard link that only the current user or root can write, in a
+# trusted directory. A root-owned, read-only file below /nix/store is also
+# accepted (see _zdx_nix_store_file_trusted).
 _zdx_trusted_code_file() {
   emulate -L zsh
   zmodload -F zsh/stat b:zstat 2>/dev/null || return 1
@@ -190,8 +242,9 @@ _zdx_trusted_code_file() {
   _zdx_nix_store_file_trusted "$target" "${file_state[uid]}" \
     "${file_state[mode]}" && return 0
   (( (file_state[uid] == 0 || file_state[uid] == EUID) \
-    && file_state[nlink] == 1 \
-    && (file_state[mode] & 8#22) == 0 )) \
+    && file_state[nlink] == 1 )) \
+    && _zdx_owner_only_write "${file_state[uid]}" "${file_state[gid]}" \
+      "${file_state[mode]}" \
     && _zdx_directory_trusted "${target:h}"
 }
 
@@ -217,7 +270,7 @@ _zdx_refuse_user_file() {
     user_file+=".zwc"
   fi
   print -u2 -r -- \
-    "zdx: refusing to load ${label} ${(V)user_file}: it must be a regular file owned by you or root with one hard link and no group or other write permission, in directories only you or root can write."
+    "zdx: refusing to load ${label} ${(V)user_file}: it must be a regular file with one hard link that only you or root can write, in directories only you or root can write."
   print -u2 -r -- \
     "zdx: fix the permissions, for example: chmod -- go-w ${(V)${(q-)user_file}} ${(V)${(q-)${user_file:A:h}}}; then open a new shell."
 }
@@ -260,9 +313,8 @@ _zdx_fzf_color_opts() {
 # REPLY: a --with-nth template that shows one field without its trailing
 # delimiter, such as `--with-nth={1}` for `--with-nth=1`. fzf versions without
 # templates keep the plain field and its delimiter. ZDX_FZF_TEMPLATES=auto (the
-# default) probes the installed fzf once per executable with fixed input; 0
-# keeps the plain field and 1 always uses the template. Status 1 means no
-# option applies.
+# default) probes the installed fzf with fixed input; 0 keeps the plain field
+# and 1 always uses the template. Status 1 means no option applies.
 _zdx_fzf_nth_template_option() {
   emulate -L zsh
   REPLY=""
@@ -277,16 +329,8 @@ _zdx_fzf_nth_template_option() {
     auto) ;;
     *) return 1 ;;
   esac
-  _zdx_probe_resolve fzf || return 1
-  local fzf_path="$REPLY"
-  REPLY=""
-  if [[ "${_ZDX_FZF_NTH_TEMPLATE_PROBE[1]-}" != "$fzf_path" ]]; then
-    local -i probe_status=0
-    _zdx_fzf_probe "$fzf_path" 'probe|field' --delimiter='[|]' \
-      --with-nth='{1}' || probe_status=$?
-    typeset -ga _ZDX_FZF_NTH_TEMPLATE_PROBE=("$fzf_path" "$probe_status")
-  fi
-  [[ "${_ZDX_FZF_NTH_TEMPLATE_PROBE[2]-}" == 0 ]] || return 1
+  _zdx_fzf_supports template 'probe|field' --delimiter='[|]' \
+    --with-nth='{1}' || return 1
   REPLY="--with-nth={$nth}"
 }
 
@@ -298,8 +342,8 @@ _zdx_fzf_nth_template_option() {
 # query changes, so the same option returns the cursor to the best match on
 # every change. fzf versions without the load event and the pos action keep
 # the cursor on the first row. ZDX_FZF_START_ROW=auto (the default) probes the
-# installed fzf once per executable with fixed input; 0 keeps the first row
-# and 1 always adds the bindings. Status 1 means no option applies.
+# installed fzf with fixed input; 0 keeps the first row and 1 always adds the
+# bindings. Status 1 means no option applies.
 _zdx_fzf_start_row_option() {
   emulate -L zsh
   REPLY=""
@@ -324,16 +368,29 @@ _zdx_fzf_start_row_option() {
     auto) ;;
     *) return 1 ;;
   esac
-  _zdx_probe_resolve fzf || return 1
-  local fzf_path="$REPLY"
-  REPLY=""
-  if [[ "${_ZDX_FZF_START_ROW_PROBE[1]-}" != "$fzf_path" ]]; then
-    local -i probe_status=0
-    _zdx_fzf_probe "$fzf_path" probe --bind='load:pos(1),change:first' || probe_status=$?
-    typeset -ga _ZDX_FZF_START_ROW_PROBE=("$fzf_path" "$probe_status")
-  fi
-  [[ "${_ZDX_FZF_START_ROW_PROBE[2]-}" == 0 ]] || return 1
+  _zdx_fzf_supports start-row probe --bind='load:pos(1),change:first' || return 1
   REPLY="--bind=load:pos($first_action),change:first"
+}
+
+# Private: true when the installed fzf accepts the ARGUMENTS on the SAMPLE
+# input. Each shell asks once per feature and program. The answer belongs to
+# the file behind the path, so an upgrade or a repointed link asks again.
+# Usage: _zdx_fzf_supports FEATURE SAMPLE [ARGUMENT...]
+_zdx_fzf_supports() {
+  emulate -L zsh
+  zmodload -F zsh/stat b:zstat 2>/dev/null || return 1
+  local feature="$1" key="" REPLY=""
+  shift
+  local -A state=()
+  _zdx_probe_resolve fzf && zstat -H state -- "$REPLY" 2>/dev/null || return 1
+  key="$feature:${state[device]}:${state[inode]}:${state[size]}:${state[mtime]}"
+  typeset -gA _ZDX_FZF_PROBES
+  if (( ! ${+_ZDX_FZF_PROBES[$key]} )); then
+    local -i probe_status=0
+    _zdx_fzf_probe "$REPLY" "$@" || probe_status=$?
+    _ZDX_FZF_PROBES[$key]=$probe_status
+  fi
+  [[ "${_ZDX_FZF_PROBES[$key]}" == 0 ]]
 }
 
 # Only capability checks use a deadline. A picker still owns the terminal
@@ -805,9 +862,44 @@ _zdx_ui_step_summary() {
     "$first_column"$'\tResult\tTime\tDetail' "${rows[@]}"
 }
 
+# >>> zdx-primitive catch-interrupt
+# Runs one command in the current shell. Ctrl-C ends that command at once, as
+# anywhere in Zsh, and gives it status 130 instead of ending its callers too.
+# Only a return from the always block resets the loop breaks that come with the
+# signal, and its status is ignored, so a variable carries the interruption.
+_zdx_catch_interrupt() {
+  local -i zci_rc=0 zci_stopped=0
+  () {
+    { "$@" } always {
+      if (( TRY_BLOCK_INTERRUPT )); then
+        TRY_BLOCK_INTERRUPT=0
+        zci_stopped=1
+        return
+      fi
+    }
+  } "$@" || zci_rc=$?
+  (( zci_stopped )) && return 130
+  return $zci_rc
+}
+# <<< zdx-primitive catch-interrupt
+
+# >>> zdx-primitive pipe-producer
+# Runs the first command of a pipeline that ends in a shell function. Zsh 5.8.1
+# takes its exit status 130 or 131 for a signal and abandons the caller before
+# it reads pipestatus. There, 194 stands for 130 and 195 for 131.
+# Usage: _zdx_pipe_producer <command> [arguments...] | <function>
+_zdx_pipe_producer() {
+  local -i zpp_rc=0
+  "$@" || zpp_rc=$?
+  (( zpp_rc != 130 && zpp_rc != 131 )) || (( zpp_rc += 64 ))
+  return $zpp_rc
+}
+# <<< zdx-primitive pipe-producer
+
 # Runs one aggregate step with a dynamically scoped result slot.
-# reply=(outcome detail seconds); returns the command's status. It never
-# redirects stdio: the caller decides whether a step keeps the terminal.
+# reply=(outcome detail seconds); returns the command's status, 130 after a
+# Ctrl-C. It never redirects stdio: the caller decides whether a step keeps the
+# terminal.
 _zdx_step_exec() {
   if (( $# == 0 )); then
     reply=()
@@ -818,7 +910,7 @@ _zdx_step_exec() {
   local -i _ZDX_STEP_SHELL=$ZSH_SUBSHELL
   local _zdx_step_start="${EPOCHREALTIME:-$SECONDS}"
   local -i _zdx_step_rc=0
-  "$@" || _zdx_step_rc=$?
+  _zdx_catch_interrupt "$@" || _zdx_step_rc=$?
   _zdx_step_finish "$_zdx_step_rc" "$_zdx_step_start" \
     "${EPOCHREALTIME:-$SECONDS}" "$_ZDX_STEP_OUTCOME" "$_ZDX_STEP_DETAIL"
   return $_zdx_step_rc
@@ -887,8 +979,8 @@ _zdx_step_reported() {
 # including the links that a target reaches, up to 40 links. A link is
 # accepted only as a root-owned system alias, such as macOS /var and /tmp or
 # Fedora Atomic /home, or above the final directory when the current user owns
-# it inside a directory owned by root or the current user that group and other
-# users cannot write. Any other link refuses the path. Callers apply their own
+# it inside a directory owned by root or the current user that no other user
+# can write. Any other link refuses the path. Callers apply their own
 # ownership, mode, and ancestor checks to the canonical result. Suites keep a
 # private copy of this rule so they stay sourceable on their own; zdx-common.zsh
 # repeats it only when the core runtime is absent.
@@ -927,7 +1019,8 @@ _zdx_resolve_trusted_dir() {
       parent_state=()
       zstat -LH parent_state -- "${resolved:-/}" 2>/dev/null || return 1
       (( parent_state[uid] == root_state[uid] || parent_state[uid] == EUID )) \
-        && (( (parent_state[mode] & 8#22) == 0 )) || return 1
+        && _zdx_owner_only_write "${parent_state[uid]}" \
+          "${parent_state[gid]}" "${parent_state[mode]}" || return 1
     fi
     link_text="${link_state[link]-}"
     [[ -n "$link_text" ]] || return 1
@@ -935,9 +1028,15 @@ _zdx_resolve_trusted_dir() {
     pending=("${(@s:/:)link_text}" "${pending[@]}")
   done
   [[ -n "$resolved" ]] || resolved=/
-  [[ "$resolved" == "${requested:A}" && -d "$resolved" && ! -L "$resolved" ]] \
-    || return 1
-  REPLY="$resolved"
+  local canonical="${requested:A}"
+  if [[ "$resolved" != "$canonical" ]]; then
+    # A volume that ignores letter case, such as APFS, reports its stored
+    # spelling. Accept only that difference, and only for the same directory.
+    () { local LC_ALL=C; [[ "${resolved:l}" == "${canonical:l}" ]] } \
+      && [[ "$resolved" -ef "$canonical" ]] || return 1
+  fi
+  [[ -d "$resolved" && ! -L "$resolved" ]] || return 1
+  REPLY="$canonical"
 }
 
 # --- Captured child-tool output ----------------------------------------------
@@ -989,7 +1088,8 @@ _zdx_capture_parent_safe() {
   local -A state=() root_state=()
   zstat -L -H state -- "$parent" 2>/dev/null || return 1
   zstat -LH root_state -- / 2>/dev/null || return 1
-  if (( state[uid] == EUID && (state[mode] & 8#022) == 0 )); then
+  if (( state[uid] == EUID )) \
+    && _zdx_owner_only_write "${state[uid]}" "${state[gid]}" "${state[mode]}"; then
     :
   elif (( state[uid] == root_state[uid] \
     && (state[mode] & 8#1000) != 0 && (state[mode] & 8#2) != 0 )); then
@@ -1074,6 +1174,7 @@ _zdx_picker_capture() {
 
   local zpc_capture_dir="" zpc_capture_file="" zpc_selection="" zpc_chunk=""
   local zpc_directory_identity="" zpc_file_identity=""
+  local zpc_read_options=nofollow,cloexec
   local -i zpc_write_fd=-1 zpc_read_fd=-1 zpc_picker_rc=125 zpc_operation_rc=125
   local -i zpc_read_rc=0 zpc_read_bytes=0 zpc_chunk_bytes=0 zpc_cleanup_failed=0
   local -A zpc_directory_state=() zpc_file_state=()
@@ -1149,7 +1250,10 @@ _zdx_picker_capture() {
       "$zpc_error_function" "The $zpc_noun picker result changed or exceeded its limit."
       return 125
     fi
-    if ! sysopen -r -o nofollow,cloexec -u zpc_read_fd \
+    # Zsh before 5.9 cannot open without waiting. The picker inherits the write
+    # end above, which therefore keeps blocking mode.
+    [[ "$ZSH_VERSION" != (5.<9->*|<6->.*) ]] || zpc_read_options+=,nonblock
+    if ! sysopen -r -o "$zpc_read_options" -u zpc_read_fd \
       -- "$zpc_capture_file" 2>/dev/null; then
       "$zpc_error_function" "Could not read the $zpc_noun picker result safely."
       return 125
@@ -1300,7 +1404,7 @@ _zdx_confirm_prompt() {
     [[ -t 0 && -t 2 ]] || return 2
   fi
 
-  if [[ "$zcp_style" == picker ]] && (( ${+commands[fzf]} )); then
+  if [[ "$zcp_style" == picker ]] && whence -p fzf &>/dev/null; then
     local REPLY="" zcp_answer=""
     local -i zcp_picker_rc=0
     "$zcp_capture_function" \
@@ -1426,6 +1530,8 @@ _zdx_capture_line_sensitive() {
   emulate -L zsh
   local MATCH="" MBEGIN=0 MEND=0
   local -a match=() mbegin=() mend=()
+  # A Turkish locale folds I to a dotless i and would miss API_KEY.
+  local LC_ALL=C
   local normalized="${1:l}"
   [[ "$normalized" == *password* || "$normalized" == *passwd* \
     || "$normalized" == *passphrase* || "$normalized" == *token* \
@@ -1453,7 +1559,8 @@ _zdx_capture_replay() {
   local window="" unverified="Captured output could not be verified and is not shown."
   {
     if ! zmodload -F zsh/system b:sysopen b:sysseek 2>/dev/null \
-      || ! sysopen -r -o nofollow,nonblock,cloexec -u read_fd -- "$_zdx_cap_log" 2>/dev/null \
+      || [[ ! -f "$_zdx_cap_log" || -L "$_zdx_cap_log" ]] \
+      || ! sysopen -r -o "$_ZDX_OPEN_OPTIONS" -u read_fd -- "$_zdx_cap_log" 2>/dev/null \
       || ! zstat -H state -f "$read_fd" 2>/dev/null \
       || [[ "${state[device]}:${state[inode]}" != "$_zdx_cap_log_id" ]] \
       || (( (state[mode] & 8#170000) != 8#100000 || (state[mode] & 8#077) != 0 \
@@ -1624,9 +1731,11 @@ _zdx_run_captured_here() {
 # with 137. The Zsh watchdog sends TERM at the deadline, then KILL a second
 # later to processes still in the tree or identified in both snapshots.
 # Each process listing has a two-second deadline. The expiry marker lives
-# below a validated TMPDIR. Without the secure marker builtins from zsh/system
-# the fallback returns 1 before starting the command. The command inherits
-# the caller's stdin, stdout, and stderr; this service prints nothing on success.
+# below a validated TMPDIR. Without it, or without the secure marker builtins
+# from zsh/system, the fallback returns 1 before starting the command. A caller
+# whose command uses 1 as a result sets _zdx_timeout_start_failure to 125 to
+# tell them apart. The command inherits the caller's stdin, stdout, and stderr;
+# this service prints nothing on success.
 
 # Private: REPLY lists PIDs, parents, groups and start times with an absolute
 # two-second deadline. The wait goes in short slices and the remaining time is
@@ -1733,8 +1842,8 @@ _zdx_timeout_signal_tree() {
   local root_pid="${1-}" signal_name="${2-}"
   local -a reply=()
   _zdx_timeout_tree_pids "$root_pid" "$signal_name" || return 1
-  (( ${#reply} > 0 )) \
-    && builtin kill "-$signal_name" "${reply[@]}" 2>/dev/null
+  (( ${#reply} == 0 )) \
+    || builtin kill "-$signal_name" "${reply[@]}" 2>/dev/null || :
   return 0
 }
 
@@ -1744,6 +1853,8 @@ _zdx_timeout_signal_tree() {
 # other side's token is, and 2 when the recorded marker is unusable. The
 # expected identity is device:inode:mode:uid:nlink, captured before either
 # claimant starts. Neither opening follows a link or creates a missing file.
+# Only a caller token cancels the deadline: with an unusable marker, as on a
+# full disk, the watchdog still fires.
 _zdx_timeout_claim() {
   emulate -L zsh
   unsetopt force_float
@@ -1765,9 +1876,9 @@ _zdx_timeout_claim() {
     return 2
   fi
   {
-    sysopen -w -a -o nofollow,nonblock,cloexec -u write_fd \
+    sysopen -w -a -o "$_ZDX_OPEN_OPTIONS" -u write_fd \
       -- "$marker" 2>/dev/null || return 2
-    sysopen -r -o nofollow,nonblock,cloexec -u read_fd \
+    sysopen -r -o "$_ZDX_OPEN_OPTIONS" -u read_fd \
       -- "$marker" 2>/dev/null || return 2
     for claim_fd in "$write_fd" "$read_fd"; do
       fd_state=()
@@ -1793,6 +1904,19 @@ _zdx_timeout_claim() {
     (( write_fd >= 0 )) && { exec {write_fd}>&- } 2>/dev/null
     (( read_fd >= 0 )) && { exec {read_fd}<&- } 2>/dev/null
   }
+}
+
+# Private: remove the marker while it is still the recorded object. A watchdog
+# that could not claim it does so before its first signal, so that a later
+# caller token cannot turn an expired command into one that finished in time.
+_zdx_timeout_discard() {
+  emulate -L zsh
+  local marker="${1-}" identity="${2-}"
+  local -A marker_state=()
+  zstat -LH marker_state -- "$marker" 2>/dev/null || return 0
+  [[ "${marker_state[device]}:${marker_state[inode]}:${marker_state[mode]}:${marker_state[uid]}:${marker_state[nlink]}" \
+    == "$identity" ]] || return 0
+  command rm -f -- "$marker" 2>/dev/null || :
 }
 
 # Private: status 0 while <pid> is a running or stopped job of this shell. Zsh
@@ -1832,30 +1956,33 @@ _zdx_timeout_linger() {
   return 0
 }
 
-# Private: the Zsh watchdog for shell callbacks and hosts without timeout.
+# Private: the Zsh watchdog for shell callbacks and hosts without timeout. The
+# command keeps the caller's options, so with ERR_EXIT every expected failure
+# below needs its own guard.
 _zdx_timeout_watchdog() {
   setopt LOCAL_OPTIONS NO_MONITOR
-  local -i seconds="${1-0}"
+  local -i seconds="${1-0}" start_failure=1
   shift
+  [[ "${_zdx_timeout_start_failure-}" == 125 ]] && start_failure=125
   local REPLY="" parent="" timeout_marker="" timeout_marker_id=""
   _zdx_capture_parent_safe || {
     _zdx_ui_say error \
       "TMPDIR must be an owner-private or root-owned sticky directory for bounded commands."
-    return 1
+    return $start_failure
   }
   parent="$REPLY"
-  zmodload -F zsh/system b:sysopen b:sysread b:syswrite 2>/dev/null || return 1
+  zmodload -F zsh/system b:sysopen b:sysread b:syswrite 2>/dev/null || return $start_failure
   timeout_marker=$(umask 077; command mktemp \
-    "$parent/zdx-timeout.XXXXXX" 2>/dev/null) || return 1
+    "$parent/zdx-timeout.XXXXXX" 2>/dev/null) || return $start_failure
   [[ "${timeout_marker:h}" == "$parent" && -f "$timeout_marker" \
-    && ! -L "$timeout_marker" ]] || return 1
+    && ! -L "$timeout_marker" ]] || return $start_failure
   local -A timeout_marker_state=()
-  zstat -LH timeout_marker_state -- "$timeout_marker" 2>/dev/null || return 1
+  zstat -LH timeout_marker_state -- "$timeout_marker" 2>/dev/null || return $start_failure
   (( (timeout_marker_state[mode] & 8#170000) == 8#100000 \
     && (timeout_marker_state[mode] & 8#777) == 8#600 \
     && timeout_marker_state[uid] == EUID \
     && timeout_marker_state[nlink] == 1 && timeout_marker_state[size] == 0 )) \
-    || return 1
+    || return $start_failure
   timeout_marker_id="${timeout_marker_state[device]}:${timeout_marker_state[inode]}:${timeout_marker_state[mode]}:${timeout_marker_state[uid]}:${timeout_marker_state[nlink]}"
   local _zdx_timeout_ticks=""
   () {
@@ -1864,6 +1991,7 @@ _zdx_timeout_watchdog() {
     _zdx_timeout_ticks="$(( seconds * 100 ))"
   }
   local -i command_pid=0 watchdog_pid=0 command_rc=0 timed_out=0 claim_rc=0
+  local -i watchdog_rc=0
   local caller_pid=""
   zmodload -F zsh/system p:sysparams 2>/dev/null \
     && caller_pid="${sysparams[pid]}"
@@ -1874,11 +2002,13 @@ _zdx_timeout_watchdog() {
   # After expiry the caller's TERM retires the root PID, but a surviving
   # descendant still gets a full grace period and a fresh identity check.
   (
-    local -i in_pass=0 stop_requested=0
+    local -i in_pass=0 stop_requested=0 watchdog_claim=0
     emulate -L zsh
-    unsetopt force_float
+    unsetopt force_float err_exit err_return
     local -A _zdx_timeout_descendants=()
     setopt TRAPS_ASYNC
+    # Until it fires, TERM ends the watchdog, whatever the caller does with it.
+    trap - TERM
     if zmodload zsh/zselect 2>/dev/null; then
       zselect -t "$_zdx_timeout_ticks" 2>/dev/null || :
     else
@@ -1886,7 +2016,11 @@ _zdx_timeout_watchdog() {
     fi
     trap 'if (( in_pass )); then stop_requested=1; else exit 0; fi' TERM
     in_pass=1
-    if _zdx_timeout_claim "$timeout_marker" watchdog "$timeout_marker_id"; then
+    _zdx_timeout_claim "$timeout_marker" watchdog "$timeout_marker_id" \
+      || watchdog_claim=$?
+    (( watchdog_claim != 2 )) \
+      || _zdx_timeout_discard "$timeout_marker" "$timeout_marker_id"
+    if (( watchdog_claim != 1 )); then
       _zdx_timeout_signal_tree "$command_pid" TERM
       (( stop_requested && ! ${#_zdx_timeout_descendants} )) && exit 0
       if zmodload zsh/zselect 2>/dev/null \
@@ -1911,38 +2045,30 @@ _zdx_timeout_watchdog() {
   watchdog_pid=$!
 
   {
-    wait "$command_pid" 2>/dev/null
-    command_rc=$?
+    wait "$command_pid" 2>/dev/null || command_rc=$?
   } always {
     _zdx_timeout_claim "$timeout_marker" caller "$timeout_marker_id" || claim_rc=$?
-    (( claim_rc == 1 )) && timed_out=1
     # Only a job this shell has not reaped is signaled.
     if _zdx_timeout_job_running "$watchdog_pid"; then
-      if (( timed_out )); then
-        # A fired watchdog must finish checking the other tree members.
-        builtin kill -TERM "$watchdog_pid" 2>/dev/null
+      if (( claim_rc == 0 )); then
+        # Cancelled: the watchdog signals nothing.
+        builtin kill -KILL "$watchdog_pid" 2>/dev/null || :
       else
-        # Cancelled, or nothing recorded: the watchdog signals nothing.
-        builtin kill -KILL "$watchdog_pid" 2>/dev/null
+        # A fired watchdog must finish checking the other tree members.
+        builtin kill -TERM "$watchdog_pid" 2>/dev/null || :
       fi
     fi
-    wait "$watchdog_pid" 2>/dev/null
+    wait "$watchdog_pid" 2>/dev/null || watchdog_rc=$?
+    # An unusable marker recorded nothing. The watchdog exits with 0 only after
+    # it fires; TERM ends one that still sleeps.
+    (( claim_rc == 1 || ( claim_rc == 2 && watchdog_rc == 0 ) )) && timed_out=1
     if _zdx_timeout_job_running "$command_pid"; then
-      _zdx_timeout_signal_tree "$command_pid" TERM
-      wait "$command_pid" 2>/dev/null
+      _zdx_timeout_signal_tree "$command_pid" TERM || :
+      wait "$command_pid" 2>/dev/null || :
     fi
-    timeout_marker_state=()
-    if zstat -LH timeout_marker_state -- "$timeout_marker" 2>/dev/null \
-      && [[ "${timeout_marker_state[device]}:${timeout_marker_state[inode]}:${timeout_marker_state[mode]}:${timeout_marker_state[uid]}:${timeout_marker_state[nlink]}" \
-        == "$timeout_marker_id" ]]; then
-      command rm -f -- "$timeout_marker" 2>/dev/null
-    fi
+    _zdx_timeout_discard "$timeout_marker" "$timeout_marker_id"
   }
 
-  if (( claim_rc == 2 )); then
-    (( command_rc == 130 || command_rc == 143 )) && return $command_rc
-    return 1
-  fi
   (( timed_out )) && return 124
   return $command_rc
 }
@@ -1959,18 +2085,20 @@ _zdx_run_with_timeout() {
     "$@"
   elif (( ${+functions[$1]} || ${+builtins[$1]} )); then
     _zdx_timeout_watchdog "$seconds" "$@"
-  elif command -v timeout &>/dev/null; then
+  elif whence -p -- timeout &>/dev/null; then
     # GNU coreutils and current BusyBox both support -k. Avoid capability
     # probes such as `timeout --help`: the probe itself could block forever.
     command timeout -k 2s "${seconds}s" "$@"
-  elif command -v gtimeout &>/dev/null; then
+  elif whence -p -- gtimeout &>/dev/null; then
     command gtimeout -k 2s "${seconds}s" "$@"
   else
     _zdx_timeout_watchdog "$seconds" "$@"
   fi
 }
 
+# >>> zdx-primitive probe-resolve
 # REPLY: one frozen absolute native executable. Discovery never executes it.
+# A program that everyone can write, or a Windows one on WSL, is unavailable.
 # Status: 0 available, 1 unavailable, 2 invalid private request.
 _zdx_probe_resolve() {
   emulate -L zsh
@@ -1985,7 +2113,12 @@ _zdx_probe_resolve() {
     resolved=$(whence -p -- "$token" 2>/dev/null) || return 1
   fi
   [[ "$resolved" == /* && -f "$resolved" && -x "$resolved" ]] || return 1
-  canonical="${resolved:A}"
+  zmodload -F zsh/stat b:zstat 2>/dev/null || return 1
+  local -A program_state=()
+  zstat -H program_state -- "$resolved" 2>/dev/null \
+    && (( (program_state[mode] & 8#2) == 0 )) || return 1
+  # :P follows a PATH entry such as link/../bin as the system does.
+  canonical="${resolved:P}"
   if [[ "${OSTYPE:-}" == linux* ]]; then
     if [[ -r /proc/sys/kernel/osrelease ]]; then
       IFS= read -r kernel < /proc/sys/kernel/osrelease || kernel=""
@@ -1998,6 +2131,7 @@ _zdx_probe_resolve() {
   fi
   REPLY="$resolved"
 }
+# <<< zdx-primitive probe-resolve
 
 # Run a resolved program through an eligible backend. The caller supplies
 # either closed stdin or the fixed sample for an fzf capability check.
@@ -2006,11 +2140,11 @@ _zdx_probe_run() {
   local seconds="$1" program="$2" backend="" REPLY=""
   (( ${+functions[_zdx_run_with_timeout]} && ! ${+functions[$program]} )) || return 125
   shift 2
-  # The generic callback selector can see a Windows executable or a
-  # function-only name. Use the watchdog when that lookup is unsuitable.
-  if command -v timeout >/dev/null 2>&1; then
+  # The generic callback selector can pick a Windows executable. Use the
+  # watchdog when that lookup is unsuitable.
+  if whence -p -- timeout >/dev/null 2>&1; then
     backend=timeout
-  elif command -v gtimeout >/dev/null 2>&1; then
+  elif whence -p -- gtimeout >/dev/null 2>&1; then
     backend=gtimeout
   fi
   if [[ -n "$backend" ]]; then
@@ -2070,11 +2204,15 @@ _zdx_probe_tool() {
   zmodload -F zsh/system b:sysread 2>/dev/null || return 125
   zmodload -F zsh/datetime p:EPOCHREALTIME 2>/dev/null || return 125
   local -a stages=()
-  _zdx_probe_run "$@" </dev/null 2>/dev/null | _zdx_probe_read "$seconds"
+  _zdx_pipe_producer _zdx_probe_run "$@" </dev/null 2>/dev/null \
+    | _zdx_probe_read "$seconds"
   stages=("${pipestatus[@]}")
   (( ${#stages} == 2 )) || return 125
+  # Undo the stand-ins of _zdx_pipe_producer.
   case "$stages[1]" in
-    124|130|143) return "$stages[1]" ;;
+    194) return 130 ;;
+    195) stages[1]=131 ;;
+    124|143) return "$stages[1]" ;;
   esac
   (( stages[2] == 0 )) || return "$stages[2]"
   return "$stages[1]"
@@ -2094,7 +2232,7 @@ _zdx_probe_clt_placeholder() {
   _zdx_probe_resolve "$resolved" || return 2
   case "$cmd" in git|python3) ;; *) return 1 ;; esac
   [[ "${OSTYPE:-}" == darwin* \
-    && ( "$resolved" == "/usr/bin/$cmd" || "${resolved:A}" == "/usr/bin/$cmd") ]] \
+    && ( "$resolved" == "/usr/bin/$cmd" || "${resolved:P}" == "/usr/bin/$cmd") ]] \
     || return 1
   _zdx_probe_resolve xcode-select || return 0
   secondary="$REPLY"
@@ -2202,6 +2340,46 @@ if [[ "${ZDX_EAGER_LOAD:-}" == "1" || "${ZDX_LAZY_LOAD:-}" == "0" || -n "${TEST_
   _zdx_eager_load=1
 fi
 
+# Private: REPLY is the command that a stub with this DEFINITION loads. Status 1
+# means the definition is not a stub. Usage: _zdx_lazy_stub_command DEFINITION
+_zdx_lazy_stub_command() {
+  emulate -L zsh
+  REPLY=""
+  local definition="${1#$'\t'}"
+  [[ "$definition" == '_zdx_lazy_dispatch '* ]] || return 1
+  local -a words=("${(@z)definition}")
+  REPLY="${(Q)words[2]-}"
+}
+
+# Private: sources a registered module FILE. It has loaded only when each of its
+# commands has a definition other than a stub, which a file that sources cleanly
+# without them, such as an empty one, does not reach. A failed attempt removes
+# the load guards it set, so that the next one sources every file again.
+_zdx_load_module() {
+  emulate -L zsh
+  local module="$1" owner="" name="" REPLY=""
+  local -a guards=() added=()
+  local -i rc=0
+  # Turkish folds i to a dotted capital.
+  () { local LC_ALL=C; owner="${(U)module%%-*}" }
+  guards=("${(@k)parameters[(I)_${owner}_*_SOURCED]}")
+  _zdx_source_builtin "$_ZDX_FUNCTIONS_DIR/$module" || rc=$?
+  if (( rc == 0 )); then
+    for name in "${(@k)_ZDX_LAZY_FILES[(R)$module]}"; do
+      if (( ! ${+functions[$name]} )) \
+        || _zdx_lazy_stub_command "${functions[$name]}"; then
+        rc=1
+      fi
+    done
+  fi
+  (( rc != 0 )) || return 0
+  added=("${(@k)parameters[(I)_${owner}_*_SOURCED]}")
+  for name in "${(@)added:|guards}"; do
+    unset "$name"
+  done
+  return $rc
+}
+
 if (( _zdx_eager_load )); then
   # Source each registered module once; its entrypoint owns support modules.
   typeset _zdx_function_file
@@ -2212,27 +2390,20 @@ if (( _zdx_eager_load )); then
     _zdx_function_files=("${(@v)_ZDX_LAZY_FILES}")
     _zdx_function_files=("${(@ou)_zdx_function_files}")
   }
+  typeset -i _zdx_source_rc=0
   for _zdx_function_file in "${_zdx_function_files[@]}"; do
-    _zdx_function_file="$_ZDX_FUNCTIONS_DIR/$_zdx_function_file"
-    if _zdx_owned_module_file "$_zdx_function_file"; then
-      _zdx_source_builtin "$_zdx_function_file" || {
-        typeset -i _zdx_source_rc=$?
-        print -u2 -r -- \
-          "zdx: failed to load ${_zdx_function_file:t}"
-        unset _zdx_core_dir _zdx_eager_load _zdx_function_file _zdx_function_files
-        {
-          return $_zdx_source_rc 2>/dev/null || exit $_zdx_source_rc
-        } always {
-          unset _zdx_source_rc
-        }
-      }
-    else
-      print -u2 -r -- "zdx: failed to load ${_zdx_function_file:t}"
+    _zdx_load_module "$_zdx_function_file" || _zdx_source_rc=$?
+    if (( _zdx_source_rc != 0 )); then
+      print -u2 -r -- "zdx: failed to load $_zdx_function_file"
       unset _zdx_core_dir _zdx_eager_load _zdx_function_file _zdx_function_files
-      return 1 2>/dev/null || exit 1
+      {
+        return $_zdx_source_rc 2>/dev/null || exit $_zdx_source_rc
+      } always {
+        unset _zdx_source_rc
+      }
     fi
   done
-  unset _zdx_function_file _zdx_function_files
+  unset _zdx_function_file _zdx_function_files _zdx_source_rc
 else
   # Lazy Loading: Register stubs for public commands to avoid shell startup penalties
 
@@ -2242,11 +2413,12 @@ else
     local requested="${1-}"
     local MATCH="" MBEGIN=0 MEND=0
     local -a match=() mbegin=() mend=()
+    # Names are ASCII. Turkish collation leaves i outside [a-z].
+    local LC_ALL=C
     file_name="${_ZDX_LAZY_FILES[$requested]:-}"
-    module_file="$_ZDX_FUNCTIONS_DIR/$file_name"
     [[ -n "$file_name" && "$requested" =~ '^[a-z0-9-]+$' \
       && "$file_name" =~ '^[a-z0-9-]+[.]zsh$' ]] \
-      && _zdx_owned_module_file "$module_file" || {
+      && _zdx_owned_module_file "$_ZDX_FUNCTIONS_DIR/$file_name" || {
       print -u2 -r -- \
         "zdx: failed to resolve lazy command ${(V)requested}"
       return 1
@@ -2257,14 +2429,14 @@ else
     # The public call runs after this scope returns, with the caller's options.
     emulate -L zsh
     unsetopt aliases
-    local function_name="$1" file_name="" module_file=""
+    local function_name="$1" file_name=""
     _zdx_lazy_prepare "$function_name" || return
 
-    # A failed entry point can already have installed sibling commands and
-    # module guards. Restore the entire public surface for a clean retry.
-    local name="" module="" owner="${(U)file_name%%-*}"
+    # A failed entry point can already have installed sibling commands.
+    # Restore the entire public surface for a clean retry.
+    local name="" module="" definition="" REPLY=""
     local -A previous=()
-    local -a members=() guards=() added=()
+    local -a members=()
     for name module in "${(@kv)_ZDX_LAZY_FILES}"; do
       [[ "$module" == "$file_name" ]] || continue
       members+=("$name")
@@ -2272,36 +2444,47 @@ else
         previous[$name]="${functions[$name]}"
       fi
     done
-    guards=("${(@k)parameters[(I)_${owner}_*_SOURCED]}")
     unfunction "$function_name" || return 1
     local -i source_rc=0
-    _zdx_source_builtin "$module_file" || source_rc=$?
-    if (( source_rc != 0 || ! ${+functions[$function_name]} )); then
+    _zdx_load_module "$file_name" || source_rc=$?
+    if (( source_rc != 0 )); then
       for name in "${members[@]}"; do
+        # The reapply below puts back an override.
+        (( ! ${+_ZDX_OVERRIDE_FUNCTIONS[$name]} )) || continue
         if (( ${+previous[$name]} )); then
           functions[$name]="${previous[$name]}"
         elif (( ${+functions[$name]} )); then
           unfunction "$name"
         fi
       done
-      added=("${(@k)parameters[(I)_${owner}_*_SOURCED]}")
-      for name in "${(@)added:|guards}"; do
-        unset "$name"
-      done
       _zdx_overrides_reapply
-      (( source_rc == 0 )) && source_rc=1
       print -u2 -r -- \
         "zdx: failed to load ${(V)function_name} from ${(V)file_name}"
       return $source_rc
     fi
+
+    # An override can keep a copy of a command, or put one on another command.
+    # A copy taken before this load is a stub: keep the definition just loaded
+    # for it instead, before any override takes that command's place.
+    for name in "${(@k)_ZDX_OVERRIDE_FUNCTIONS}" "${funcstack[3]-}"; do
+      [[ -n "$name" ]] || continue
+      definition="${_ZDX_OVERRIDE_FUNCTIONS[$name]-${functions[$name]-}}"
+      _zdx_lazy_stub_command "$definition" || continue
+      [[ "$name" != "$REPLY" \
+        && "${_ZDX_LAZY_FILES[$REPLY]-}" == "$file_name" ]] || continue
+      _zdx_override_keep "$name" "$REPLY"
+    done
     _zdx_overrides_reapply
   }
 
   _zdx_lazy_dispatch() {
     # Loading locals must leave scope before an export-inspecting command runs.
     # Preserve caller options and literal arguments through the public call.
+    # The running stub, or its copy in an override, now has the loaded
+    # definition. The offset is zero-based even under KSH_ARRAYS.
     _zdx_lazy_load "${1-}" || return
-    "$@"
+    shift
+    "${funcstack[@]:1:1}" "$@"
   }
 
   () {
@@ -2351,6 +2534,8 @@ _zdx_telemetry_label() {
   else
     command_name="$input"
   fi
+  # Names are ASCII. Turkish collation leaves i outside [a-z].
+  local LC_ALL=C
   [[ "$command_name" =~ '^[a-z][a-z0-9-]{0,95}$' ]] || return 0
   loader="${_ZDX_LAZY_FILES[$command_name]-}"
   case "$loader" in
@@ -2378,8 +2563,9 @@ _zdx_telemetry_dir_safe() {
     && _zdx_ancestors_trusted "$home_abs" || return 1
   [[ -d "$home_abs" && ! -L "$home_abs" ]] \
     && zstat -LH directory_state -- "$home_abs" 2>/dev/null \
-    && (( directory_state[uid] == EUID \
-      && (directory_state[mode] & 8#22) == 0 )) || return 1
+    && (( directory_state[uid] == EUID )) \
+    && _zdx_owner_only_write "${directory_state[uid]}" \
+      "${directory_state[gid]}" "${directory_state[mode]}" || return 1
   if [[ "$target_dir" == "$HOME"/* ]]; then
     relative_dir="${target_dir#"$HOME"/}"
   elif [[ "$target_dir" == "$home_abs"/* ]]; then
@@ -2397,8 +2583,9 @@ _zdx_telemetry_dir_safe() {
       directory_state=()
       [[ -d "$current_dir" ]] \
         && zstat -LH directory_state -- "$current_dir" 2>/dev/null \
-        && (( directory_state[uid] == EUID \
-          && (directory_state[mode] & 8#22) == 0 )) || return 1
+        && (( directory_state[uid] == EUID )) \
+        && _zdx_owner_only_write "${directory_state[uid]}" \
+          "${directory_state[gid]}" "${directory_state[mode]}" || return 1
     fi
   done
   [[ "${target_dir:A}" == "$home_abs"/* ]] || return 1
@@ -2419,8 +2606,9 @@ _zdx_telemetry_snapshot() {
     && (( state[uid] == EUID )) || return 1
   case "$kind" in
     directory|private-directory)
-      (( (state[mode] & 8#170000) == 8#040000 \
-        && (state[mode] & 8#22) == 0 )) || return 1
+      (( (state[mode] & 8#170000) == 8#040000 )) \
+        && _zdx_owner_only_write "${state[uid]}" "${state[gid]}" \
+          "${state[mode]}" || return 1
       if [[ "$kind" == private-directory ]]; then
         (( (state[mode] & 8#777) == 8#700 )) || return 1
       fi
@@ -2451,6 +2639,7 @@ _log_telemetry() {
   fi
   if [[ "${_ZDX_TELEMETRY_WARNED:-0}" != 1 ]]; then
     typeset -g _ZDX_TELEMETRY_WARNED=1
+    typeset -g +x _ZDX_TELEMETRY_WARNED
     _zdx_ui_say warn "Telemetry could not be written; check its private state and lock."
   fi
   return 1
@@ -2720,8 +2909,10 @@ _timed() {
     fi
   fi
 
-  # Log to telemetry if user has opted in
-  if [[ "${ZDX_TELEMETRY:-}" == "1" || "${ZDX_TELEMETRY:-}" == "true" ]]; then
+  # Log to telemetry if the user has opted in. sys-telemetry reads, previews
+  # and clears the log, so it adds no record of its own.
+  if [[ "$label" != sys:sys-telemetry \
+    && ( "${ZDX_TELEMETRY:-}" == "1" || "${ZDX_TELEMETRY:-}" == "true" ) ]]; then
     local telemetry_elapsed
     # The record grammar requires a dot; LC_NUMERIC could produce a comma.
     LC_ALL=C printf -v telemetry_elapsed '%.9f' "$elapsed"
@@ -2736,12 +2927,31 @@ _timed() {
 # --- Safe User Overrides Loader ----------------------------------------------
 # Safely sources user-defined overrides that take precedence over core functions
 
-# Functions that overrides.zsh defined or replaced, by name. The lazy
-# dispatcher applies them again after it loads a suite, so an override keeps
-# winning over the suite's own definition in a lazy shell as in an eager one.
+# Functions that overrides.zsh defined or replaced, by name, with their text.
+# The lazy dispatcher puts them back after it loads a suite, so an override
+# keeps winning over the suite's own definition in a lazy shell as in an eager
+# one.
 typeset -gA _ZDX_OVERRIDE_FUNCTIONS
 typeset -gA _zdx_overrides_before
 _zdx_overrides_before=()
+
+# Private: copies a function as parsed. Parsing its text again would expand the
+# aliases set since then and fails on a quote written under RC_QUOTES. Without
+# an active emulation, Zsh 5.9 crashes on a function defined by `emulate -c`.
+_zdx_function_copy() {
+  emulate zsh -c 'builtin functions -c -- "$1" "$2"'
+}
+
+# Private: keeps the definition of SOURCE, by default the function itself, as
+# the override NAME. An autoload stub is complete as text, and copying it would
+# load its file. Usage: _zdx_override_keep NAME [SOURCE]
+_zdx_override_keep() {
+  emulate -L zsh
+  local source_name="${2:-$1}"
+  _ZDX_OVERRIDE_FUNCTIONS[$1]="${functions[$source_name]}"
+  [[ "${functions[$source_name]}" == 'builtin autoload -X'* ]] \
+    || _zdx_function_copy "$source_name" "_zdx_override:$1"
+}
 
 # Private: records every function that differs from the snapshot taken just
 # before overrides.zsh was sourced.
@@ -2752,17 +2962,23 @@ _zdx_overrides_record() {
     (( ${+_zdx_overrides_before[$function_name]} )) \
       && [[ "${functions[$function_name]}" \
         == "${_zdx_overrides_before[$function_name]}" ]] && continue
-    _ZDX_OVERRIDE_FUNCTIONS[$function_name]="${functions[$function_name]}"
+    _zdx_override_keep "$function_name"
   done
   _zdx_overrides_before=()
 }
 
-# Private: applies the recorded override definitions again.
+# Private: puts back the overrides that a load replaced.
 _zdx_overrides_reapply() {
   emulate -L zsh
-  local function_name=""
-  for function_name in "${(@k)_ZDX_OVERRIDE_FUNCTIONS}"; do
-    functions[$function_name]="${_ZDX_OVERRIDE_FUNCTIONS[$function_name]}"
+  unsetopt aliases
+  local function_name="" definition=""
+  for function_name definition in "${(@kv)_ZDX_OVERRIDE_FUNCTIONS}"; do
+    [[ "${functions[$function_name]-}" != "$definition" ]] || continue
+    if (( ${+functions[_zdx_override:$function_name]} )); then
+      _zdx_function_copy "_zdx_override:$function_name" "$function_name"
+    else
+      functions[$function_name]="$definition"
+    fi
   done
 }
 
@@ -2770,7 +2986,8 @@ if [[ -e "$HOME/.config/zdx/overrides.zsh" || -L "$HOME/.config/zdx/overrides.zs
   && ! _zdx_trusted_source_file "$HOME/.config/zdx/overrides.zsh"; then
   _zdx_refuse_user_file "user overrides" "$HOME/.config/zdx/overrides.zsh"
 elif [[ -f "$HOME/.config/zdx/overrides.zsh" && -r "$HOME/.config/zdx/overrides.zsh" ]]; then
-  _zdx_overrides_before=("${(@kv)functions}")
+  # The startup file's array options must not shape this snapshot.
+  () { emulate -L zsh; _zdx_overrides_before=("${(@kv)functions}") }
   typeset -i _zdx_overrides_rc=0
   {
     builtin source "$HOME/.config/zdx/overrides.zsh" || _zdx_overrides_rc=$?

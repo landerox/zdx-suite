@@ -186,3 +186,118 @@ path.write_text("[project]\ndependencies = [" + ", ".join(["\"target>=1.0.0\""] 
   [[ "$output" == *"more than 64 matching dependency strings"* ]]
   cmp "$DEV_PROJECT/pyproject.toml" "$DEV_PROJECT/original"
 }
+
+# Runs the whole dependency command with a fixed latest version and a
+# recording uv; the planner itself is real.
+run_dependency_update() {
+  cat > "$TEST_MOCK_BIN/uv" <<'SH'
+#!/usr/bin/env sh
+printf '%s\n' "$*" >> "$HOME/uv.log"
+SH
+  chmod -- 755 "$TEST_MOCK_BIN/uv"
+  cp "$DEV_PROJECT/pyproject.toml" "$HOME/original"
+  run run_zsh '
+    cd "$DEV_PROJECT" || exit 90
+    eval "${DEPENDENCY_PRELUDE:-}"
+    _dev_pypi_check_connectivity() { return 0; }
+    _dev_pypi_prefetch() { return 0; }
+    _dev_pypi_latest() { print -r -- 2.0.0; }
+    dev-update-deps --yes
+  '
+}
+
+@test "dev specifier: an unbound package aborts the whole dependency update" {
+  _zdx_test_python -c '
+import os, pathlib
+path = pathlib.Path(os.environ["DEV_PROJECT"]) / "pyproject.toml"
+copies = ", ".join(["\"target>=1.0.0\""] * 64)
+path.write_text("[project]\ndependencies = [\"other>=1.0.0\", \"target>=1.0.0\"]\n"
+                "[tool.example]\nvalues = [" + copies + "]\n")
+'
+  run_dependency_update
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"more than 64 matching dependency strings"* ]]
+  [[ "$output" != *"Backup saved"* ]]
+  cmp "$HOME/original" "$DEV_PROJECT/pyproject.toml"
+  [ ! -e "$HOME/uv.log" ]
+}
+
+@test "dev specifier: a requirement that cannot be rewritten aborts the whole update" {
+  # The TOML escape keeps the version from being replaced where it is written.
+  printf '%s\n' '[project]' \
+    'dependencies = ["other>=1.0.0", "target (>=\t1.0.0)"]' \
+    > "$DEV_PROJECT/pyproject.toml"
+  run_dependency_update
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"escaped dependency operator or version cannot be rewritten safely"* ]]
+  [[ "$output" == *"the target specifiers could not be planned"* ]]
+  [[ "$output" != *"Backup saved"* ]]
+  cmp "$HOME/original" "$DEV_PROJECT/pyproject.toml"
+  [ ! -e "$HOME/uv.log" ]
+}
+
+@test "dev specifier: a pre-commit requirement that cannot be rewritten stops the hook update" {
+  cat > "$TEST_MOCK_BIN/uv" <<'SH'
+#!/usr/bin/env sh
+printf '%s\n' "$*" >> "$HOME/uv.log"
+SH
+  chmod -- 755 "$TEST_MOCK_BIN/uv"
+  printf '%s\n' '[project]' 'dependencies = ["pre-commit (>=\t1.0.0)"]' \
+    > "$DEV_PROJECT/pyproject.toml"
+  printf 'repos: []\n' > "$DEV_PROJECT/.pre-commit-config.yaml"
+  cp "$DEV_PROJECT/pyproject.toml" "$HOME/original"
+  run run_zsh '
+    cd "$DEV_PROJECT" || exit 90
+    _dev_pypi_check_connectivity() { return 0; }
+    _dev_pypi_latest() { print -r -- 2.0.0; }
+    dev-update-precommit --yes
+  '
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"the pre-commit specifiers could not be planned (escaped dependency operator"* ]]
+  [[ "$output" != *"Backup saved"* ]]
+  cmp "$HOME/original" "$DEV_PROJECT/pyproject.toml"
+  [ ! -e "$HOME/uv.log" ]
+}
+
+@test "dev specifier: a directory-change hook cannot alter a planning record" {
+  printf '[project]\ndependencies = ["target>=1.0.0"]\n' > "$DEV_PROJECT/pyproject.toml"
+  export DEPENDENCY_PRELUDE='chpwd() { print -r -- "entered $PWD"; }'
+  run_dependency_update
+  [ "$status" -eq 0 ]
+  [ "$(cat "$DEV_PROJECT/pyproject.toml")" = '[project]
+dependencies = ["target>=2.0.0"]' ]
+}
+
+@test "dev specifier: each changed declaration counts as one specifier" {
+  cat > "$DEV_PROJECT/pyproject.toml" <<'TOML'
+[project]
+dependencies = ["target>=1.0.0"]
+[project.optional-dependencies]
+web = ["target>=1.5.0"]
+TOML
+  run_dependency_update
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"2 specifiers applied to pyproject.toml."* ]]
+  # The plan keeps both previous minima of the one package.
+  grep -Eq '^  target +1\.0\.0, 1\.5\.0 +2\.0\.0 ' <<< "$output"
+  grep -Fxq 'lock --upgrade-package target' "$HOME/uv.log"
+}
+
+@test "dev specifier: whitespace and parentheses around one lower bound are kept" {
+  cat > "$DEV_PROJECT/pyproject.toml" <<'TOML'
+[project]
+dependencies = [" requests>=1.0", "fastapi [standard] >= 1.0", "pydantic (>=1.0)", "attrs (>=1.0,<3)", "idna >=1.0) "]
+TOML
+  local package
+  for package in requests fastapi pydantic; do
+    MOCK_PACKAGE="$package" run_specifier_update
+    [ "$status" -eq 0 ]
+  done
+  for package in attrs idna; do
+    MOCK_PACKAGE="$package" run_specifier_update
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"skipped|$package|"* ]]
+  done
+  [ "$(cat "$DEV_PROJECT/pyproject.toml")" = '[project]
+dependencies = [" requests>=2.0.0", "fastapi [standard] >= 2.0.0", "pydantic (>=2.0.0)", "attrs (>=1.0,<3)", "idna >=1.0) "]' ]
+}

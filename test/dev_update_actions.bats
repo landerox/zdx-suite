@@ -74,8 +74,13 @@ case "${1:-}" in
       case "$arg" in repos/*) endpoint="$arg" ;; esac
     done
     file="$ACTIONS_GH/${endpoint//\//__}"
-    [[ -f "$file" ]] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+    if [[ ! -f "$file" ]]; then
+      printf '{"message":"Not Found","status":"404"}'
+      echo "gh: Not Found (HTTP 404)" >&2
+      exit 1
+    fi
     cat "$file"
+    [[ ! -f "$file.stderr" ]] || cat "$file.stderr" >&2
     [[ ! -f "$file.status" ]] || exit "$(cat "$file.status")"
     exit 0
     ;;
@@ -310,10 +315,85 @@ EOF
   printf '%s\n' "$output" | grep -Eq \
     '^  1  actions/checkout +v4[.]2[.]2 +v4[.]3[.]0 +minor '
   [[ "$output" == *"pinned SHA does not match v4.2.2"* ]]
-  [[ "$output" == *"pinned SHA matches no release tag and has no version comment"* ]]
+  [[ "$output" == *"pinned SHA matches no release tag and has no exact version comment"* ]]
   [[ "$output" == *"abbreviated commit SHA is not resolved"* ]]
   # The tag-object pin at v4.3.0 is already the newest allowed release.
   [[ "$output" == *"1 action reference already at the newest allowed release."* ]]
+}
+
+@test "dev actions: a quoted uses key is updated with its quotes preserved" {
+  cat > "$DEV_PROJECT/.github/workflows/quoted.yml" <<'EOF'
+jobs:
+  a:
+    steps:
+      - "uses": actions/checkout@v4.1.0
+      - name: Tool
+        'uses' : "owner2/tool@1.2.0" # reviewed
+  shared:
+    "uses": org/shared/.github/workflows/build.yml@main
+EOF
+  cat > "$TEST_TEMP_DIR/expected.yml" <<EOF
+jobs:
+  a:
+    steps:
+      - "uses": actions/checkout@$(sha 430) # v4.3.0
+      - name: Tool
+        'uses' : "owner2/tool@$(sha 1300)" # 1.3.0 # reviewed
+  shared:
+    "uses": org/shared/.github/workflows/build.yml@$(sha 2100) # v2.1.0
+EOF
+  run_actions 'dev-update-actions --yes'
+  [ "$status" -eq 0 ]
+  cmp "$DEV_PROJECT/.github/workflows/quoted.yml" "$TEST_TEMP_DIR/expected.yml"
+}
+
+@test "dev actions: an uppercase SHA pin keeps its major and an abbreviated one is kept" {
+  local lower upper
+  lower=$(printf 'ab%.0s' {1..20})
+  upper=$(printf 'AB%.0s' {1..20})
+  printf '%s\trefs/tags/v4.0.0\n' "$lower" >> "$ACTIONS_TAGS/actions__checkout"
+  cat > "$DEV_PROJECT/.github/workflows/case.yml" <<EOF
+jobs:
+  a:
+    steps:
+      - uses: actions/checkout@$upper # v4.0.0
+      - uses: actions/checkout@$upper
+      - uses: actions/checkout@$lower # v4.0.0
+      - uses: actions/checkout@DEADBEEF
+EOF
+  run_actions 'dev-update-actions --yes'
+  [ "$status" -eq 0 ]
+  [ "$(grep -Fc "actions/checkout@$(sha 430) # v4.3.0" \
+    "$DEV_PROJECT/.github/workflows/case.yml")" -eq 3 ]
+  grep -Fxq '      - uses: actions/checkout@DEADBEEF' \
+    "$DEV_PROJECT/.github/workflows/case.yml"
+  [[ "$output" == *"abbreviated commit SHA is not resolved"* ]]
+}
+
+@test "dev actions: a short version comment is checked against the release its SHA identifies" {
+  # The moving v4 tag has left v4.2.2, which is no reason to doubt the pin.
+  cat > "$DEV_PROJECT/.github/workflows/pins.yml" <<EOF
+jobs:
+  a:
+    steps:
+      - uses: actions/checkout@$(sha 422) # v4
+      - uses: actions/checkout@$(sha 422) # 4.2
+      - uses: actions/checkout@$(sha 422) # v5
+      - uses: actions/checkout@$(sha 422) # v4.1
+      - uses: actions/checkout@$(sha 422) # v42
+EOF
+  cp "$DEV_PROJECT/.github/workflows/pins.yml" "$TEST_TEMP_DIR/pins.original"
+  run_actions 'dev-update-actions --yes'
+  [ "$status" -eq 0 ]
+  grep -Fxq "      - uses: actions/checkout@$(sha 430) # v4.3.0" \
+    "$DEV_PROJECT/.github/workflows/pins.yml"
+  [ "$(grep -Fc "$(sha 430)" "$DEV_PROJECT/.github/workflows/pins.yml")" -eq 2 ]
+  [ "$(tail -n 3 "$DEV_PROJECT/.github/workflows/pins.yml")" = \
+    "$(tail -n 3 "$TEST_TEMP_DIR/pins.original")" ]
+  local comment
+  for comment in v5 v4.1 v42; do
+    [[ "$output" == *"pinned SHA is v4.2.2, not $comment ("* ]]
+  done
 }
 
 # --- Version selection -----------------------------------------------------
@@ -422,6 +502,38 @@ EOF
   if grep -q '^gh:' "$ACTIONS_LOG"; then return 1; fi
 }
 
+@test "dev actions: release ages come from the installed gh, not a same-named function" {
+  cat > "$DEV_PROJECT/.github/workflows/ci.yml" <<EOF
+jobs:
+  a:
+    steps:
+      - uses: actions/checkout@$(sha 410) # v4.1.0
+      - uses: owner2/tool@$(sha 1200) # 1.2.0
+EOF
+  export HIDE_COMMANDS="actionlint zizmor"
+  gh_release actions/checkout v4.3.0 "$(days_ago 30)"
+  # Without a release, the age of owner2/tool takes the second query.
+  printf '%s\n' "$(days_ago 30)" \
+    > "$ACTIONS_GH/repos__owner2__tool__commits__$(sha 1300)"
+  run_actions '
+    gh() { print -r -- "$*" >> "$HOME/function-calls"; }
+    functions[bounded_run]="${functions[_dev_run_with_timeout]}"
+    _dev_run_with_timeout() {
+      print -r -- "$2 ${3-}" >> "$HOME/programs"
+      bounded_run "$@"
+    }
+    dev-update-actions --dry-run
+  '
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Dry run: 2 action references planned; nothing was changed."* ]]
+  [ ! -e "$HOME/function-calls" ]
+  [ "$(grep -c '^gh:auth ' "$ACTIONS_LOG")" -eq 1 ]
+  [ "$(grep -c '^gh:api ' "$ACTIONS_LOG")" -eq 3 ]
+  # A bare name here would let PATH choose again after the lookup.
+  [ "$(grep -Fxc "$TEST_MOCK_BIN/gh auth" "$HOME/programs")" -eq 1 ]
+  [ "$(grep -Fxc "$TEST_MOCK_BIN/gh api" "$HOME/programs")" -eq 3 ]
+}
+
 @test "dev actions: an unreadable release age fails that action closed" {
   cat > "$DEV_PROJECT/.github/workflows/ci.yml" <<EOF
 jobs:
@@ -490,6 +602,18 @@ EOF
   [ "$(file_mode "$DEV_PROJECT/.dev-suite-backups")" = 700 ]
 }
 
+@test "dev actions: a caller with FORCE_FLOAT still sees how many references changed" {
+  write_ci_workflow
+  export HIDE_COMMANDS="gh actionlint zizmor"
+  run_actions '
+    setopt force_float
+    dev-update-actions --yes || return 91
+    [[ -o force_float ]]
+  '
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"workflows/ci.yml: 3 references updated"* ]]
+}
+
 @test "dev actions: formatting outside the reference and its comment is preserved byte for byte" {
   local -a workflow_header=(
     'on: push'
@@ -531,8 +655,11 @@ EOF
 
 # --- Validation and rollback -------------------------------------------------
 
+# A new-sha validator exits with <updated-status> for a file that holds the new
+# SHA and with <original-status> otherwise.
+# Usage: write_validator <tool> <always|new-sha> [updated-status original-status]
 write_validator() {
-  local tool_name="$1" behavior="$2"
+  local tool_name="$1" behavior="$2" updated_status="${3:-1}" original_status="${4:-0}"
   cat > "$TEST_MOCK_BIN/$tool_name" <<EOF
 #!/usr/bin/env bash
 printf '$tool_name:%s\n' "\$*" >> "\$ACTIONS_LOG"
@@ -542,10 +669,10 @@ case "$behavior" in
     for arg in "\$@"; do
       if [[ -f "\$arg" ]] && grep -q '$(sha 430)' "\$arg"; then
         echo "\$arg:7:9: input \"ref\" is not defined in the updated action"
-        exit 1
+        exit $updated_status
       fi
     done
-    exit 0
+    exit $original_status
     ;;
 esac
 exit 0
@@ -590,6 +717,91 @@ EOF
   grep -q '^zizmor:--offline -- .github/workflows/ci.yml$' "$ACTIONS_LOG"
 }
 
+@test "dev actions: validation runs the installed tools, not same-named functions" {
+  write_ci_workflow
+  write_validator actionlint new-sha 0
+  write_validator zizmor new-sha 0
+  export HIDE_COMMANDS="gh"
+  run_actions '
+    actionlint() { print -r -- "actionlint $*" >> "$HOME/function-calls"; }
+    zizmor() { print -r -- "zizmor $*" >> "$HOME/function-calls"; }
+    functions[bounded_run]="${functions[_dev_run_with_timeout]}"
+    _dev_run_with_timeout() {
+      print -r -- "$2" >> "$HOME/programs"
+      bounded_run "$@"
+    }
+    dev-update-actions --yes
+  '
+  [ "$status" -eq 0 ]
+  [ ! -e "$HOME/function-calls" ]
+  local tool
+  for tool in actionlint zizmor; do
+    # One run on the original files and one on the updated files.
+    [ "$(grep -c "^$tool:" "$ACTIONS_LOG")" -eq 2 ] || return 1
+    # A bare name here would let PATH choose again after the lookup.
+    [ "$(grep -Fxc "$TEST_MOCK_BIN/$tool" "$HOME/programs")" -eq 2 ] || return 1
+  done
+}
+
+@test "dev actions: a function without its program is not an installed validator" {
+  local tool
+  for tool in actionlint zizmor; do
+    [[ ! -x "/usr/bin/$tool" && ! -x "/bin/$tool" ]] || skip "a system $tool is on the base PATH"
+  done
+  write_ci_workflow
+  export HIDE_COMMANDS="gh"
+  run_actions '
+    path=("$TEST_MOCK_BIN" "$PREVIEW_PYTHON_ENV/bin" /usr/bin /bin)
+    actionlint() { print -r -- "actionlint $*" >> "$HOME/function-calls"; }
+    zizmor() { print -r -- "zizmor $*" >> "$HOME/function-calls"; }
+    dev-update-actions --yes
+  '
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"actionlint is not installed; its validation was skipped."* ]]
+  [[ "$output" == *"zizmor is not installed; its validation was skipped."* ]]
+  [[ "$output" != *"findings that the original files already had"* ]]
+  [ ! -e "$HOME/function-calls" ]
+}
+
+@test "dev actions: a validator interrupted after publication restores the originals" {
+  write_ci_workflow
+  cp "$DEV_PROJECT/.github/workflows/ci.yml" "$TEST_TEMP_DIR/ci.original"
+  export HIDE_COMMANDS="gh"
+  write_validator zizmor new-sha 0
+  # The result does not depend on whether the original files already failed.
+  local original_status
+  for original_status in 0 1; do
+    write_validator actionlint new-sha 143 "$original_status"
+    : > "$ACTIONS_LOG"
+    run_actions 'dev-update-actions --yes'
+    [ "$status" -eq 143 ]
+    [[ "$output" == *"Interrupted during validation; restoring the originals."* ]]
+    [[ "$output" != *"the update was kept"* ]]
+    cmp "$DEV_PROJECT/.github/workflows/ci.yml" "$TEST_TEMP_DIR/ci.original"
+    # Only the run on the original files, before the interruption.
+    [ "$(grep -c '^zizmor:' "$ACTIONS_LOG")" -eq 1 ]
+  done
+}
+
+@test "dev actions: a validator interrupted on the original files stops before any backup" {
+  write_ci_workflow
+  cp "$DEV_PROJECT/.github/workflows/ci.yml" "$TEST_TEMP_DIR/ci.original"
+  export HIDE_COMMANDS="gh"
+  write_validator actionlint new-sha 0 130
+  write_validator zizmor new-sha 0
+  run_actions 'dev-update-actions --yes'
+  [ "$status" -eq 130 ]
+  [[ "$output" == *"Interrupted during validation; no file was modified."* ]]
+  if grep -q '^zizmor:' "$ACTIONS_LOG"; then return 1; fi
+
+  write_validator actionlint new-sha
+  write_validator zizmor new-sha 0 143
+  run_actions 'dev-update-actions --yes'
+  [ "$status" -eq 143 ]
+  cmp "$DEV_PROJECT/.github/workflows/ci.yml" "$TEST_TEMP_DIR/ci.original"
+  [ ! -e "$DEV_PROJECT/.dev-suite-backups" ]
+}
+
 @test "dev actions: a failed publication restores the files already published" {
   write_ci_workflow
   printf 'jobs:\n  a:\n    steps:\n      - uses: owner2/tool@1.2.0\n' \
@@ -611,6 +823,82 @@ EOF
   [[ "$output" == *"Restored workflows/ci.yml."* ]]
   [ "$(sha256_file "$DEV_PROJECT/.github/workflows/ci.yml")" = "$ci_before" ]
   [ "$(sha256_file "$DEV_PROJECT/.github/workflows/zz-second.yml")" = "$second_before" ]
+}
+
+# Two workflow files whose second one receives STAGING_SIGNAL while it is staged,
+# after the last check that the command itself makes. Renames onto a live
+# workflow are listed in publications.
+write_staging_signal_project() {
+  write_ci_workflow
+  printf 'jobs:\n  a:\n    steps:\n      - uses: owner2/tool@1.2.0\n' \
+    > "$DEV_PROJECT/.github/workflows/zz-second.yml"
+  cp "$DEV_PROJECT/.github/workflows/ci.yml" "$TEST_TEMP_DIR/ci.original"
+  cp "$DEV_PROJECT/.github/workflows/zz-second.yml" "$TEST_TEMP_DIR/second.original"
+  cat > "$TEST_MOCK_BIN/cp" <<'EOF'
+#!/usr/bin/env sh
+for last do :; done
+case "$last" in
+  */zz-second.yml.zdx-publish.*)
+    if [ -n "${EDITED_WORKFLOW:-}" ]; then printf '# edited\n' >> "$EDITED_WORKFLOW"; fi
+    kill -s "$STAGING_SIGNAL" "$ZDX_MAIN_PID"
+    ;;
+esac
+exec /bin/cp "$@"
+EOF
+  cat > "$TEST_MOCK_BIN/mv" <<'EOF'
+#!/usr/bin/env sh
+for last do :; done
+case "$last" in
+  */.github/workflows/*.yml) printf '%s\n' "${last##*/}" >> "$HOME/publications" ;;
+esac
+exec /bin/mv "$@"
+EOF
+  chmod -- 755 "$TEST_MOCK_BIN/cp" "$TEST_MOCK_BIN/mv"
+}
+
+# Runs the update as a maintenance step and prints the result that it records.
+run_signalled_step() {
+  run_actions '
+    export ZDX_MAIN_PID=$$
+    _dev_step_exec dev-update-actions --yes
+    local -i step_status=$?
+    print -u2 -r -- "STEP:${reply[1]}:${reply[2]}"
+    return $step_status
+  '
+}
+
+@test "dev actions: a signal while a file is staged never publishes it and restores the others" {
+  write_staging_signal_project
+  export STAGING_SIGNAL
+  local interruption
+  for interruption in 'INT 130' 'TERM 143'; do
+    STAGING_SIGNAL="${interruption% *}"
+    : > "$HOME/publications"
+    run_signalled_step
+    [ "$status" -eq "${interruption#* }" ]
+    # The first file is published and then restored; the second never moves.
+    [ "$(cat "$HOME/publications")" = $'ci.yml\nci.yml' ]
+    [[ "$output" == *"Restored workflows/ci.yml."* ]]
+    [[ "$output" == *"STEP:interrupted:publication interrupted; files restored"* ]]
+    [[ "$output" != *"Could not publish"* && "$output" != *"publication failed"* ]]
+    cmp "$TEST_TEMP_DIR/ci.original" "$DEV_PROJECT/.github/workflows/ci.yml"
+    cmp "$TEST_TEMP_DIR/second.original" "$DEV_PROJECT/.github/workflows/zz-second.yml"
+  done
+}
+
+@test "dev actions: an interrupted run names a published file that it could not restore" {
+  write_staging_signal_project
+  export STAGING_SIGNAL=TERM
+  # An edit made after the publication must survive the rollback.
+  export EDITED_WORKFLOW="$DEV_PROJECT/.github/workflows/ci.yml"
+  run_signalled_step
+  [ "$status" -eq 143 ]
+  [ "$(cat "$HOME/publications")" = ci.yml ]
+  [[ "$output" == *"Could not restore .github/workflows/ci.yml."* ]]
+  [[ "$output" == *"STEP:interrupted:publication interrupted; rollback incomplete"* ]]
+  [[ "$output" != *"publication failed"* ]]
+  grep -Fxq '# edited' "$EDITED_WORKFLOW"
+  cmp "$TEST_TEMP_DIR/second.original" "$DEV_PROJECT/.github/workflows/zz-second.yml"
 }
 
 # --- Network failures and refused input ---------------------------------------
@@ -640,6 +928,87 @@ EOF
   [[ "$output" == *"not queried after a github.com timeout"* ]]
 }
 
+@test "dev actions: an interrupted tag query stops the update with its status" {
+  write_ci_workflow
+  cp "$DEV_PROJECT/.github/workflows/ci.yml" "$TEST_TEMP_DIR/ci.original"
+  printf '143\n' > "$ACTIONS_TAGS/owner2__tool.status"
+  run_actions '_DEV_ACTIONS_JOBS=1; dev-update-actions --yes'
+  [ "$status" -eq 143 ]
+  [[ "$output" == *"Interrupted while listing tags; no file was modified."* ]]
+  [ "$(ls_remote_count)" -eq 2 ]
+  cmp "$DEV_PROJECT/.github/workflows/ci.yml" "$TEST_TEMP_DIR/ci.original"
+
+  # A deadline earlier in the same batch does not hide the interruption.
+  printf '124\n' > "$ACTIONS_TAGS/actions__checkout.status"
+  run_actions 'dev-update-actions --yes'
+  [ "$status" -eq 143 ]
+  cmp "$DEV_PROJECT/.github/workflows/ci.yml" "$TEST_TEMP_DIR/ci.original"
+  [ ! -e "$DEV_PROJECT/.dev-suite-backups" ]
+}
+
+@test "dev actions: an interrupted gh query stops the update with its status" {
+  write_network_action_workflow
+  export HIDE_COMMANDS="actionlint zizmor"
+  export GH_AUTH_STATUS=130
+  run_actions 'dev-update-actions --yes'
+  [ "$status" -eq 130 ]
+  [[ "$output" == *"Interrupted while planning; no file was modified."* ]]
+  [[ "$output" != *"Release ages were not checked"* ]]
+  if grep -q '^gh:api' "$ACTIONS_LOG"; then return 1; fi
+
+  export GH_AUTH_STATUS=0
+  gh_release actions/checkout v4.3.0 "$(days_ago 30)"
+  printf '143\n' > "$ACTIONS_GH/repos__actions__checkout__releases__tags__v4.3.0.status"
+  run_actions 'dev-update-actions --yes'
+  [ "$status" -eq 143 ]
+  [ "$(grep -c '^gh:api ' "$ACTIONS_LOG")" -eq 1 ]
+
+  # Without a release, the commit date is the query that can be interrupted.
+  rm "$ACTIONS_GH/repos__actions__checkout__releases__tags__v4.3.0"
+  printf '%s\n' "$(days_ago 30)" > "$ACTIONS_GH/repos__actions__checkout__commits__$(sha 430)"
+  printf '130\n' > "$ACTIONS_GH/repos__actions__checkout__commits__$(sha 430).status"
+  run_actions 'dev-update-actions --yes'
+  [ "$status" -eq 130 ]
+  cmp "$TEST_TEMP_DIR/network.original" "$DEV_PROJECT/.github/workflows/network.yml"
+  [ ! -e "$DEV_PROJECT/.dev-suite-backups" ]
+}
+
+@test "dev actions: an interrupted interpreter stops the update with its status" {
+  write_ci_workflow
+  cp "$DEV_PROJECT/.github/workflows/ci.yml" "$TEST_TEMP_DIR/ci.original"
+  cat > "$TEST_MOCK_BIN/python3" <<'EOF'
+#!/usr/bin/env bash
+if [[ -n "${STOP_AT:-}" ]]; then
+  # shellcheck disable=SC2053 # STOP_AT is a pattern
+  [[ " $* " != *$STOP_AT* ]] || exit 143
+fi
+exec "$REAL_PREVIEW_PYTHON" "$@"
+EOF
+  chmod +x "$TEST_MOCK_BIN/python3"
+  # The scan, the live fingerprint, the rewrite, and the candidate fingerprint.
+  for STOP_AT in ' - scan ' ' - /*/ci.yml ' ' - rewrite ' ' - /*/candidate.1 '; do
+    export STOP_AT
+    run_actions 'dev-update-actions --yes'
+    [ "$status" -eq 143 ]
+    cmp "$DEV_PROJECT/.github/workflows/ci.yml" "$TEST_TEMP_DIR/ci.original"
+  done
+  # The first fingerprint after authorization.
+  unset STOP_AT
+  run_actions '
+    _dev_confirm() { export STOP_AT=" - /*/candidate.1 "; return 0; }
+    dev-update-actions
+  '
+  [ "$status" -eq 143 ]
+  [ ! -e "$DEV_PROJECT/.dev-suite-backups" ]
+  # The shared snapshot, backup, and publication steps report it themselves.
+  local step
+  for step in copy_snapshot prepare_file_backup publish_snapshot; do
+    run_actions "_dev_update_$step() { return 143; }; dev-update-actions --yes"
+    [ "$status" -eq 143 ]
+    cmp "$DEV_PROJECT/.github/workflows/ci.yml" "$TEST_TEMP_DIR/ci.original"
+  done
+}
+
 @test "dev actions: tag queries use HTTPS only without credentials or prompts" {
   write_ci_workflow
   run_actions 'dev-update-actions --dry-run'
@@ -667,6 +1036,28 @@ EOF
   [ "$(grep -c 'invalid reference; not queried' <<<"$output")" -eq 7 ]
   [[ "$output" == *"No action reference needs an update."* ]]
   [ ! -e "$DEV_PROJECT/.dev-suite-backups" ]
+}
+
+@test "dev actions: an unusable last path segment is invalid and never blocks valid updates" {
+  # "-" marks an empty field in the scanner records, so it cannot be a path.
+  cat > "$DEV_PROJECT/.github/workflows/slash.yml" <<'EOF'
+jobs:
+  a:
+    steps:
+      - uses: actions/checkout/@v4.1.0
+      - uses: actions/checkout/-@v4.1.0
+      - uses: owner2/tool@1.2.0
+EOF
+  run_actions 'dev-update-actions --yes'
+  [ "$status" -eq 0 ]
+  [ "$(grep -c 'invalid reference; not queried' <<<"$output")" -eq 2 ]
+  [ "$(ls_remote_count)" -eq 1 ]
+  grep -Fxq '      - uses: actions/checkout/@v4.1.0' \
+    "$DEV_PROJECT/.github/workflows/slash.yml"
+  grep -Fxq '      - uses: actions/checkout/-@v4.1.0' \
+    "$DEV_PROJECT/.github/workflows/slash.yml"
+  grep -Fxq "      - uses: owner2/tool@$(sha 1300) # 1.3.0" \
+    "$DEV_PROJECT/.github/workflows/slash.yml"
 }
 
 # --- Full maintenance --------------------------------------------------------
@@ -860,15 +1251,18 @@ write_malformed_newer_tags() {
   export HIDE_COMMANDS="actionlint zizmor"
   local epoch
   for epoch in 'not-json' '{"message":"API rate limit exceeded"}' 'null' \
-    '"1700000000"' '1700000000.0' '-1' '17000000000000' $'1700000000\r'; do
+    '"1700000000"' '1700000000.0' '-1' '17000000000000' $'1700000000\r' \
+    $'1700000000\nnot-a-date'; do
     printf '%s\n' "$epoch" > "$ACTIONS_GH/repos__actions__checkout__releases__tags__v4.3.0"
-    printf '%s\n' "$epoch" > "$ACTIONS_GH/repos__actions__checkout__commits__$(sha 430)"
+    printf '%s\n' "$(days_ago 30)" > "$ACTIONS_GH/repos__actions__checkout__commits__$(sha 430)"
     : > "$ACTIONS_LOG"
-    run_actions '_dev_actions_release_epoch actions checkout v4.3.0 0000000000000000000000000000000000000430'
+    run_actions '_dev_actions_release_epoch actions checkout v4.3.0 0000000000000000000000000000000000000430 "$HOME/release.err"'
     [ "$status" -eq 1 ]
     [ -z "$output" ]
-    [ "$(grep -c '^gh:api ' "$ACTIONS_LOG")" -eq 2 ]
+    [ "$(grep -c '^gh:api ' "$ACTIONS_LOG")" -eq 1 ]
 
+    rm "$ACTIONS_GH/repos__actions__checkout__releases__tags__v4.3.0"
+    printf '%s\n' "$epoch" > "$ACTIONS_GH/repos__actions__checkout__commits__$(sha 430)"
     : > "$ACTIONS_LOG"
     run_actions 'dev-update-actions --yes > "$HOME/network.stdout"'
     [ "$status" -eq 1 ]
@@ -887,27 +1281,55 @@ write_malformed_newer_tags() {
   printf '%s\n' "$(days_ago 30)" > "$ACTIONS_GH/repos__actions__checkout__commits__$(sha 430)"
   printf '1\n' > "$ACTIONS_GH/repos__actions__checkout__releases__tags__v4.3.0.status"
   printf '1\n' > "$ACTIONS_GH/repos__actions__checkout__commits__$(sha 430).status"
-  run_actions 'dev-update-actions --yes > "$HOME/network.stdout"'
-  [ "$status" -eq 1 ]
-  [[ "$output" == *"release age of v4.3.0 could not be checked"* ]]
-  [ "$(grep -c '^gh:api ' "$ACTIONS_LOG")" -eq 2 ]
-  cmp "$TEST_TEMP_DIR/network.original" "$DEV_PROJECT/.github/workflows/network.yml"
-  [ ! -e "$DEV_PROJECT/.dev-suite-backups" ]
-  [ ! -s "$HOME/network.stdout" ]
+  # The release call fails first, and then, without a release, the commit call.
+  local -i calls
+  for calls in 1 2; do
+    : > "$ACTIONS_LOG"
+    run_actions 'dev-update-actions --yes > "$HOME/network.stdout"'
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"release age of v4.3.0 could not be checked"* ]]
+    [ "$(grep -c '^gh:api ' "$ACTIONS_LOG")" -eq "$calls" ]
+    cmp "$TEST_TEMP_DIR/network.original" "$DEV_PROJECT/.github/workflows/network.yml"
+    [ ! -e "$DEV_PROJECT/.dev-suite-backups" ]
+    [ ! -s "$HOME/network.stdout" ]
+    rm -f "$ACTIONS_GH/repos__actions__checkout__releases__tags__v4.3.0"
+  done
 }
 
-@test "dev network actions: a valid commit date still permits fallback from malformed release data" {
+@test "dev network actions: only a missing release falls back to the commit date" {
   write_network_action_workflow
   export HIDE_COMMANDS="actionlint zizmor"
-  printf '{"message":"no release object"}\n' \
-    > "$ACTIONS_GH/repos__actions__checkout__releases__tags__v4.3.0"
+  local release="$ACTIONS_GH/repos__actions__checkout__releases__tags__v4.3.0"
   printf '%s\n' "$(days_ago 30)" > "$ACTIONS_GH/repos__actions__checkout__commits__$(sha 430)"
-  run_actions 'dev-update-actions --yes > "$HOME/network.stdout"'
-  [ "$status" -eq 0 ]
-  [ "$(grep -c '^gh:api ' "$ACTIONS_LOG")" -eq 2 ]
-  grep -Fq "actions/checkout@$(sha 430) # v4.3.0" \
-    "$DEV_PROJECT/.github/workflows/network.yml"
-  [ ! -s "$HOME/network.stdout" ]
+  printf '{"message":"no release date"}\n' > "$release"
+
+  # Malformed data, a deadline, a server error, and a network error.
+  local answer
+  for answer in '0|' '124|' '1|gh: HTTP 502' '1|error connecting to api.github.com'; do
+    printf '%s\n' "${answer%%|*}" > "$release.status"
+    printf '%s\n' "${answer#*|}" > "$release.stderr"
+    : > "$ACTIONS_LOG"
+    run_actions 'dev-update-actions --yes > "$HOME/network.stdout"'
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"release age of v4.3.0 could not be checked"* ]]
+    [ "$(grep -c '^gh:api ' "$ACTIONS_LOG")" -eq 1 ]
+    cmp "$TEST_TEMP_DIR/network.original" "$DEV_PROJECT/.github/workflows/network.yml"
+  done
+
+  # gh reports a 404 with or without a message and may add a scope hint.
+  printf '1\n' > "$release.status"
+  for answer in 'gh: HTTP 404' \
+    $'gh: Not Found (HTTP 404)\ngh: This API operation needs the "repo" scope.'; do
+    cp "$TEST_TEMP_DIR/network.original" "$DEV_PROJECT/.github/workflows/network.yml"
+    printf '%s\n' "$answer" > "$release.stderr"
+    : > "$ACTIONS_LOG"
+    run_actions 'dev-update-actions --yes > "$HOME/network.stdout"'
+    [ "$status" -eq 0 ]
+    [ "$(grep -c '^gh:api ' "$ACTIONS_LOG")" -eq 2 ]
+    grep -Fq "actions/checkout@$(sha 430) # v4.3.0" \
+      "$DEV_PROJECT/.github/workflows/network.yml"
+    [ ! -s "$HOME/network.stdout" ]
+  done
 }
 
 @test "dev actions: block anchors preserve genuine job step and composite references" {
@@ -1183,4 +1605,58 @@ EOF
   cmp "$ACTIONS_TAGS/actions__checkout" "$OPAQUE_CONTEXT/checkout/stdout"
   [[ -f "$OPAQUE_CONTEXT/checkout/stderr" && ! -L "$OPAQUE_CONTEXT/checkout/stderr" \
     && ! -s "$OPAQUE_CONTEXT/checkout/stderr" ]]
+}
+
+@test "dev actions: a Turkish locale plans references to owners spelled with i or I" {
+  use_zsh_locale tr_TR
+  write_ci_workflow
+  printf '%s\trefs/tags/v1.0.0\n%s\trefs/tags/v1.1.0\n' "$(sha 100)" \
+    "$(sha 110)" > "$ACTIONS_TAGS/IBM__tool"
+  cat > "$DEV_PROJECT/.github/workflows/ibm.yml" <<EOF
+jobs:
+  a:
+    steps:
+      - uses: IBM/tool@v1.0.0
+      - uses: ibm/tool@v1.0.0
+EOF
+  run_actions "$TEST_ZSH_LOCALE"'
+    dev-update-actions --dry-run'
+  [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; false; }
+  printf '%s\n' "$output" | grep -Eq 'actions/checkout +v4[.]1[.]0 +v4[.]3[.]0 '
+  printf '%s\n' "$output" | grep -Eq 'IBM/tool +v1[.]0[.]0 +v1[.]1[.]0 '
+  [[ "$output" != *"invalid"* ]]
+  # One repository, however its owner is spelled.
+  [ "$(grep -ic '^ls-remote:.*github.com/ibm/tool' "$ACTIONS_LOG")" -eq 1 ]
+}
+
+@test "dev actions: a Latin-1 locale scans a workflow with characters it cannot encode" {
+  use_zsh_locale en_US ISO-8859-1
+  mkdir -p "$TEST_TEMP_DIR/flows"
+  printf 'jobs:\n  a:\n    steps:\n      - uses: actions/checkout@v4 \xe2\x80\x94 pinned\n' \
+    > "$TEST_TEMP_DIR/flows/ci.yml"
+  run run_zsh "$TEST_ZSH_LOCALE"'
+    source "$ZSH_CUSTOM/functions/dev-menu.zsh"
+    _dev_actions_python scan "$TEST_TEMP_DIR/flows/ci.yml"
+  '
+  [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; false; }
+  [[ "$output" == *$'\tinvalid\t'* ]]
+}
+
+@test "dev actions: references stay ASCII where ranges follow collation" {
+  use_zsh_locale en_US
+  export UMLAUT=$'\xc3\xa4' WIDE_A=$'\xef\xbd\x81'
+  run run_zsh "$TEST_ZSH_LOCALE"'
+    source "$ZSH_CUSTOM/functions/dev-menu.zsh" || exit 90
+    _dev_actions_valid_sha "${WIDE_A}000000000000000000000000000000000000000" \
+      && print -r -- "sha accepted"
+    _dev_actions_valid_ref "v1.0.0-$UMLAUT" && print -r -- "ref accepted"
+    _dev_actions_valid_path "sub/$UMLAUT" && print -r -- "path accepted"
+    _dev_actions_valid_repository "own$UMLAUT" repo \
+      && print -r -- "owner accepted"
+    _dev_actions_valid_repository actions checkout \
+      || print -r -- "plain repository rejected"
+    return 0
+  '
+  [ "$status" -eq 0 ]
+  [ -z "$output" ] || { printf '%s\n' "$output" >&2; false; }
 }

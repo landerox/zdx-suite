@@ -67,18 +67,19 @@ def declarations():
 
 
 name_pattern = r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
+# One lower bound, optionally parenthesized, as PEP 508 allows.
 requirement = re.compile(
-    r"(?P<name>" + name_pattern + r")"
-    r"(?:\[[A-Za-z0-9._, -]+\])?\s*>=\s*"
-    r"(?P<version>[^\s,;]+)\s*"
+    r"\s*(?P<name>" + name_pattern + r")\s*"
+    r"(?:\[[A-Za-z0-9._, -]+\]\s*)?(?P<open>\(\s*)?"
+    r">=\s*(?P<version>[^\s,;()]+)\s*(?(open)\)\s*)"
 )
 eligible = {}
 declared = False
 for value_path, value in declarations():
     if not isinstance(value, str):
         continue
-    name = re.match(name_pattern, value)
-    if not name or normalize(name[0]) != normalize(package):
+    name = re.match(r"\s*(" + name_pattern + r")", value)
+    if not name or normalize(name[1]) != normalize(package):
         continue
     declared = True
     match = requirement.fullmatch(value)
@@ -151,7 +152,7 @@ if not updates:
     if at_latest:
         result("latest", old, latest)
     result("skipped", old, latest, skip_reasons[0])
-old = eligible[next(iter(updates))][1]["version"]
+old = ", ".join(dict.fromkeys(eligible[path][1]["version"] for path in updates))
 
 
 def string_spans():
@@ -210,7 +211,7 @@ for start, end in string_spans():
         continue
     span_probes += 1
     if span_probes > 64:
-        result("failed", old, latest, "more than 64 matching dependency strings")
+        result("unbound", old, latest, "more than 64 matching dependency strings")
     # Replacing one complete string with an inert value identifies its parsed
     # location without inferring table boundaries from text or regular expressions.
     try:
@@ -228,7 +229,7 @@ for start, end in string_spans():
     # Escaped spelling is retained unless the version itself was escaped.
     raw_match = re.search(r">=\s*(" + re.escape(match["version"]) + r")", token)
     if not raw_match:
-        result("failed", old, latest, "escaped dependency operator or version cannot be rewritten safely")
+        result("unbound", old, latest, "escaped dependency operator or version cannot be rewritten safely")
     replacement = token[:raw_match.start(1)] + latest + token[raw_match.end(1):]
     replacements.append((start, end, replacement))
     found_paths.add(value_path)
@@ -260,7 +261,8 @@ if dry_run != "1":
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
-result("updated", old, latest)
+result("updated", old, latest,
+       f"{len(updates)} declarations" if len(updates) > 1 else "")
 ' "$1" "${2:---inspect}" "${3:-all}" "${4:-0}"
 }
 
@@ -277,7 +279,7 @@ _dev_update_specifier() {
   ) || {
     local -i plan_rc=$?
     (( plan_rc == 130 || plan_rc == 143 )) && return "$plan_rc"
-    _DEV_UPDATE_RESULT="failed|$package|—|—|TOML planning failed"
+    _DEV_UPDATE_RESULT="unbound|$package|—|—|TOML planning failed"
     return 1
   }
   [[ "${_DEV_UPDATE_RESULT%%|*}" == "eligible" ]] || return 1
@@ -298,7 +300,7 @@ _dev_update_specifier() {
   ) || {
     local -i plan_rc=$?
     (( plan_rc == 130 || plan_rc == 143 )) && return "$plan_rc"
-    _DEV_UPDATE_RESULT="failed|$package|$current_version|—|TOML planning failed"
+    _DEV_UPDATE_RESULT="unbound|$package|$current_version|—|TOML planning failed"
     return 1
   }
   [[ "${_DEV_UPDATE_RESULT%%|*}" == "updated" ]] || return 1
@@ -312,15 +314,19 @@ _dev_update_specifier() {
 }
 
 # Called inside a command substitution. Ordinary failures have a display
-# record. An interruption must reach the caller before any prompt or write.
+# record: `failed` for a failed query and `unbound` for requirements that
+# cannot be planned or rewritten safely. An interruption must reach the caller
+# before any prompt or write.
+# Usage: _dev_update_specifier_record <directory> <package> <filter>
 _dev_update_specifier_record() {
   local directory="$1" package="$2" filter="$3"
   local _DEV_UPDATE_RESULT=""
   local -i rc=0
-  builtin cd -- "$directory" || return 1
+  # -q: a user's chpwd hooks could print into the record.
+  builtin cd -q -- "$directory" || return 1
   _dev_update_specifier "$package" 0 "$filter" 1 || rc=$?
   (( rc == 130 || rc == 143 )) && return "$rc"
-  print -r -- "${_DEV_UPDATE_RESULT:-failed|$package|—|—|planning failed}"
+  print -r -- "${_DEV_UPDATE_RESULT:-unbound|$package|—|—|planning failed}"
 }
 
 typeset -g _DEV_UPDATE_SPECIFIERS_SOURCED=1

@@ -101,13 +101,16 @@ make_codex_package() {
   ln -sfn "$package/releases/$selected" "$package/current"
 }
 
-# Creates nvm runtimes with npm and corepack plus the given global packages.
+# Creates an nvm runtime with node, npm and corepack plus the given global
+# packages.
 # Usage: make_nvm_runtime <version> [package...]
 make_nvm_runtime() {
   local runtime="$HOME/.nvm/versions/node/$1" package
   shift
   mkdir -p "$runtime/bin" "$runtime/lib/node_modules/npm" \
     "$runtime/lib/node_modules/corepack" "$HOME/.nvm/alias"
+  printf '#!/bin/sh\n' > "$runtime/bin/node"
+  chmod -- 755 "$runtime/bin/node"
   for package in "$@"; do
     mkdir -p "$runtime/lib/node_modules/$package"
   done
@@ -145,6 +148,51 @@ make_awscli() {
 
   [ "$status" -eq 0 ]
   [ "$output" = "Claude CLI versions|$store|2.1.290 2.1.293" ]
+}
+
+@test "sys cleanup versions: installer locks that cannot be read keep every Claude CLI version" {
+  [ "$(id -u)" -ne 0 ] || skip "root reads every directory"
+  make_claude_store 2.1.303 2.1.290 2.1.293 2.1.300 2.1.303
+  local locks="$HOME/.local/state/claude/locks" closed
+  mkdir -p "$locks"
+  printf '{"pid": %s}\n' "$$" > "$locks/2.1.290.lock"
+
+  # Without read permission, then without search permission at each level.
+  for closed in "300 $locks" "600 $locks" "600 ${locks%/*}" "600 ${locks%/*/*}"; do
+    chmod -- "${closed%% *}" "${closed#* }"
+    run run_cleanup_zsh '
+      _sys_clean_plan quick
+      _sys_clean_step_claude_versions "$HOME/.local/share/claude/versions|2.1.293"
+    '
+    chmod -- 700 "${closed#* }"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"Skipping Claude CLI versions: their installer locks could not be read."* ]]
+    [[ "$output" != *"Claude CLI versions|"* ]]
+    [ -f "$HOME/.local/share/claude/versions/2.1.293" ]
+  done
+
+  # A configured state directory below a closed one, then behind a link that
+  # leads nowhere, as with an unmounted volume.
+  rm -r "$HOME/.local/state"
+  mkdir -p "$HOME/closed/area/state/claude/locks"
+  ln -s "$HOME/unmounted/state" "$HOME/linked-state"
+  for closed in "$HOME/closed/area/state" "$HOME/linked-state"; do
+    chmod -- 600 "$HOME/closed"
+    export XDG_STATE_HOME="$closed"
+    run run_cleanup_zsh '
+      _sys_clean_plan quick
+      _sys_clean_step_claude_versions "$HOME/.local/share/claude/versions|2.1.293"
+    '
+    chmod -- 700 "$HOME/closed"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"Skipping Claude CLI versions: their installer locks could not be read."* ]]
+    [ -f "$HOME/.local/share/claude/versions/2.1.293" ]
+  done
+
+  # A state directory that does not exist holds no lock.
+  export XDG_STATE_HOME="$HOME/closed/absent/state"
+  run -0 run_cleanup_zsh '_sys_clean_plan quick'
+  [ "$output" = "Claude CLI versions|$HOME/.local/share/claude/versions|2.1.290 2.1.293" ]
 }
 
 @test "sys cleanup versions: clean-system removes only the planned superseded releases" {
@@ -371,6 +419,24 @@ EOF
   [ ! -s "$MOCK_SUDO_LOG" ]
 }
 
+@test "sys cleanup versions: an active AWS CLI version that current does not select is never planned" {
+  make_awscli 2.32.0 2.30.0 2.32.0
+  local v2="$TEST_TEMP_DIR/aws-cli/v2"
+  export CLEAN_SHOW_TOOLS=aws
+  mkdir -p "$HOME/links/tools" "$HOME/stack/tools" "$HOME/stack/other"
+  ln -s "$HOME/stack/other" "$HOME/links/stack"
+  ln -s "$v2/2.30.0/dist/aws" "$HOME/stack/tools/aws"
+  ln -s "$v2/current/bin/aws" "$HOME/links/tools/aws"
+
+  # Read as text, this entry is links/tools, whose aws is the current one.
+  run -0 run_cleanup_zsh '
+    path=("$HOME/links/stack/../tools" $path)
+    _sys_clean_trusted_directory_chain() { return 0; }
+    _sys_clean_plan quick
+  '
+  [ -z "$output" ]
+}
+
 @test "sys cleanup versions: root-owned AWS CLI bundles are removed only through sudo" {
   [ "$(id -u)" -ne 0 ] || skip "root owns every fixture"
   make_awscli 2.32.0 2.30.0 2.32.0
@@ -517,6 +583,65 @@ EOF
   [ -d "$HOME/.nvm/versions/node/v22.0.0" ]
 }
 
+@test "sys cleanup versions: nvm keeps a runtime that PATH or the active node reaches by any spelling" {
+  local nodes="$HOME/.nvm/versions/node" entry
+  make_nvm_runtime v22.0.0
+  make_nvm_runtime v22.1.0
+  printf '%s\n' v22.1.0 > "$HOME/.nvm/alias/default"
+  mkdir -p "$HOME/links" "$HOME/tools" "$HOME/stack/tools" "$HOME/stack/other"
+  ln -s "$nodes/v22.0.0/bin" "$HOME/links/older-bin"
+  ln -s "$nodes/v22.1.0" "$HOME/links/default"
+  ln -s "$HOME/stack/other" "$HOME/links/stack"
+  ln -s "$nodes/v22.0.0/bin/node" "$HOME/tools/node"
+  ln -s "$nodes/v22.0.0/bin/node" "$HOME/stack/tools/node"
+
+  # The last two entries are no runtime directories: their node links to one.
+  # A .. after a link leaves the link's target, not the directory that holds it.
+  for entry in "$nodes/v22.0.0/bin/" "$HOME/.nvm//versions/node/v22.0.0/bin" \
+    "$HOME/links/older-bin" "$HOME/links/default/../v22.0.0/bin" \
+    "$nodes/v22.0.0/lib/node_modules/npm" \
+    "$HOME/links/default/../v22.0.0/lib/node_modules/npm" \
+    "$HOME/tools" "$HOME/links/stack/../tools"; do
+    export CLEAN_PATH_ENTRY="$entry"
+    run -0 run_cleanup_zsh '
+      path=("$CLEAN_PATH_ENTRY" $path)
+      ZDX_VERBOSE=1 _sys_clean_plan quick
+    '
+    [[ "$output" == *"Keeping v22.0.0: this shell's PATH uses it."* ]]
+    [[ "$output" != *"Node.js runtimes|"* ]]
+
+    run run_cleanup_zsh '
+      path=("$CLEAN_PATH_ENTRY" $path)
+      _sys_clean_step_nvm_runtimes "$HOME/.nvm/versions/node|v22.0.0"
+    '
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"Node.js v22.0.0 is no longer superseded; it was kept."* ]]
+    [ -x "$nodes/v22.0.0/bin/node" ]
+  done
+}
+
+@test "sys cleanup versions: PATH entries that lead to no runtime keep none" {
+  local nodes="$HOME/.nvm/versions/node"
+  make_nvm_runtime v22.0.0
+  make_nvm_runtime v22.1.0
+  printf '%s\n' v22.1.0 > "$HOME/.nvm/alias/default"
+  mkdir -p "$HOME/links" "$HOME/stack/tools" "$HOME/stack/other"
+  ln -s "$HOME/stack/other" "$HOME/links/stack"
+  ln -s "$nodes/v22.0.0/bin" "$HOME/links/tools"
+  ln -s "$nodes/v22.1.0/bin/node" "$HOME/stack/tools/node"
+  ln -s "$HOME/links/loop" "$HOME/links/loop"
+
+  # Read as text, the first entry is links/tools, which holds the older node.
+  run -0 run_cleanup_zsh '
+    path=("$HOME/links/stack/../tools" "$HOME/links/loop" "$HOME/links/loop/bin"
+      "$HOME/.nvm/versions/node/v22.9.0/bin" "$HOME/missing/bin" $path)
+    [[ "$(whence -p node)" -ef "$HOME/.nvm/versions/node/v22.1.0/bin/node" ]] \
+      || return 21
+    _sys_clean_plan quick
+  '
+  [ "$output" = "Node.js runtimes|$nodes|v22.0.0" ]
+}
+
 @test "sys cleanup versions: nvm needs a resolvable default version" {
   make_nvm_runtime v22.0.0
   make_nvm_runtime v22.1.0
@@ -538,6 +663,111 @@ EOF
 
   [ "$status" -eq 0 ]
   [ "$output" = "Node.js runtimes|$HOME/.nvm/versions/node|v22.0.0" ]
+}
+
+@test "sys cleanup versions: an exact nvm default needs no leading v" {
+  make_nvm_runtime v22.0.0
+  make_nvm_runtime v22.1.0
+  printf '%s\n' 22.1.0 > "$HOME/.nvm/alias/default"
+
+  run run_cleanup_zsh '_sys_clean_plan quick'
+
+  [ "$status" -eq 0 ]
+  [ "$output" = "Node.js runtimes|$HOME/.nvm/versions/node|v22.0.0" ]
+
+  # The version must be installed in either form.
+  printf '%s\n' 22.2.0 > "$HOME/.nvm/alias/default"
+
+  run run_cleanup_zsh '_sys_clean_plan quick'
+
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"the nvm default or complete alias inventory could not be determined."* ]]
+  [[ "$output" != *"Node.js runtimes|"* ]]
+}
+
+@test "sys cleanup versions: an nvm default without a usable node of its own replaces no runtime" {
+  local nodes="$HOME/.nvm/versions/node" state selection default
+  make_nvm_runtime v22.0.0
+  default="$nodes/v22.1.0"
+
+  # What an interrupted installation leaves, then a node that is really the
+  # older runtime's and would go with it.
+  for state in empty directory plain dangling linked-node linked-bin linked-version; do
+    rm -rf "$default"
+    make_nvm_runtime v22.1.0
+    case "$state" in
+      empty) rm -r "$default"; mkdir "$default" ;;
+      directory) rm "$default/bin/node"; mkdir "$default/bin/node" ;;
+      plain) chmod -- 644 "$default/bin/node" ;;
+      dangling) ln -sf "$default/absent" "$default/bin/node" ;;
+      linked-node) ln -sf "$nodes/v22.0.0/bin/node" "$default/bin/node" ;;
+      linked-bin) rm -r "$default/bin"; ln -s "$nodes/v22.0.0/bin" "$default/bin" ;;
+      linked-version) rm -r "$default"; ln -s v22.0.0 "$default" ;;
+    esac
+    # nvm need not be loaded to answer for an exact version.
+    for selection in 22.1.0 'lts/*'; do
+      printf '%s\n' "$selection" > "$HOME/.nvm/alias/default"
+      run run_cleanup_zsh '
+        nvm() { print -r -- v22.1.0; }
+        _sys_clean_plan quick
+        _sys_clean_step_nvm_runtimes "$HOME/.nvm/versions/node|v22.0.0"
+      '
+      [ "$status" -eq 1 ]
+      [[ "$output" == *"the nvm default or complete alias inventory could not be determined."* ]]
+      [[ "$output" != *"Node.js runtimes|"* ]]
+      [ -x "$nodes/v22.0.0/bin/node" ]
+    done
+  done
+
+  # A default installed outside nvm needs none of its runtimes.
+  rm "$default"
+  mkdir -p "$HOME/cellar/node"
+  cp -R "$nodes/v22.0.0" "$HOME/cellar/node/22.1.0"
+  ln -s "$HOME/cellar/node/22.1.0" "$default"
+  run -0 run_cleanup_zsh 'nvm() { print -r -- v22.1.0; }; _sys_clean_plan quick'
+  [ "$output" = "Node.js runtimes|$nodes|v22.0.0" ]
+}
+
+@test "sys cleanup versions: nvm keeps a runtime whose global packages cannot be read" {
+  [ "$(id -u)" -ne 0 ] || skip "root reads every directory"
+  local runtime="$HOME/.nvm/versions/node/v22.0.0" directory
+  make_nvm_runtime v22.0.0 @scope/agent
+  make_nvm_runtime v22.1.0
+  printf '%s\n' v22.1.0 > "$HOME/.nvm/alias/default"
+
+  for directory in lib lib/node_modules lib/node_modules/@scope; do
+    chmod -- 000 "$runtime/$directory"
+    run run_cleanup_zsh 'ZDX_VERBOSE=1 _sys_clean_plan quick'
+    chmod -- 755 "$runtime/$directory"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Keeping v22.0.0: its global npm packages could not be read."* ]]
+    [[ "$output" != *"Node.js runtimes|"* ]]
+  done
+
+  # A directory that is only listable hides what its scopes hold.
+  chmod -- 600 "$runtime/lib/node_modules"
+  run run_cleanup_zsh 'ZDX_VERBOSE=1 _sys_clean_plan quick'
+  chmod -- 755 "$runtime/lib/node_modules"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Keeping v22.0.0: its global npm packages could not be read."* ]]
+
+  # A default whose scope is only listable does not provide its packages.
+  make_nvm_runtime v22.1.0 @scope/agent
+  runtime="$HOME/.nvm/versions/node/v22.1.0/lib/node_modules/@scope"
+  chmod -- 400 "$runtime"
+  run run_cleanup_zsh 'ZDX_VERBOSE=1 _sys_clean_plan quick'
+  chmod -- 755 "$runtime"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Skipping Node.js runtimes: "* ]]
+  [[ "$output" != *"Node.js runtimes|"* ]]
+  run -0 run_cleanup_zsh '_sys_clean_plan quick'
+  [ "$output" = "Node.js runtimes|$HOME/.nvm/versions/node|v22.0.0" ]
+
+  # An absent runtime has no packages, which is an answer.
+  run -0 run_cleanup_zsh '
+    _sys_nvm_global_packages "$HOME/.nvm/versions/node/v22.9.0" || return 11
+    (( ${#reply} == 0 ))
+  '
 }
 
 @test "sys cleanup versions: pre-commit gc runs against the confirmed cache" {

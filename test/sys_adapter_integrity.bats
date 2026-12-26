@@ -95,10 +95,14 @@ MOCK
   [ "$failures" -eq 0 ]
 }
 
-@test "sys adapter integrity: the package report never shows a failed cask listing as zero casks" {
+@test "sys adapter integrity: the package report shows a failed cask or Snap listing as unavailable" {
   brew_fixture
+  adapter_mock snap <<'MOCK'
+exit 17
+MOCK
   export BREW_MODE=failed
-  run_adapter darwin '
+  run_adapter linux '
+    _sys_linux_snapd_available() { return 0; }
     _sys_diag_npm_global_count() { return 3; }
     _sys_diag_pipx_count() { return 3; }
     NO_COLOR=1 _sys_diag_render_package_records
@@ -106,7 +110,121 @@ MOCK
   [ "$status" -eq 0 ]
   printf '%s\n' "$output"
   [[ "$output" =~ Brew\ formulae:\ +3 ]]
-  if [[ "$output" =~ Brew\ casks:\ +0 ]]; then return 1; fi
+  [[ "$output" =~ Brew\ casks:\ +unavailable ]]
+  [[ "$output" =~ Snap\ packages:\ +unavailable ]]
+}
+
+@test "sys adapter integrity: a Snap client that is not usable is never run and has no row" {
+  adapter_mock pacman <<'MOCK'
+printf 'package 1\n'
+MOCK
+  adapter_mock snap <<'MOCK'
+printf 'snap\n' >> "$ADAPTER_CALLS"
+exit 17
+MOCK
+  local mode expected=$'Pacman packages\t1'
+  for mode in 777 755; do
+    chmod -- "$mode" "$TEST_MOCK_BIN/snap"
+    run_adapter linux '
+      _sys_linux_snapd_available() { return 0; }
+      _sys_linux_diag_package_records pacman
+    '
+    [ "$status" -eq 0 ]
+    [ "$output" = "$expected" ]
+    # The same client is run, and its failure is a row, once it is usable.
+    expected+=$'\nSnap packages\tunknown'
+  done
+  run grep -c '^snap$' "$ADAPTER_CALLS"
+  [ "$output" = 1 ]
+}
+
+@test "sys adapter integrity: WSL refuses a Windows program by drive or .exe name behind any link" {
+  local fixture="$TEST_TEMP_DIR/windows" tool
+  mkdir -p "$fixture/mnt/D/tools" "$fixture/mnt/D/app" "$fixture/opt/tools"
+  for tool in "$fixture/mnt/D/tools/native" "$fixture/opt/tool.EXE" \
+    "$fixture/opt/tools/native" \
+    "$TEST_MOCK_BIN/direct.exe" "$TEST_MOCK_BIN/linuxexe"; do
+    printf '#!%s\n' "$BASH" > "$tool"
+    chmod -- 755 "$tool"
+  done
+  ln -s "$fixture/mnt/D/tools/native" "$TEST_MOCK_BIN/upperdrive"
+  ln -s "$fixture/opt/tool.EXE" "$TEST_MOCK_BIN/linked"
+  # opt/app/../tools reads as opt/tools, but the link leads to the drive's.
+  ln -s "$fixture/mnt/D/app" "$fixture/opt/app"
+  run_adapter linux '
+    _SYS_CAPABILITIES[environment]=wsl
+    _sys_wsl_drive_root() { REPLY="${TEST_TEMP_DIR:A}/windows/mnt"; }
+    path+=("$TEST_TEMP_DIR/windows/opt/app/../tools")
+    local REPLY tool
+    local -a reply
+    for tool in upperdrive linked direct.exe linuxexe native; do
+      _sys_tool_program "$tool"
+      print -r -- "$tool $? ${reply[1]-}"
+    done
+  '
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "upperdrive 3 Windows executable" ]
+  [ "${lines[1]}" = "linked 3 Windows executable" ]
+  [ "${lines[2]}" = "direct.exe 3 Windows executable" ]
+  [ "${lines[3]}" = "linuxexe 0 " ]
+  [ "${lines[4]}" = "native 3 Windows executable" ]
+}
+
+@test "sys adapter integrity: a link to a Command Line Tools placeholder is that placeholder" {
+  local tool
+  adapter_mock xcode-select <<'MOCK'
+[[ -n "${CLT_DEVELOPER_DIR:-}" ]] || exit 2
+printf '%s\n' "$CLT_DEVELOPER_DIR"
+MOCK
+  mkdir "$TEST_TEMP_DIR/clt"
+  for tool in git python3 pip3; do
+    printf '#!%s\nprintf "placeholder %%s\\n" "$0" >> "$ADAPTER_CALLS"\n' "$BASH" \
+      > "$TEST_TEMP_DIR/clt/$tool"
+    chmod -- 755 "$TEST_TEMP_DIR/clt/$tool"
+    ln -s "$TEST_TEMP_DIR/clt/$tool" "$TEST_MOCK_BIN/$tool"
+  done
+  # A link may give a placeholder a name that is not Apple's.
+  ln -s "$TEST_TEMP_DIR/clt/pip3" "$TEST_MOCK_BIN/pip"
+  local program='
+    _sys_macos_clt_stub_dir() { REPLY="${TEST_TEMP_DIR:A}/clt"; }
+    local REPLY tool
+    local -a reply
+    for tool in git python3 pip3 pip; do
+      _sys_tool_program "$tool"
+      print -r -- "$tool $? ${reply[1]-}"
+    done
+  '
+  run_adapter darwin "$program"'
+    _sys_clean_pip_cache_dir
+    print -r -- "pip cache $?"
+  '
+  [ "$status" -eq 0 ]
+  [ "$output" = "git 3 Command Line Tools placeholder
+python3 3 Command Line Tools placeholder
+pip3 3 Command Line Tools placeholder
+pip 3 Command Line Tools placeholder
+pip cache 1" ]
+  run grep -c '^placeholder' "$ADAPTER_CALLS"
+  [ "$output" = 0 ]
+
+  # With an installed developer directory the same files are the tools.
+  export CLT_DEVELOPER_DIR="$TEST_TEMP_DIR"
+  run_adapter darwin "$program"
+  [ "$status" -eq 0 ]
+  [ "$output" = $'git 0 \npython3 0 \npip3 0 \npip 0 ' ]
+}
+
+@test "sys adapter integrity: Darwin zombie names are not cut at the output width" {
+  # BSD ps cuts each line at the terminal width or at 79 columns unless -ww
+  # asks for the whole command.
+  adapter_mock ps <<'MOCK'
+line='4242 Z /Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)'
+[[ "$*" == *ww* ]] || line=${line:0:79}
+printf '%s\n' "$line"
+MOCK
+  run_adapter darwin '_sys_macos_diag_zombie_records'
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)" ]]
 }
 
 @test "sys adapter integrity: Darwin swap and load probes read decimals in the C locale" {
@@ -151,6 +269,75 @@ MOCK
   grep -Fxq $'sysctl -n vm.loadavg\tC' "$ADAPTER_CALLS"
   # Only the probes run in the C locale; the caller keeps its own.
   [ "$(cat "$HOME/caller.locale")" = "$TEST_UTF8_LOCALE" ]
+}
+
+@test "sys adapter integrity: Darwin swap fractions survive an awk that reads a comma radix" {
+  local real_awk
+  real_awk=$(command -v awk)
+  adapter_mock sysctl <<'MOCK'
+case "$*" in
+  '-n hw.memsize') printf '17179869184\n' ;;
+  '-n kern.memorystatus_level') printf '50\n' ;;
+  '-n vm.swapusage')
+    printf 'total = 4.75G  used = 3.25G  free = 1.50G  (encrypted)\n' ;;
+  *) exit 97 ;;
+esac
+MOCK
+  # macOS awk reads numbers with the locale's radix, so under a comma locale it
+  # stops at a dot unless it runs in the C locale.
+  adapter_mock awk <<MOCK
+[[ "\${LC_ALL-}" == C ]] && exec "$real_awk" "\$@"
+sed 's/\([0-9]\)[.][0-9]*/\1/g' | "$real_awk" "\$@"
+MOCK
+  run_adapter darwin '
+    local -x LC_ALL="$TEST_UTF8_LOCALE"
+    _sys_macos_diag_memory_record
+  '
+  [ "$status" -eq 0 ]
+  [ "$output" = $'17179869184\t8589934592\t5100273664\t1610612736' ]
+}
+
+@test "sys adapter integrity: Linux memory parsing runs awk in the C locale" {
+  local real_awk
+  real_awk=$(command -v awk)
+  adapter_mock awk <<MOCK
+exec "$real_awk" "\$@"
+MOCK
+  printf 'MemTotal: 1000 kB\nMemFree: 100 kB\nMemAvailable: 500 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n' \
+    > "$HOME/meminfo"
+  run_adapter linux '
+    local -x LC_ALL="$TEST_UTF8_LOCALE"
+    functions[_sys_linux_diag_memory_record]="${functions[_sys_linux_diag_memory_record]//\/proc\/meminfo/$HOME/meminfo}"
+    _sys_linux_diag_memory_record
+  '
+  [ "$status" -eq 0 ]
+  [ "$output" = $'1024000\t512000\t0\t0' ]
+  # The last field of each logged call is the locale it ran in.
+  grep -q $'\tC$' "$ADAPTER_CALLS"
+  run grep -q $'\t'"$TEST_UTF8_LOCALE"'$' "$ADAPTER_CALLS"
+  [ "$status" -eq 1 ]
+}
+
+@test "sys adapter integrity: Linux memory keeps an explicit zero and leaves absent swap unknown" {
+  # name|expected record; each fixture adds its fields to the common ones.
+  local row name fields expected failures=0
+  for row in \
+    'exhausted|MemAvailable: 0 kB\nSwapTotal: 2048 kB\nSwapFree: 0 kB|1024000\t0\t2097152\t0' \
+    'legacy|SwapTotal: 0 kB\nSwapFree: 0 kB|1024000\t307200\t0\t0' \
+    'no-swap-fields|MemAvailable: 500 kB|1024000\t512000\tunknown\tunknown'; do
+    IFS='|' read -r name fields expected <<< "$row"
+    printf 'MemTotal: 1000 kB\nMemFree: 100 kB\nBuffers: 0 kB\nCached: 250 kB\nSReclaimable: 0 kB\nShmem: 50 kB\n%b\n' \
+      "$fields" > "$HOME/meminfo"
+    run_adapter linux '
+      functions[_sys_linux_diag_memory_record]="${functions[_sys_linux_diag_memory_record]//\/proc\/meminfo/$HOME/meminfo}"
+      _sys_linux_diag_memory_record
+    '
+    if [[ "$status" -ne 0 || "$output" != "$(printf '%b' "$expected")" ]]; then
+      printf '%s: status=%s output=%q\n' "$name" "$status" "$output"
+      failures=$((failures + 1))
+    fi
+  done
+  [ "$failures" -eq 0 ]
 }
 
 @test "sys adapter integrity: Darwin requires a complete set of numeric vm_stat page counts" {

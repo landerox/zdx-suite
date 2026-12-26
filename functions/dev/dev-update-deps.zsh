@@ -35,7 +35,7 @@ _dev_print_summary_table() {
     case "$row_status" in
       updated) outcome=planned ;;
       latest)  outcome=current ;;
-      failed)  outcome=failed ;;
+      failed|unbound) outcome=failed ;;
       *)       outcome=skipped ;;
     esac
     table_rows+=("$package"$'\t'"$old_version"$'\t'"$new_version"$'\t'"$outcome"$'\t'"$note")
@@ -98,6 +98,7 @@ dev-update-deps() {
   (( ${+_DEV_RUN_PYTHON} )) || local _DEV_RUN_PYTHON=""
 
   _DEV_UPDATE_DEPS_OUTCOME="unchanged"
+  local REPLY=""
   local -i dry_run=0 verbose=0 auto_yes=0
   local bump_filter="all"
   local requested_filter=""
@@ -156,10 +157,11 @@ dev-update-deps() {
     [[ "$bump_filter" != "all" ]] \
       && _dev_info "Filter: --${bump_filter}-only (other bump types are skipped)"
 
-    _dev_require_command uv || return 1
+    _dev_require_external uv || return 1
+    local uv_path="$REPLY"
     # The Zsh watchdog needs a safe TMPDIR to probe Python. Diagnose the
     # directory first so a refused marker cannot look like missing tomllib.
-    _dev_update_workspace_root || return 1
+    _dev_update_workspace_root || return $(( interrupted ? interrupted : 1 ))
     _dev_require_python_toml || return $?
     _dev_require_file "pyproject.toml" || return 1
     _dev_update_pypi_ready || return $?
@@ -170,7 +172,7 @@ dev-update-deps() {
     _dev_update_pyproject_fingerprint "$pyproject_path" || return $?
     initial_fingerprint="$REPLY"
 
-    _dev_update_workspace_create || return 1
+    _dev_update_workspace_create || return $(( interrupted ? interrupted : 1 ))
     transaction_root="${reply[1]}"
     transaction_root_identity="${reply[2]}"
     transaction_dir="${reply[3]}"
@@ -183,19 +185,19 @@ dev-update-deps() {
       "$pyproject_path" "$original_snapshot" "$initial_fingerprint" \
       "$_DEV_UPDATE_PYPROJECT_MAX_BYTES" || {
       _dev_error "Could not snapshot pyproject.toml for planning."
-      return 1
+      return $(( interrupted ? interrupted : 1 ))
     }
     snapshot_fingerprint="$REPLY"
     _dev_update_copy_snapshot \
       "$original_snapshot" "$planned_snapshot" "$snapshot_fingerprint" || {
       _dev_error "Could not create the private pyproject.toml update plan."
-      return 1
+      return $(( interrupted ? interrupted : 1 ))
     }
     _dev_update_workspace_validate \
       "$transaction_root" "$transaction_root_identity" \
       "$transaction_dir" "$transaction_dir_identity" || {
       _dev_error "The dependency-update workspace changed during setup."
-      return 1
+      return $(( interrupted ? interrupted : 1 ))
     }
 
     reply=()
@@ -210,6 +212,10 @@ dev-update-deps() {
     _dev_count_noun "${#all_deps[@]}" dependency dependencies
     _dev_info "Found $REPLY. Querying PyPI..."
 
+    # This shell owns the cache the queries share, so a failed creation stops
+    # here.
+    _dev_pypi_cache_init || return $(( interrupted ? interrupted : $? ))
+
     _dev_count_noun "${#all_deps[@]}" package
     _dev_spinner_start "Fetching versions from PyPI ($REPLY)"
     local -i prefetch_rc=0
@@ -223,7 +229,7 @@ dev-update-deps() {
 
     local -i updated=0 failed=0 skipped=0 at_latest=0
     local -a summary_rows=() updated_packages=()
-    local package row_rest plan_result
+    local package row_rest plan_result unplanned=""
 
     for package in "${all_deps[@]}"; do
       [[ -n "$package" ]] || continue
@@ -239,34 +245,47 @@ dev-update-deps() {
         "$transaction_root" "$transaction_root_identity" \
         "$transaction_dir" "$transaction_dir_identity" || {
         _dev_error "The dependency-update workspace changed during planning."
-        return 1
+        return $(( interrupted ? interrupted : 1 ))
       }
-      plan_result=$(_dev_update_specifier_record "$transaction_dir" "$package" "$bump_filter") \
+      plan_result=$(_dev_update_specifier_record \
+        "$transaction_dir" "$package" "$bump_filter") \
         || return $?
       summary_rows+=("$plan_result")
 
       case "${plan_result%%|*}" in
         updated)
-          updated=$(( updated + 1 ))
+          # The note counts the declarations when one package changes several.
+          updated=$(( updated + ${${${plan_result##*|}%% *}:-1} ))
           row_rest="${plan_result#*|}"
           updated_packages+=("${row_rest%%|*}")
           ;;
         latest)  at_latest=$(( at_latest + 1 )) ;;
         failed)  failed=$(( failed + 1 )) ;;
         skipped) skipped=$(( skipped + 1 )) ;;
+        # An unbound package, or a record that cannot be read, leaves the plan
+        # incomplete: publishing the other packages would apply part of it.
+        *)       unplanned="$package"; break ;;
       esac
     done
+
+    if [[ -n "$unplanned" ]]; then
+      _dev_print_summary_table "${summary_rows[@]}"
+      _dev_error \
+        "No update was applied: the $unplanned specifiers could not be planned."
+      _dev_report_result failed "$unplanned could not be planned"
+      return 1
+    fi
 
     _dev_update_workspace_validate \
       "$transaction_root" "$transaction_root_identity" \
       "$transaction_dir" "$transaction_dir_identity" || {
       _dev_error "The dependency-update workspace changed after planning."
-      return 1
+      return $(( interrupted ? interrupted : 1 ))
     }
     local planned_fingerprint=""
     _dev_update_file_fingerprint "$planned_snapshot" || {
       _dev_error "Could not fingerprint the finished dependency update plan."
-      return 1
+      return $(( interrupted ? interrupted : 1 ))
     }
     planned_fingerprint="$REPLY"
 
@@ -280,13 +299,13 @@ dev-update-deps() {
     _dev_update_file_fingerprint "$pyproject_path" \
       "$_DEV_UPDATE_PYPROJECT_MAX_BYTES" || {
       _dev_error "Unable to revalidate pyproject.toml after planning."
-      return 1
+      return $(( interrupted ? interrupted : 1 ))
     }
     if [[ "$REPLY" != "$initial_fingerprint" \
       || "${PWD:A}" != "$project_root" ]]; then
       _dev_error \
         "pyproject.toml or the project context changed during planning; refusing to continue."
-      return 1
+      return $(( interrupted ? interrupted : 1 ))
     fi
 
     local failed_label="" skipped_label=""
@@ -363,57 +382,62 @@ dev-update-deps() {
       "$transaction_root" "$transaction_root_identity" \
       "$transaction_dir" "$transaction_dir_identity" || {
       _dev_error "The dependency-update workspace changed after authorization."
-      return 1
+      return $(( interrupted ? interrupted : 1 ))
     }
-    _dev_update_file_fingerprint "$planned_snapshot" || return 1
+    _dev_update_file_fingerprint "$planned_snapshot" \
+      || return $(( interrupted ? interrupted : 1 ))
     if [[ "$REPLY" != "$planned_fingerprint" ]]; then
       _dev_error \
         "The finished dependency update plan changed after authorization."
-      return 1
+      return $(( interrupted ? interrupted : 1 ))
     fi
 
     _dev_update_file_fingerprint "$pyproject_path" \
-      "$_DEV_UPDATE_PYPROJECT_MAX_BYTES" || return 1
+      "$_DEV_UPDATE_PYPROJECT_MAX_BYTES" \
+      || return $(( interrupted ? interrupted : 1 ))
     if [[ "$REPLY" != "$initial_fingerprint" \
       || "${PWD:A}" != "$project_root" ]]; then
       _dev_error \
         "pyproject.toml or the project context changed after authorization; refusing to apply."
-      return 1
+      return $(( interrupted ? interrupted : 1 ))
     fi
 
     _dev_info "Creating an invocation-owned backup of pyproject.toml..."
     reply=()
-    _dev_update_prepare_pyproject_backup "$initial_fingerprint" || return 1
+    _dev_update_prepare_pyproject_backup "$initial_fingerprint" \
+      || return $(( interrupted ? interrupted : 1 ))
     local invocation_backup="${reply[1]}"
     local invocation_backup_fingerprint="${reply[2]}"
 
     # Backup creation is fallible and can take time. Refuse to publish if the
     # source changed anywhere across that boundary.
     _dev_update_file_fingerprint "$pyproject_path" \
-      "$_DEV_UPDATE_PYPROJECT_MAX_BYTES" || return 1
+      "$_DEV_UPDATE_PYPROJECT_MAX_BYTES" \
+      || return $(( interrupted ? interrupted : 1 ))
     if [[ "$REPLY" != "$initial_fingerprint" \
       || "${PWD:A}" != "$project_root" ]]; then
       _dev_error \
         "pyproject.toml changed while its backup was created; refusing to apply."
-      return 1
+      return $(( interrupted ? interrupted : 1 ))
     fi
     _dev_update_workspace_validate \
       "$transaction_root" "$transaction_root_identity" \
       "$transaction_dir" "$transaction_dir_identity" || {
       _dev_error "The dependency-update workspace changed before publication."
-      return 1
+      return $(( interrupted ? interrupted : 1 ))
     }
-    _dev_update_file_fingerprint "$planned_snapshot" || return 1
+    _dev_update_file_fingerprint "$planned_snapshot" \
+      || return $(( interrupted ? interrupted : 1 ))
     if [[ "$REPLY" != "$planned_fingerprint" ]]; then
       _dev_error "The finished dependency update plan changed before publication."
-      return 1
+      return $(( interrupted ? interrupted : 1 ))
     fi
 
     local applied_fingerprint=""
     local -i publish_status=0
     _dev_update_publish_snapshot \
       "$planned_snapshot" "$pyproject_path" "$initial_fingerprint" \
-      "$planned_fingerprint" || publish_status=$?
+      "$planned_fingerprint" target forward || publish_status=$?
     if (( publish_status == 3 )); then
       # The plan was renamed into place but could not be verified there. The
       # staged identity is what the rollback must still find, and the lock is
@@ -423,7 +447,10 @@ dev-update-deps() {
       _dev_update_deps_rollback publication
       return $?
     elif (( publish_status != 0 )); then
-      (( interrupted )) && return "$interrupted"
+      (( interrupted )) && {
+        _dev_warn "Interrupted before publication; pyproject.toml was not modified."
+        return $interrupted
+      }
       _dev_error "Could not publish the dependency update plan atomically."
       return 1
     fi
@@ -467,7 +494,7 @@ dev-update-deps() {
     local -i lock_status=0
     if (( ! interrupted )); then
       _dev_run_captured "$lock_display" \
-        command uv lock "${upgrade_args[@]}" || lock_status=$?
+        command "$uv_path" lock "${upgrade_args[@]}" || lock_status=$?
     fi
     case "$lock_status" in
       130|143) interrupted=$lock_status ;;
@@ -480,15 +507,20 @@ dev-update-deps() {
 
     local -i sync_status=0
     _dev_run_captured "uv sync --all-groups" \
-      command uv sync --all-groups || sync_status=$?
+      command "$uv_path" sync --all-groups || sync_status=$?
     case "$sync_status" in
       130|143) interrupted=$sync_status ;;
     esac
-    if (( interrupted || sync_status != 0 )); then
+    if (( interrupted )); then
+      _dev_error \
+        "Sync interrupted after the project and lockfile were updated; the environment may be partial."
+      _dev_report_result failed "sync interrupted; environment may be partial"
+      return $interrupted
+    elif (( sync_status != 0 )); then
       _dev_error \
         "Sync failed after the project and lockfile were updated; the environment may be partial."
       _dev_report_result failed "sync failed; environment may be partial"
-      return $(( interrupted ? interrupted : 1 ))
+      return 1
     fi
     _DEV_UPDATE_DEPS_OUTCOME="applied"
 
@@ -570,14 +602,15 @@ _dev_update_lock_report() {
     return 0
   fi
 
-  # A package can be locked at several versions for different markers.
+  # A package can be locked at several versions for different markers, and
+  # their order in the file is not a change.
   local -A before=() after=()
-  for record in "${(@f)before_records}"; do
+  for record in "${(@on)${(@f)before_records}}"; do
     [[ -n "$record" ]] || continue
     name="${record%%$'\t'*}"
     before[$name]="${before[$name]:+${before[$name]}, }${record#*$'\t'}"
   done
-  for record in "${(@f)after_records}"; do
+  for record in "${(@on)${(@f)after_records}}"; do
     [[ -n "$record" ]] || continue
     name="${record%%$'\t'*}"
     after[$name]="${after[$name]:+${after[$name]}, }${record#*$'\t'}"
@@ -628,7 +661,8 @@ dev-update-lock() {
   fi
 
   _dev_header "Updating uv.lock"
-  _dev_require_command uv || return 1
+  _dev_require_external uv || return 1
+  local uv_path="$REPLY"
   _dev_require_file "pyproject.toml" || return 1
 
   # The locked versions are evidence for the result only; an unreadable lock
@@ -648,8 +682,8 @@ dev-update-lock() {
   # unchanged, so an enclosing aggregate stops instead of starting its next
   # step.
   local -i lock_status=0 sync_status=0
-  _dev_run_captured "uv lock --upgrade" command uv lock --upgrade \
-    || lock_status=$?
+  _dev_catch_interrupt _dev_run_captured "uv lock --upgrade" \
+    command "$uv_path" lock --upgrade || lock_status=$?
   if (( lock_status == 130 || lock_status == 143 )); then
     _dev_error "Lock interrupted."
     return $lock_status
@@ -658,8 +692,8 @@ dev-update-lock() {
     return 1
   fi
 
-  _dev_run_captured "uv sync --all-groups" command uv sync --all-groups \
-    || sync_status=$?
+  _dev_catch_interrupt _dev_run_captured "uv sync --all-groups" \
+    command "$uv_path" sync --all-groups || sync_status=$?
   if (( sync_status == 130 || sync_status == 143 )); then
     _dev_error "Sync interrupted."
     return $sync_status

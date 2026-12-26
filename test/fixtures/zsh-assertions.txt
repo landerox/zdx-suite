@@ -77,3 +77,19 @@ run run_zsh '[[ A == B ]]; print after-queued-heredocs'
 cat <<'DATA'
 run run_zsh '[[ A == B ]]; print data-only'
 DATA
+
+# Bad: ANSI-C quoting is literal too, and its escapes keep the source line.
+run run_zsh $'[[ A == B ]]; print after-ansi-c'
+run zsh -f -c $'emulate -R zsh\n[[ A == \'B\' ]]\nprint after-ansi-c-escapes'
+# Bad: an escaped quote in an ANSI-C word ends neither the word nor the scan.
+run run_zsh 'print $'\''it\'\''s'\''; [[ A == B ]]; print after-ansi-c-word'
+run run_zsh 'grep -q $'\''\'\''||'\'' file; print after-ansi-c-operator'
+
+# Bad: grep asserts wherever its options ask for quiet.
+run run_zsh 'grep -F -q missing file; print after-separate-options'
+run run_zsh 'command grep -e missing --quiet file; print after-long-option'
+
+# Good: the status is handled, or grep prints its result.
+run run_zsh $'[[ A == B ]] || exit 3; print guarded-ansi-c'
+run run_zsh 'grep -F -q missing file || exit 3; print guarded-options'
+run run_zsh 'grep -F " -q " file; print after-printed-match'

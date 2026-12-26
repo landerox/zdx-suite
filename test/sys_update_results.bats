@@ -20,17 +20,21 @@ _SYS_CAPABILITIES=(os linux environment native architecture x86_64
 _SYS_CAPABILITIES_READY=1
 _sys_capabilities_refresh() { return 0; }
 _sys_snap_ready() { return 0; }
+# Root does not own the sandbox mocks.
+_sys_update_resolve_trusted_program() {
+  [[ "$1" == (pacman|snap) ]] || return 97
+  REPLY="$TEST_MOCK_BIN/$1"
+}
 # Installed-manager discovery is a modeled boundary here. The exact fzf
 # ownership tests below still use the real active executable resolver.
-command() {
-  if [[ "$1" == -v ]]; then
-    case "${2:-}" in
-      apt-get|brew|uv|pip|pip3|python3|go|pre-commit|aws|starship|systemctl|service|journalctl|softwareupdate)
-        return 1 ;;
-    esac
-  fi
-  builtin command "$@"
+_f506_absent() {
+  [[ "$1" == (apt-get|brew|uv|pip|pip3|python3|go|pre-commit|aws|starship) \
+    || "$1" == (systemctl|service|journalctl|softwareupdate) ]]
 }
+functions[_f506_host_tool_program]="$functions[_sys_tool_program]"
+functions[_f506_host_owner_program]="$functions[_sys_update_owner_program]"
+_sys_tool_program() { _f506_absent "$1" && return 1; _f506_host_tool_program "$@"; }
+_sys_update_owner_program() { _f506_absent "$1" && return 1; _f506_host_owner_program "$@"; }
 ZSH
   # Every mock has a finite grammar. Unexpected calls fail and leave evidence.
   # Use the harness-selected Bash, including when a consumer fixes PATH.
@@ -620,7 +624,8 @@ f506_confirm_consumer_row() {
     source "$F506_CASE_DIR/confirm-context.zsh" || return 90
     case "$F506_CONSUMER" in
       snap) update-snap ;;
-      software) _sys_update_softwareupdate 0 0 ;;
+      software)
+        _sys_update_softwareupdate 0 0 "$TEST_MOCK_BIN/softwareupdate" ;;
       native) _sys_update_platform_packages 0 0 ;;
       fzf) update-fzf ;;
       omz) update-omz ;;

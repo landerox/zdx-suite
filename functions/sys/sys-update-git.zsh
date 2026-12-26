@@ -33,7 +33,10 @@ _sys_update_git_origin_display() {
   # removed below before their at-signs can be considered authority data.
   if [[ "$origin" == *://* ]]; then
     scheme="${origin%%://*}"
-    case "${scheme:l}" in
+    # Schemes are ASCII; a Turkish locale would fold I to a dotless i.
+    local folded_scheme=""
+    () { local LC_ALL=C; folded_scheme="${scheme:l}" }
+    case "$folded_scheme" in
       ssh|git+ssh|ssh+git)
         remainder="${origin#*://}"
         authority="${remainder%%/*}"
@@ -166,7 +169,7 @@ _sys_update_git_read() {
     unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY
     unset GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR
     unset GIT_CONFIG GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
-    _sys_run_bounded_probe 10 1048576 "$git_program" "$@"
+    _sys_run_bounded_probe 10 1048576 "$git_program" "$@" </dev/null
   )
 }
 
@@ -204,15 +207,18 @@ _sys_update_git_logged() {
   )
 }
 
-# REPLY: "updated" or "current" for one checkout; reply=(detail).
+# REPLY: "updated" or "current" for one checkout; reply=(detail). Fails only
+# with the status of an interrupted commit count.
 # Usage: _sys_update_git_change <repository> <before-head> <after-head>
 _sys_update_git_change() {
   local repository="${1:-}" before="${2:-}" after="${3:-}" count_output=""
   if [[ -n "$after" && "$after" != "$before" ]]; then
     local detail="${before[1,7]} → ${after[1,7]}"
-    if count_output=$(_sys_update_git_read -C "$repository" \
-      rev-list --count "$before..$after" 2>/dev/null) \
-      && [[ "$count_output" == <-> ]]; then
+    local -i count_rc=0
+    count_output=$(_sys_update_git_read -C "$repository" \
+      rev-list --count "$before..$after" 2>/dev/null) || count_rc=$?
+    (( count_rc == 130 || count_rc == 143 )) && return "$count_rc"
+    if (( count_rc == 0 )) && [[ "$count_output" == <-> ]]; then
       _sys_count_noun "$count_output" commit
       detail+=" · $REPLY"
     fi
@@ -323,7 +329,8 @@ _sys_update_git_path_display() {
 
 # Capture the complete authorization identity for a user-owned Git checkout.
 # reply contains: path, origin, HEAD, repo device/inode, .git device/inode,
-# fetch URL.
+# fetch URL. An interrupted read keeps its status, so that no caller takes it
+# for an unsafe checkout; every other failure is 1.
 _sys_update_git_fingerprint() {
   setopt LOCAL_OPTIONS EXTENDED_GLOB
   local allowed_root="${1:-}"
@@ -360,8 +367,8 @@ _sys_update_git_fingerprint() {
   local repository_top origin origin_record fetch_url fetch_record current_commit
   repository_top=$(_sys_update_git_read -C "$repository_abs" \
     rev-parse --show-toplevel 2>/dev/null) || {
-      _sys_error "Unable to verify Git checkout: $repository_display"
-      return 1
+      _sys_action_failure "$?" "Unable to verify Git checkout: $repository_display"
+      return $?
     }
   [[ -n "$repository_top" \
     && "$repository_top" != *[[:cntrl:]]* \
@@ -372,8 +379,8 @@ _sys_update_git_fingerprint() {
 
   origin_record=$(_sys_update_git_read -C "$repository_abs" \
     config --local --null --get-all remote.origin.url 2>/dev/null) || {
-      _sys_error "Git checkout has no readable origin: $repository_display"
-      return 1
+      _sys_action_failure "$?" "Git checkout has no readable origin: $repository_display"
+      return $?
     }
   [[ "$origin_record" == *$'\0' ]] || return 1
   origin="${origin_record%$'\0'}"
@@ -391,8 +398,8 @@ _sys_update_git_fingerprint() {
   # last characters out of the newline trimming of the substitution.
   fetch_record=$(_sys_update_git_read -C "$repository_abs" \
     remote get-url origin 2>/dev/null && print -rn -- .) || {
-      _sys_error "Git checkout has no readable fetch URL: $repository_display"
-      return 1
+      _sys_action_failure "$?" "Git checkout has no readable fetch URL: $repository_display"
+      return $?
     }
   fetch_url="${fetch_record%$'\n.'}"
   [[ "$fetch_record" == *$'\n.' && -n "$fetch_url" \
@@ -403,8 +410,8 @@ _sys_update_git_fingerprint() {
 
   current_commit=$(_sys_update_git_read -C "$repository_abs" \
     rev-parse --verify 'HEAD^{commit}' 2>/dev/null) || {
-      _sys_error "Git checkout has no verifiable HEAD commit: $repository_display"
-      return 1
+      _sys_action_failure "$?" "Git checkout has no verifiable HEAD commit: $repository_display"
+      return $?
     }
   (( ${#current_commit} == 40 || ${#current_commit} == 64 )) \
     && [[ "$current_commit" == [[:xdigit:]]## ]] || {
@@ -445,7 +452,7 @@ _sys_update_git_revalidate() {
   local expected_fingerprint="${3:-}"
   [[ -n "$expected_fingerprint" ]] || return 2
 
-  _sys_update_git_fingerprint "$allowed_root" "$repository" || return 1
+  _sys_update_git_fingerprint "$allowed_root" "$repository" || return $?
   [[ "$REPLY" == "$expected_fingerprint" ]] || {
     _sys_update_git_path_display "$repository"
     _sys_error "Git checkout changed after authorization: $REPLY"
@@ -466,7 +473,7 @@ _sys_update_git_revalidate_stable() {
   local expected_git_inode="${8:-}"
   local expected_fetch_url="${9:-}"
 
-  _sys_update_git_fingerprint "$allowed_root" "$repository" || return 1
+  _sys_update_git_fingerprint "$allowed_root" "$repository" || return $?
   [[ "${reply[1]}" == "$expected_path" \
     && "${reply[2]}" == "$expected_origin" \
     && "${reply[4]}" == "$expected_repo_device" \
@@ -538,9 +545,11 @@ _sys_update_fzf_install_revalidate() {
 
 # REPLY: the discovered safe checkout containing the active fzf. Inactive
 # checkouts never claim ownership or block another active installation.
+# Status 1: no checkout holds it. 2: the one that does is unsafe. 130 or 143:
+# the inspection was interrupted.
 _sys_update_fzf_git_dir() {
   local active_fzf="${1:-}" candidate_dir
-  local -i unsafe_owner=0
+  local -i unsafe_owner=0 inspection_rc=0
   if [[ -z "$active_fzf" ]]; then
     _sys_tool_program fzf || return 1
     active_fzf="$REPLY"
@@ -554,7 +563,11 @@ _sys_update_fzf_git_dir() {
     [[ -e "$candidate_dir/.git" || -L "$candidate_dir/.git" ]] || continue
     _sys_update_fzf_active_in_git_dir "$candidate_dir" "$active_fzf" \
       || continue
-    if ! _sys_update_git_fingerprint "$HOME" "$candidate_dir" 2>/dev/null; then
+    inspection_rc=0
+    _sys_update_git_fingerprint "$HOME" "$candidate_dir" 2>/dev/null \
+      || inspection_rc=$?
+    (( inspection_rc == 130 || inspection_rc == 143 )) && return "$inspection_rc"
+    if (( inspection_rc != 0 )); then
       unsafe_owner=1
       continue
     fi
@@ -565,7 +578,8 @@ _sys_update_fzf_git_dir() {
   return 1
 }
 
-# Returns 0 only for the checkout containing this active native executable.
+# Returns 0 only for the checkout whose bin/fzf, the file that an update
+# publishes, is this active native executable.
 _sys_update_fzf_active_in_git_dir() {
   local fzf_dir="${1:-}" active_fzf="${2:-}"
   [[ -n "$fzf_dir" ]] || return 1
@@ -574,27 +588,26 @@ _sys_update_fzf_active_in_git_dir() {
     active_fzf="$REPLY"
   fi
   [[ "$active_fzf" == /* && "$active_fzf" != *[[:cntrl:]]* ]] || return 1
-  [[ "${active_fzf:A}" == "${fzf_dir:A}"/* ]]
+  [[ "${active_fzf:A}" == "${fzf_dir:A}/bin/fzf" ]]
 }
 
 # Resolve one external observation/transfer tool without trusting a shell
-# function, a writable executable, or an unsafe installation directory.
+# function, a writable executable, or an unsafe installation directory. REPLY
+# keeps the entry that PATH selects: a multi-call binary, such as BusyBox,
+# picks its applet from the name of the link.
 _sys_update_fzf_tool() {
   emulate -L zsh
-  local name="$1" program
-  local -A state=() root=()
-  _sys_tool_program "$name" || return 1
-  program="${REPLY:A}"
-  zmodload -F zsh/stat b:zstat 2>/dev/null \
-    && zstat -H state "$program" && zstat -H root / || return 1
-  (( (state[uid] == EUID || state[uid] == root[uid]) \
-    && (state[mode] & 8#22) == 0 )) || return 1
-  _sys_resolve_trusted_dir "${program:h}" || return 1
+  local program
+  _sys_tool_program "$1" || return 1
+  program="$REPLY"
+  _sys_update_program_state "$program" || return 1
   REPLY="$program"
 }
 
 _sys_update_fzf_sha256() {
   emulate -L zsh
+  # A descriptor number must not print as a float.
+  unsetopt force_float
   local input="$1" program raw MATCH MBEGIN MEND
   local -a args=() match=() mbegin=() mend=()
   local -A state=()
@@ -608,7 +621,7 @@ _sys_update_fzf_sha256() {
     return 1
   fi
   zmodload zsh/system 2>/dev/null || return 1
-  sysopen -r -o nofollow,nonblock,cloexec -u input_fd -- "$input" 2>/dev/null \
+  sysopen -r -o "$_SYS_OPEN_OPTIONS" -u input_fd -- "$input" 2>/dev/null \
     || return 1
   {
     zstat -H state -f "$input_fd" 2>/dev/null \
@@ -635,12 +648,15 @@ _sys_update_fzf_target_state() {
     && "$parent" == "${parent:A}" && -O "$parent" ]] || return 1
   _sys_resolve_trusted_dir "$parent" || return 1
   zstat -H parent_state "$parent" 2>/dev/null || return 1
-  (( (parent_state[mode] & 8#22) == 0 )) || return 1
+  _sys_owner_only_write "${parent_state[uid]}" "${parent_state[gid]}" \
+    "${parent_state[mode]}" || return 1
   record="${parent_state[device]}:${parent_state[inode]}:${parent_state[mode]}"
   if [[ -e "$target" || -L "$target" ]]; then
     [[ -f "$target" && ! -L "$target" && -O "$target" ]] \
       && zstat -H target_state "$target" 2>/dev/null || return 1
-    (( target_state[nlink] == 1 && (target_state[mode] & 8#22) == 0 )) || return 1
+    (( target_state[nlink] == 1 )) \
+      && _sys_owner_only_write "${target_state[uid]}" "${target_state[gid]}" \
+        "${target_state[mode]}" || return 1
     for field in device inode uid mode nlink size mtime ctime; do
       record+="|${target_state[$field]}"
     done
@@ -756,14 +772,16 @@ _sys_update_fzf_stage_open() {
     && zstat -L -H before -- "$staged" 2>/dev/null || return 1
   [[ "${parent_before[device]}:${parent_before[inode]}:${parent_before[mode]}" \
     == "$expected_parent" ]] || return 1
+  _sys_owner_only_write "${parent_before[uid]}" "${parent_before[gid]}" \
+    "${parent_before[mode]}" || return 1
   (( (parent_before[mode] & 8#170000) == 8#40000 \
-    && parent_before[uid] == EUID && (parent_before[mode] & 8#22) == 0 \
+    && parent_before[uid] == EUID \
     && (before[mode] & 8#170000) == 8#100000 && before[uid] == EUID \
     && before[nlink] == 1 && (before[mode] & 8#7777) == 8#600 \
     && before[device] == parent_before[device] && before[size] == 0 )) || return 1
   zmodload zsh/system 2>/dev/null || return 1
   {
-    sysopen -w -o nofollow,nonblock,cloexec -u opened_fd -- "$staged" \
+    sysopen -w -o "$_SYS_OPEN_OPTIONS" -u opened_fd -- "$staged" \
       2>/dev/null || return 1
     zstat -H opened -f "$opened_fd" 2>/dev/null \
       && zstat -L -H after -- "$staged" 2>/dev/null \
@@ -787,6 +805,7 @@ _sys_update_fzf_stage_open() {
 # loader. The upstream installer, wget and Go fallback are never executed.
 _sys_update_fzf_verified_release() {
   emulate -L zsh
+  unsetopt force_float
   local repository="$1" expected_repository="$2" REPLY
   local -a reply=() source_records=() extraction_status=()
   local version asset url checksum="" line MATCH MBEGIN MEND
@@ -823,9 +842,12 @@ _sys_update_fzf_verified_release() {
   integration_state="$REPLY"
   _sys_update_fzf_tool curl || { _sys_update_fzf_manual; return 1; }
   curl_program="$REPLY"
-  _sys_update_fzf_tool tar || return 1
+  _sys_update_fzf_tool tar || { _sys_update_fzf_manual; return 1; }
   tar_program="$REPLY"
-  _sys_resolve_trusted_dir "${TMPDIR:-/tmp}" || return 1
+  _sys_temp_parent_safe "${TMPDIR:-/tmp}" || {
+    _sys_error "Refusing an unsafe temporary directory for the fzf release."
+    return 1
+  }
   local parent="$REPLY" work="" binary_stage="" integration_stage=""
   local work_identity="" binary_stage_identity="" integration_stage_identity=""
   local binary_stage_state="" integration_stage_state=""
@@ -1033,6 +1055,7 @@ update-fzf() {
   local fzf_dir=""
   local -i discovery_rc=0 active_git_owned=0
   _sys_update_fzf_git_dir "$fzf_program" || discovery_rc=$?
+  (( discovery_rc == 130 || discovery_rc == 143 )) && return "$discovery_rc"
   if (( discovery_rc == 0 )); then
     fzf_dir="$REPLY"
     active_git_owned=1
@@ -1084,7 +1107,7 @@ update-fzf() {
   fi
 
   if [[ -n "$fzf_dir" ]]; then
-    _sys_update_git_fingerprint "$HOME" "$fzf_dir" || return 1
+    _sys_update_git_fingerprint "$HOME" "$fzf_dir" || return $?
     fzf_dir="${reply[1]}"
     local origin="${reply[2]}"
     local current_commit="${reply[3]}"
@@ -1134,10 +1157,10 @@ update-fzf() {
 
     # Check once after authorization, then again immediately before the pull.
     _sys_update_git_revalidate \
-      "$HOME" "$fzf_dir" "$expected_fingerprint" || return 1
+      "$HOME" "$fzf_dir" "$expected_fingerprint" || return $?
     expected_fingerprint="$REPLY"
     _sys_update_git_revalidate \
-      "$HOME" "$fzf_dir" "$expected_fingerprint" || return 1
+      "$HOME" "$fzf_dir" "$expected_fingerprint" || return $?
 
     _sys_update_program_revalidate fzf "$fzf_program" \
       "$expected_program_fingerprint" \
@@ -1151,7 +1174,7 @@ update-fzf() {
       _sys_update_git_revalidate_stable \
         "$HOME" "$fzf_dir" "$fzf_dir" "$origin" \
         "$expected_repo_device" "$expected_repo_inode" \
-        "$expected_git_device" "$expected_git_inode" "$fetch_url" || return 1
+        "$expected_git_device" "$expected_git_inode" "$fetch_url" || return $?
       local post_pull_fingerprint="$REPLY"
       local updated_head="${reply[3]}"
 
@@ -1163,7 +1186,8 @@ update-fzf() {
       fi
       _sys_tool_program fzf \
         && _sys_update_fzf_active_in_git_dir "$fzf_dir" "$REPLY" || {
-        _sys_update_git_change "$fzf_dir" "$current_commit" "$updated_head"
+        _sys_update_git_change "$fzf_dir" "$current_commit" "$updated_head" \
+          || return $?
         if [[ "$REPLY" == updated ]]; then
           _sys_error "fzf checkout updated (${reply[1]}), but the active executable no longer belongs to this checkout."
         else
@@ -1175,13 +1199,15 @@ update-fzf() {
       local version_output updated_version
       local -i version_rc=0
       version_output=$(
-        _sys_run_bounded_probe 3 65536 "$fzf_program" --version 2>/dev/null
+        _sys_run_bounded_probe 3 65536 "$fzf_program" --version \
+          </dev/null 2>/dev/null
       ) || version_rc=$?
       (( version_rc == 130 || version_rc == 143 )) && return "$version_rc"
       (( version_rc == 0 )) || version_output=""
       updated_version="${version_output%%[[:space:]]*}"
       [[ -n "$updated_version" ]] || updated_version="unknown"
-      _sys_update_git_change "$fzf_dir" "$current_commit" "$updated_head"
+      _sys_update_git_change "$fzf_dir" "$current_commit" "$updated_head" \
+        || return $?
       if [[ "$REPLY" == updated ]]; then
         _sys_report_result updated "${reply[1]} ($updated_version)" \
           "fzf updated: ${reply[1]} ($updated_version)."
@@ -1233,8 +1259,8 @@ update-omz() {
 
   local omz_dir="$ZSH"
   _sys_update_git_fingerprint "$HOME" "$omz_dir" || {
-    _sys_error "Refusing an unsafe Oh My Zsh checkout."
-    return 1
+    _sys_action_failure "$?" "Refusing an unsafe Oh My Zsh checkout."
+    return $?
   }
   omz_dir="${reply[1]}"
   local origin="${reply[2]}"
@@ -1261,8 +1287,8 @@ update-omz() {
   if (( ! assume_yes )); then
     if [[ ! -t 0 || ! -t 2 ]]; then
       _sys_error "Non-interactive Oh My Zsh updates require --yes."
-        return 1
-      fi
+      return 1
+    fi
     _sys_confirm "Trust this origin and fast-forward Oh My Zsh?" || {
       local -i confirm_rc=$?
       case "$confirm_rc" in
@@ -1275,17 +1301,18 @@ update-omz() {
 
   # Check once after authorization, then again immediately before the pull.
   _sys_update_git_revalidate \
-    "$HOME" "$omz_dir" "$expected_fingerprint" || return 1
+    "$HOME" "$omz_dir" "$expected_fingerprint" || return $?
   expected_fingerprint="$REPLY"
   _sys_update_git_revalidate \
-    "$HOME" "$omz_dir" "$expected_fingerprint" || return 1
+    "$HOME" "$omz_dir" "$expected_fingerprint" || return $?
 
   if _sys_update_git_logged -C "$omz_dir" pull --ff-only origin; then
     _sys_update_git_revalidate_stable \
       "$HOME" "$omz_dir" "$omz_dir" "$origin" \
       "$expected_repo_device" "$expected_repo_inode" \
-      "$expected_git_device" "$expected_git_inode" "$fetch_url" || return 1
-    _sys_update_git_change "$omz_dir" "$current_commit" "${reply[3]}"
+      "$expected_git_device" "$expected_git_inode" "$fetch_url" || return $?
+    _sys_update_git_change "$omz_dir" "$current_commit" "${reply[3]}" \
+      || return $?
     if [[ "$REPLY" == updated ]]; then
       _sys_report_result updated "${reply[1]}" \
         "Oh My Zsh updated: ${reply[1]}."
@@ -1313,7 +1340,8 @@ update-zsh-plugins() {
 
   local custom_dir="${ZSH_CUSTOM:-${ZSH:-$HOME/.oh-my-zsh}/custom}"
   if [[ ! -e "$custom_dir" && ! -L "$custom_dir" ]]; then
-    _sys_info "No custom Git-owned plugins or themes were found."
+    _sys_report_result skipped "no Git-owned plugins or themes" \
+      "No custom Git-owned plugins or themes were found."
     return 0
   fi
   _sys_update_validate_owned_path "$HOME" "$custom_dir" directory || {
@@ -1349,7 +1377,7 @@ update-zsh-plugins() {
   local -a linked_zdx_links=()
   local -a linked_zdx_targets=()
   local repository
-  local -i validation_failures=0 git_rc=0
+  local -i validation_failures=0 git_rc=0 inspection_rc=0
   for repository in "${repositories[@]}"; do
     [[ -e "$repository/.git" || -L "$repository/.git" ]] || continue
     if _sys_update_linked_zdx_checkout "$custom_dir" "$repository"; then
@@ -1365,7 +1393,10 @@ update-zsh-plugins() {
       (( git_rc == 0 )) || return 1
       _SYS_UPDATE_GIT_PROGRAM="$REPLY"
     fi
-    if ! _sys_update_git_fingerprint "$HOME" "$repository"; then
+    inspection_rc=0
+    _sys_update_git_fingerprint "$HOME" "$repository" || inspection_rc=$?
+    (( inspection_rc == 130 || inspection_rc == 143 )) && return "$inspection_rc"
+    if (( inspection_rc != 0 )); then
       (( validation_failures++ ))
       _sys_warn "Excluded unsafe repository: $(_sys_display_escape "$repository")"
       continue
@@ -1471,9 +1502,12 @@ update-zsh-plugins() {
     repository_index <= ${#git_repositories[@]};
     repository_index++ )); do
     repository="${git_repositories[repository_index]}"
-    if _sys_update_git_revalidate \
+    inspection_rc=0
+    _sys_update_git_revalidate \
       "$HOME" "$repository" \
-      "${repository_fingerprints[repository_index]}"; then
+      "${repository_fingerprints[repository_index]}" || inspection_rc=$?
+    (( inspection_rc == 130 || inspection_rc == 143 )) && return "$inspection_rc"
+    if (( inspection_rc == 0 )); then
       ready_indices+=("$repository_index")
     else
       (( failed++ ))
@@ -1481,25 +1515,37 @@ update-zsh-plugins() {
     fi
   done
 
-  local -i pull_rc=0 ready_position=0 remaining_index=0
+  local -i update_rc=0 ready_position=0 remaining_index=0
   local -a not_run_names=()
+  local failure=""
   for repository_index in "${ready_indices[@]}"; do
     (( ready_position++ ))
     repository="${git_repositories[repository_index]}"
-    # This second exact check is adjacent to the mutating Git command.
-    if ! _sys_update_git_revalidate \
+    # Each phase names its own failure before it runs. The second exact check
+    # is adjacent to the mutating Git command.
+    update_rc=0
+    failure="changed before execution and was skipped."
+    _sys_update_git_revalidate \
       "$HOME" "$repository" \
-      "${repository_fingerprints[repository_index]}"; then
-      (( failed++ ))
-      _sys_warn "${repository:t} changed before execution and was skipped."
-      continue
-    fi
-    pull_rc=0
-    _sys_update_git_logged \
-      -C "$repository" pull --ff-only --quiet origin || pull_rc=$?
-    if (( pull_rc == 130 || pull_rc == 143 )); then
+      "${repository_fingerprints[repository_index]}" \
+      && failure="was left unchanged or requires manual review." \
+      && _sys_update_git_logged \
+        -C "$repository" pull --ff-only --quiet origin \
+      && failure="identity changed during update." \
+      && _sys_update_git_revalidate_stable \
+        "$HOME" "$repository" "$repository" \
+        "${repository_origins[repository_index]}" \
+        "${repository_devices[repository_index]}" \
+        "${repository_inodes[repository_index]}" \
+        "${git_devices[repository_index]}" \
+        "${git_inodes[repository_index]}" \
+        "${repository_fetch_urls[repository_index]}" \
+      && _sys_update_git_change "$repository" \
+        "${repository_heads[repository_index]}" "${reply[3]}" \
+      || update_rc=$?
+    if (( update_rc == 130 || update_rc == 143 )); then
       # An interruption ends the command: no later repository is pulled.
-      _sys_warn "Repository update interrupted (status $pull_rc): ${repository:t}"
+      _sys_warn "Repository update interrupted (status $update_rc): ${repository:t}"
       (( ${#updated_names} == 0 )) \
         || _sys_label "Updated before interruption:" "${(j:, :)updated_names}"
       for remaining_index in "${(@)ready_indices[ready_position+1,-1]}"; do
@@ -1507,27 +1553,13 @@ update-zsh-plugins() {
       done
       (( ${#not_run_names} == 0 )) \
         || _sys_label "Not run:" "${(j:, :)not_run_names}"
-      return "$pull_rc"
+      return "$update_rc"
     fi
-    if (( pull_rc != 0 )); then
+    if (( update_rc != 0 )); then
       (( failed++ ))
-      _sys_warn "${repository:t} was left unchanged or requires manual review."
+      _sys_warn "${repository:t} $failure"
       continue
     fi
-    if ! _sys_update_git_revalidate_stable \
-      "$HOME" "$repository" "$repository" \
-      "${repository_origins[repository_index]}" \
-      "${repository_devices[repository_index]}" \
-      "${repository_inodes[repository_index]}" \
-      "${git_devices[repository_index]}" \
-      "${git_inodes[repository_index]}" \
-      "${repository_fetch_urls[repository_index]}"; then
-      (( failed++ ))
-      _sys_warn "${repository:t} identity changed during update."
-      continue
-    fi
-    _sys_update_git_change \
-      "$repository" "${repository_heads[repository_index]}" "${reply[3]}"
     if [[ "$REPLY" == updated ]]; then
       (( updated++ ))
       updated_names+=("${repository:t}")
@@ -1571,7 +1603,8 @@ _sys_update_fzf_applies() {
   _sys_tool_program fzf || return 0
   local -i discovery_rc=0
   _sys_update_fzf_git_dir "$REPLY" || discovery_rc=$?
-  (( discovery_rc == 0 )) && return 0
+  (( discovery_rc == 0 || discovery_rc == 130 || discovery_rc == 143 )) \
+    && return "$discovery_rc"
   # An unverified checkout applies to report the blocked result, unless Git
   # itself is absent or not this host's tool: the step would only skip.
   (( discovery_rc == 2 )) && _sys_update_tool_applies git

@@ -9,7 +9,9 @@
 # Client permissions and sandboxing remain the execution boundary.
 #
 
-if [[ -n "${_ZDX_AGENT_POLICY_SOURCED:-}" ]]; then
+if [[ -n "${_ZDX_AGENT_POLICY_SOURCED:-}" ]] \
+  && (( ${+functions[_zdx_agent_policy]} )); then
+  typeset -g +x _ZDX_AGENT_POLICY_SOURCED
   return 0 2>/dev/null || exit 0
 fi
 
@@ -238,4 +240,5 @@ _zdx_agent_policy() {
   return 0
 }
 
-typeset -g +x _ZDX_AGENT_POLICY_SOURCED=1
+typeset -g _ZDX_AGENT_POLICY_SOURCED=1
+typeset -g +x _ZDX_AGENT_POLICY_SOURCED

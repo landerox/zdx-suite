@@ -3,7 +3,7 @@
 # Dev Update Python: project-selected uv runtime patch upgrade
 # =============================================================================
 #
-# Loaded by dev-menu.zsh after dev-common.zsh, dev-state.zsh, and dev-pypi.zsh.
+# Loaded by dev-menu.zsh after dev-common.zsh and dev-state.zsh.
 # Safe to re-source; defines functions only.
 #
 
@@ -50,19 +50,21 @@ _dev_update_python_minor() {
 # reply: the identity and exact bytes of one bounded, owner-controlled pyvenv.cfg.
 _dev_update_python_config() {
   emulate -L zsh
-  unsetopt multibyte
+  unsetopt multibyte force_float
   local config_path="$1" data=""
   reply=()
   [[ -f "$config_path" && "${config_path:a}" == "${config_path:A}" ]] || return 1
   zmodload -F zsh/stat b:zstat && zmodload -F zsh/system b:sysopen b:sysread || return 1
   local -i config_fd
   local -A opened=() current=()
-  sysopen -r -o nofollow,nonblock,cloexec -u config_fd -- "$config_path" 2>/dev/null || return 1
+  sysopen -r -o "$_DEV_OPEN_OPTIONS" -u config_fd -- "$config_path" 2>/dev/null || return 1
   {
     zstat -H opened -f "$(( config_fd ))" || return 1
-    (( (opened[mode] & 8#170000) == 8#100000 && !(opened[mode] & 8#022)
+    (( (opened[mode] & 8#170000) == 8#100000
       && opened[uid] == EUID && opened[nlink] == 1
-      && opened[size] > 0 && opened[size] <= 65536 )) || return 1
+      && opened[size] > 0 && opened[size] <= 65536 )) \
+      && _dev_owner_only_write "${opened[uid]}" "${opened[gid]}" \
+        "${opened[mode]}" || return 1
     sysread -i "$(( config_fd ))" -s 65537 data || return 1
     (( ${#data} == opened[size] )) && [[ "$data" != *$'\0'* ]] || return 1
     zstat -LH current -- "$config_path" || return 1
@@ -251,6 +253,7 @@ dev-update-python() {
   fi
 
   _dev_header "Updating Python Runtime"
+  local REPLY=""
 
   local project_root="${PWD:A}"
   local venv_path="${project_root}/.venv"
@@ -267,7 +270,8 @@ dev-update-python() {
     return 1
   fi
 
-  _dev_require_command uv || return 1
+  _dev_require_external uv || return 1
+  local uv_path="$REPLY"
 
   local config_path="$venv_path/pyvenv.cfg"
   local -a reply=()
@@ -387,7 +391,7 @@ dev-update-python() {
 
   _dev_info "Upgrading uv-managed Python $python_request patch releases..."
   local -i install_rc=0
-  command uv python install --upgrade "$python_request" >&2 || install_rc=$?
+  command "$uv_path" python install --upgrade "$python_request" >&2 || install_rc=$?
   if (( install_rc == 130 || install_rc == 143 )); then
     _dev_report_result interrupted "status $install_rc" "Python installation interrupted."
     return $install_rc

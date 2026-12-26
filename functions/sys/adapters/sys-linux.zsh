@@ -62,9 +62,10 @@ _sys_linux_process_backend() {
 # Prefer ss: it lists sockets whose owner is not visible to this user, which
 # lets port targets fail closed. A non-root lsof omits those sockets.
 _sys_linux_ports_backend() {
-  if command -v ss &>/dev/null; then
+  local REPLY
+  if _sys_bootstrap_program ss; then
     print -r -- "ss"
-  elif command -v lsof &>/dev/null; then
+  elif _sys_bootstrap_program lsof; then
     print -r -- "lsof"
   else
     print -r -- "unavailable"
@@ -101,26 +102,29 @@ _sys_linux_diag_os_name() {
 }
 
 # stdout TSV: total-bytes, available-bytes, swap-total-bytes, swap-free-bytes.
+# A swap field that the kernel does not report is "unknown". MemAvailable can
+# be a true zero, so only its absence, before Linux 3.14, selects the estimate.
 _sys_linux_diag_memory_record() {
   [[ -r /proc/meminfo ]] || return 1
 
-  command awk '
+  LC_ALL=C command awk '
+    BEGIN { swap_total = swap_free = "unknown" }
     $1 == "MemTotal:" { total = $2 * 1024 }
-    $1 == "MemAvailable:" { available = $2 * 1024 }
+    $1 == "MemAvailable:" { available = $2 * 1024; has_available = 1 }
     $1 == "MemFree:" { free = $2 * 1024 }
     $1 == "Buffers:" { buffers = $2 * 1024 }
     $1 == "Cached:" { cached = $2 * 1024 }
     $1 == "SReclaimable:" { reclaimable = $2 * 1024 }
     $1 == "Shmem:" { shmem = $2 * 1024 }
-    $1 == "SwapTotal:" { swap_total = $2 * 1024 }
-    $1 == "SwapFree:" { swap_free = $2 * 1024 }
+    $1 == "SwapTotal:" { swap_total = sprintf("%.0f", $2 * 1024) }
+    $1 == "SwapFree:" { swap_free = sprintf("%.0f", $2 * 1024) }
     END {
       if (total <= 0) exit 1
-      if (available <= 0) {
+      if (!has_available) {
         available = free + buffers + cached + reclaimable - shmem
       }
       if (available < 0) available = 0
-      printf "%.0f\t%.0f\t%.0f\t%.0f\n", \
+      printf "%.0f\t%.0f\t%s\t%s\n", \
         total, available, swap_total, swap_free
     }
   ' /proc/meminfo 2>/dev/null
@@ -187,7 +191,7 @@ _sys_linux_diag_runtime_record() {
 }
 
 # stdout TSV records: display label, installed package count. A Homebrew cask
-# count whose listing failed is "unknown", never a zero.
+# or Snap count whose listing failed is "unknown", never a zero.
 _sys_linux_diag_package_records() {
   local package_manager="$1"
   local package_output=""
@@ -263,12 +267,15 @@ _sys_linux_diag_package_records() {
       ;;
   esac
 
-  if _sys_linux_snapd_available; then
+  if _sys_linux_snapd_available && _sys_tool_available snap; then
     local snap_output
     local -a snap_lines=()
     snap_output=$(
       _sys_run_native_probe 3 1048576 snap list 2>/dev/null
-    ) || return 0
+    ) || {
+      printf 'Snap packages\tunknown\n'
+      return 0
+    }
     [[ -n "$snap_output" ]] && snap_lines=("${(@f)snap_output}")
     (( ${#snap_lines} > 0 )) && snap_lines=("${snap_lines[@]:1}")
     printf 'Snap packages\t%d\n' "${#snap_lines}"

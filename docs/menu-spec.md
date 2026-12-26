@@ -442,6 +442,11 @@ the picker opens. Suite options remain explicit; the caller's environment and
 standalone `fzf` configuration remain intact. Pass the theme as one quoted
 array element, never by shell word splitting.
 
+The System and Developer wrappers call `fzf` by name, so an `fzf` function in
+the user's shell runs their pickers. The program must be installed even then,
+because the availability checks look only for it. The launcher runs the program
+itself.
+
 Compatibility overrides come last so callers cannot accidentally re-enable
 color or Unicode controls under an explicit opt-out. Non-empty
 `ZDX_FZF_PLAIN` selects colorless ASCII picker controls; effective `C` and
@@ -454,13 +459,14 @@ without changing Unicode controls.
 A preset that shows one field with `--with-nth=N` also gets `--with-nth={N}`
 from the core helper `_zdx_fzf_nth_template_option` when the installed fzf
 supports templates, which drops the delimiter fzf otherwise prints after the
-field. The helper probes fzf once per executable with fixed input, which is
+field. The helper probes fzf with fixed input, which is
 the `auto` default; `ZDX_FZF_TEMPLATES` set to `0` or `1` replaces the probe,
 and any other value adds no template. Wrappers call it only
 when the core is loaded, and multi-field displays keep their plain form.
 Both template and start-row checks run with fixed samples and a two-second
-deadline. Cache capability results in the parent shell for the resolved fzf
-path before launching the picker. The deadline applies only to the probes.
+deadline. The parent shell keeps each result for the file behind the resolved
+fzf path, so a shell asks once per program and asks again after an upgrade.
+The deadline applies only to the probes.
 The user can leave an interactive menu open as long as needed.
 
 A menu that begins with section rows starts its cursor on the first action.
@@ -474,7 +480,7 @@ cursor on a lower match instead of the best one. The helper returns `1` when
 the first row is already an action, when no action row follows, or when the
 installed `fzf` lacks the `load` event and the `pos` action, which `fzf`
 0.36.0 added; the cursor then stays on the first row. With the `auto` default
-the helper probes each installed `fzf` executable once per shell with fixed
+the helper probes `fzf` with fixed
 input. `ZDX_FZF_START_ROW` set to `0` or `1` replaces the probe, and any other
 value adds no option. System, Developer and `dev-menu --multi` call the helper
 only when the core is loaded. The launcher adds no option because its first
@@ -538,7 +544,7 @@ or names, such as `present`, `absent`, `disabled`, or `apt`, never sentences
 or titles. A project scope shows its name; a directory scope
 shows its path with `HOME` abbreviated to `~`. Put the most decision-relevant
 fact first: `fzf` truncates a line wider than its window instead of wrapping
-it, so keep typical lines within 76 display columns, which fit an 80-column
+it, so keep typical lines within 73 display columns, which fit an 80-column
 terminal inside the border. A suite without decision-relevant context omits
 the block. Detailed state belongs in a report action, not in the header.
 

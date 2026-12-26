@@ -355,6 +355,54 @@ assert_no_execution() {
   assert_originals
 }
 
+# A digest program that is interrupted on its INTERRUPTED_CHECK-th read of the
+# installed runner and is exact for every other file.
+write_interrupted_digest() {
+  export REAL_SHA256SUM
+  REAL_SHA256SUM=$(command -v sha256sum) || REAL_SHA256SUM=""
+  cat > "$TEST_MOCK_BIN/sha256sum" <<'EOF'
+#!/usr/bin/env bash
+cat > "$HOME/digest-input"
+if cmp -s "$HOME/digest-input" "$TEST_MOCK_BIN/pre-commit"; then
+  printf 'runner\n' >> "$HOME/runner-digests"
+  [[ "$(wc -l < "$HOME/runner-digests")" -ne "$INTERRUPTED_CHECK" ]] || exit "$INTERRUPT_STATUS"
+fi
+if [[ -n "$REAL_SHA256SUM" ]]; then exec "$REAL_SHA256SUM" < "$HOME/digest-input"; fi
+exec shasum -a 256 < "$HOME/digest-input"
+EOF
+  chmod -- 755 "$TEST_MOCK_BIN/sha256sum"
+}
+
+@test "dev hook trust: an interrupted check of the installed runner stops with its status" {
+  write_interrupted_digest
+  export INTERRUPTED_CHECK INTERRUPT_STATUS
+  # The runner is checked when it is accepted and again just before it runs.
+  for INTERRUPTED_CHECK in 1 2; do
+    for INTERRUPT_STATUS in 130 143; do
+      : > "$HOME/runner-digests"
+      run run_trust 'dev-update-precommit --dry-run'
+      [ "$status" -eq "$INTERRUPT_STATUS" ]
+      [ "$(wc -l < "$HOME/runner-digests")" -eq "$INTERRUPTED_CHECK" ]
+      # Neither "is not trusted" nor "changed before execution" was established.
+      [[ "$output" != *"The installed preview runner"* ]]
+      assert_no_execution
+      assert_originals
+    done
+  done
+}
+
+@test "dev hook trust: a caller with FORCE_FLOAT gets the same dry run" {
+  run run_trust '
+    setopt force_float
+    dev-update-precommit --dry-run || return 91
+    [[ -o force_float ]]
+  '
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"v1.1.0"* ]]
+  grep -q '^hooks:autoupdate --freeze --config ' "$TRUST_LOG"
+  assert_originals
+}
+
 @test "dev hook trust: documented short yes alias authorizes the same transaction" {
   run run_trust 'dev-menu dev-update-precommit -y'
   [ "$status" -eq 0 ]
@@ -441,6 +489,36 @@ assert_no_execution() {
   [ "$(cat "$HOME/host")" = continued ]
   [ "$(cat "$HOME/cleanup")" = continued ]
   assert_originals
+}
+
+@test "dev hook trust: a blocked step counts among the aggregate steps" {
+  rm "$DEV_PROJECT/uv.lock" "$DEV_PROJECT/.pre-commit-config.yaml"
+  ln -s "$HOME/original.hooks" "$DEV_PROJECT/.pre-commit-config.yaml"
+  # The host may have Terraform or TFLint, which would add steps.
+  local fixture='
+    functions[_dev_fixture_have_command]="${functions[_dev_have_command]}"
+    _dev_have_command() {
+      [[ "$1" != (terraform|tflint) ]] && _dev_fixture_have_command "$@"
+    }
+    dev-update-deps() { return 0; }
+    dev-clean-all() { return 0; }
+  '
+  run run_trust "$fixture"'
+    _dev_delegate_sys() { return 0; }
+    dev-update-all --yes
+  '
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"Full maintenance completed with partial failures: 1 of 4 steps failed."* ]]
+
+  # PyPI blocks the dependency step too, and only the cleanup succeeds.
+  run run_trust "$fixture"'
+    _dev_pypi_check_connectivity() { return 1; }
+    _dev_delegate_sys() { return 1; }
+    dev-update-all --yes
+  '
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"Full maintenance completed with partial failures: 3 of 4 steps failed."* ]]
+  assert_no_execution
 }
 
 @test "dev hook trust: unchanged aggregate configuration executes with invocation-local approval" {

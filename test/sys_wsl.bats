@@ -471,7 +471,7 @@ write_clean_fixture() {
   expected+=$'\nmalformed\t9\tinvalid section header'
   expected+=$'\nmalformed\t10\tsetting under an invalid section header'
   expected+=$'\nsetting\t12\tgood\tempty\t'
-  expected+=$'\nmalformed\t13\tcontrol character in value'
+  expected+=$'\nmalformed\t13\tcontrol character in value\tgood\tctl'
   expected+=$'\nsetting\t14\tgood\tspaced\tvalue'
   [ "$output" = "$expected" ]
 }
@@ -535,6 +535,32 @@ write_clean_fixture() {
   jq -e '.windows.profile_path == null
     and .windows.reason == "the Windows user profile could not be resolved"
     and .windows.wslconfig.state == "unavailable"' "$HOME/json"
+}
+
+@test "sys wsl: Windows interop programs never read the caller's input" {
+  # Each program drains the input it is given, as a Windows program can.
+  local program
+  for program in cmd.exe wslvar wslpath; do
+    mv "$TEST_MOCK_BIN/$program" "$HOME/$program"
+    printf '#!%s\ncat >> "$TEST_TEMP_DIR/swallowed"\n%s\nexec "$HOME/%s" "$@"\n' \
+      "$BASH" '[[ "$*" != "/c ver" ]] || exec printf "Microsoft Windows [Version 10.0.26100.1]\r\n"' \
+      "$program" > "$TEST_MOCK_BIN/$program"
+    chmod -- 755 "$TEST_MOCK_BIN/$program"
+  done
+
+  run_wsl '
+    print -l first second | {
+      _sys_wsl_diag_windows_version || exit 81
+      _sys_wsl_diag_windows_profile || exit 82
+      command cat
+    }
+  '
+
+  [ "$status" -eq 0 ]
+  [ -e "$TEST_TEMP_DIR/cmd.calls" ]
+  [ -e "$TEST_TEMP_DIR/wslvar.calls" ]
+  [ ! -s "$TEST_TEMP_DIR/swallowed" ]
+  [ "$output" = $'10.0.26100.1\n'"$PROFILE_DIR"$'\nfirst\nsecond' ]
 }
 
 @test "sys wsl: wslvar is preferred and the drive root converts without wslpath" {
@@ -808,4 +834,54 @@ MOCK
   done
   [ "$(wc -l < "$HOME/review-generation.matrix.tsv")" -eq 6 ]
   [ "$failures" -eq 0 ]
+}
+
+@test "sys wsl: a Turkish locale reads the same settings, names and secrets" {
+  require_jq
+  use_zsh_locale tr_TR
+  write_findings_fixture
+  printf '[user]\ndefault = PRIVATE_KEY=canary47\n' >> "$WSL_ROOT/etc/wsl.conf"
+  printf '%s\n' \
+    $'Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT' \
+    $'tailscale0\t00000000\t0120A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0' \
+    > "$WSL_ROOT/proc/net/route"
+  mkdir -p "$WSL_ROOT/sys/class/net/tailscale0"
+  printf '1280\n' > "$WSL_ROOT/sys/class/net/tailscale0/mtu"
+
+  run_wsl "$TEST_ZSH_LOCALE"'
+    export WSL_DISTRO_NAME=Debian
+    sys-wsl --json >"$HOME/json" 2>"$HOME/err"
+  '
+
+  [ "$status" -eq 0 ]
+  ! grep -Fq canary47 "$HOME/json" "$HOME/err" || false
+  jq -e '.wsl_conf.settings.interop == {enabled: null, append_windows_path: true}
+    and .wsl_conf.settings.network.generate_resolv_conf == true
+    and .wsl_conf.withheld_keys == ["[user] default"]
+    and ([.wsl_conf.malformed_lines[].line] == [20, 21, 22])
+    and .windows.wslconfig.settings.wsl2.networking_mode == "mirrored"
+    and .host.enabled_service_units == ["docker.service", "ssh.service"]
+    and .network.default_interface == "tailscale0"
+    and .network.default_interface_mtu == 1280
+    and (.disk.compaction_steps[1] | contains("-eq '"'"'Debian'"'"'"))' \
+    "$HOME/json" || { jq . "$HOME/json" >&2; false; }
+}
+
+@test "sys wsl: a Turkish locale resolves a profile on drive I" {
+  require_jq
+  use_zsh_locale tr_TR
+  write_clean_fixture
+  mkdir -p "$DRIVE_ROOT/i/Users/Jane"
+  printf '[wsl2]\nmemory = 8GB\n' > "$DRIVE_ROOT/i/Users/Jane/.wslconfig"
+  export MOCK_WSLVAR_PROFILE='I:\Users\Jane' MOCK_WSLPATH_FAIL=1
+
+  run_wsl "$TEST_ZSH_LOCALE"'
+    sys-wsl --json >"$HOME/json" 2>"$HOME/err"
+  '
+
+  [ "$status" -eq 0 ]
+  jq -e --arg profile "$DRIVE_ROOT/i/Users/Jane" \
+    '.windows.profile_path == $profile and .windows.reason == null
+    and .windows.wslconfig.settings.wsl2.memory == "8GB"' \
+    "$HOME/json" || { jq .windows "$HOME/json" >&2; false; }
 }

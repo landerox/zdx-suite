@@ -618,7 +618,8 @@ zdx=unset,unset,unset,unset,0,0" ]
   for name in TERMINFO TERMINFO_DIRS TERMCAP DEV_BACKUP_DIR \
     DEV_REPORT_DIR WS_BASE_DIR EDITOR VISUAL SUDO_EDITOR GIT_SSH \
     GIT_SSH_COMMAND GIT_TEMPLATE_DIR UV_CACHE_DIR PYTHONPATH PYTHONUSERBASE \
-    VIRTUAL_ENV CONDA_PREFIX DISPLAY WAYLAND_DISPLAY CARGO_HOME RUSTUP_HOME; do
+    VIRTUAL_ENV CONDA_PREFIX DISPLAY WAYLAND_DISPLAY CARGO_HOME RUSTUP_HOME \
+    PAGER LESS TFLINT_CONFIG_FILE ZSH ZSH_CUSTOM; do
     hostile[$name]="$outside/$name"
   done
   local -a assignments=()
@@ -733,7 +734,8 @@ zsh-leaked=" ]
   # it does not read a program held in a variable, printed by a function,
   # written to a file by a heredoc, or fed on standard input; those programs
   # start with `emulate -R zsh` by review. A string after =, ==, !=, =~, or *,
-  # such as "zsh -c example", is not a launch. A test that must read startup
+  # such as "zsh -c example", is not a launch, and `emulate zsh -c` runs its
+  # program in the calling shell. A test that must read startup
   # files puts a comment that starts with `# reads startup files:` and gives
   # the reason directly above the command; it exempts only the first launch
   # of that command. In a `run env X=1 \` command, the comment goes above the
@@ -764,6 +766,7 @@ for my $file (@ARGV) {
     while ($text =~ /$launch/g) {
       my ($flags, $before, $rest) = ($1, substr($text, 0, $-[0]), substr($text, $+[0]));
       next if $before =~ /(?:[!=]=|=~|[=*])\s*["']$/;
+      next if $before =~ /(?:^|[\s;|&(`"'])emulate\s+(?:-[LR]\s+)*$/;
       if ($exempt) {
         $exempt = 0;
         next;
@@ -805,7 +808,7 @@ run @zsh@ -f -c "
   emulate -R zsh
   print compliant
 "
-run @zsh@ -fc 'emulate -R zsh; print compliant-inline'
+run @zsh@ -fc 'emulate -R zsh; print compliant-inline'; emulate @zsh@ -c 'print same-shell'
 run @zsh@ -f -c "$program"
 # reads startup files: the test checks what a sandbox .zshenv changes.
 run @zsh@ -c "
@@ -912,6 +915,31 @@ helper-status=1" ]
   [[ "$output" != [0-7]* ]]
 }
 
+@test "sandbox isolation: the account fixture keeps a quoted temporary path as data" {
+  mkdir "$TEST_TEMP_DIR/O'Neil \"x\""
+  (
+    TEST_TEMP_DIR="$TEST_TEMP_DIR/O'Neil \"x\""
+    use_test_accounts private
+    zsh -f -c '
+      emulate -R zsh
+      source "$1/functions.zsh" || exit 90
+      zmodload -F zsh/stat b:zstat || exit 91
+      _zdx_owner_only_write $EUID "$(zstat +gid -- "$1")" "$(( 8#775 ))"
+    ' _ "$TEST_SUITE_ROOT"
+    _zdx_test_python - "$TEST_SUITE_ROOT" <<'PY'
+import os
+import runpy
+import sys
+import types
+
+root = sys.argv[1]
+allowed = runpy.run_path(root + '/scripts/install_fs.py')['_zdx_install_owner_only_write']
+info = types.SimpleNamespace(st_mode=0o775, st_uid=os.geteuid(), st_gid=os.stat(root).st_gid)
+sys.exit(0 if allowed(info) else 1)
+PY
+  )
+}
+
 @test "sandbox isolation: portable content helpers replace sha256sum and truncate" {
   local file="$TEST_TEMP_DIR/content"
   printf 'abc' > "$file"
@@ -932,7 +960,7 @@ helper-status=1" ]
     "$TEST_SUITE_ROOT/test/fixtures/zsh-assertions.txt"
 
   [ "$status" -eq 1 ]
-  [ "${#lines[@]}" -eq 18 ]
+  [ "${#lines[@]}" -eq 24 ]
   [[ "${lines[0]}" == *':4: unchecked non-final Zsh assertion: [[ A == B ]]' ]]
   [[ "${lines[1]}" == *':8: unchecked non-final Zsh assertion: [[ "A" == B ]]' ]]
   [[ "${lines[2]}" == *':11: unchecked non-final Zsh assertion: [ A = B ]' ]]
@@ -951,6 +979,12 @@ helper-status=1" ]
   [[ "${lines[15]}" == *':62: unchecked non-final Zsh assertion: [[ A == B ]]' ]]
   [[ "${lines[16]}" == *':68: unchecked non-final Zsh assertion: [[ A == B ]]' ]]
   [[ "${lines[17]}" == *':74: unchecked non-final Zsh assertion: [[ A == B ]]' ]]
+  [[ "${lines[18]}" == *':82: unchecked non-final Zsh assertion: [[ A == B ]]' ]]
+  [[ "${lines[19]}" == *":83: unchecked non-final Zsh assertion: [[ A == 'B' ]]" ]]
+  [[ "${lines[20]}" == *':85: unchecked non-final Zsh assertion: [[ A == B ]]' ]]
+  [[ "${lines[21]}" == *":86: unchecked non-final Zsh assertion: grep -q \$'\\'||' file" ]]
+  [[ "${lines[22]}" == *':89: unchecked non-final Zsh assertion: grep -F -q missing file' ]]
+  [[ "${lines[23]}" == *':90: unchecked non-final Zsh assertion: command grep -e missing --quiet file' ]]
 }
 
 @test "sandbox isolation: literal Zsh programs handle every non-final assertion" {

@@ -84,7 +84,7 @@ EOF
     run run_zsh '
       cd "$DEV_PROJECT" || return 90
       _dev_run_with_timeout() {
-        [[ "$2" == cksum ]] || return 91
+        [[ "${2:t}" == cksum ]] || return 91
         return "$INTERRUPT_STATUS"
       }
       dev-update-python --yes
@@ -92,6 +92,58 @@ EOF
     [ "$status" -eq "$INTERRUPT_STATUS" ]
     [ ! -s "$UV_UPDATE_LOG" ]
   done
+}
+
+@test "dev python update: the installed cksum fingerprints the project files, not a same-named function" {
+  write_python_project
+  write_virtualenv_metadata
+  write_python_update_uv_mock
+  export REAL_CKSUM
+  REAL_CKSUM=$(command -v cksum)
+  cat > "$TEST_MOCK_BIN/cksum" <<'EOF'
+#!/usr/bin/env sh
+printf 'called\n' >> "$HOME/cksum-calls"
+exec "$REAL_CKSUM"
+EOF
+  chmod -- 755 "$TEST_MOCK_BIN/cksum"
+
+  run run_zsh '
+    cd "$DEV_PROJECT" || return 90
+    cksum() { print -r -- called >> "$HOME/function-calls"; }
+    functions[bounded_run]="${functions[_dev_run_with_timeout]}"
+    _dev_run_with_timeout() {
+      print -r -- "$2" >> "$HOME/programs"
+      bounded_run "$@"
+    }
+    dev-update-python --dry-run
+  '
+
+  [ "$status" -eq 0 ]
+  [ ! -e "$HOME/function-calls" ]
+  # One call for pyproject.toml and one for uv.lock.
+  [ "$(grep -c . "$HOME/cksum-calls")" -eq 2 ]
+  # A bare name here would let PATH choose again after the lookup.
+  [ "$(grep -Fxc "$TEST_MOCK_BIN/cksum" "$HOME/programs")" -eq 2 ]
+}
+
+@test "dev python update: a caller with FORCE_FLOAT gets the same upgrade" {
+  write_python_project
+  write_virtualenv_metadata
+  write_python_update_uv_mock
+  printf '3.14\n' > "$DEV_PROJECT/.python-version"
+
+  # The pin, the environment metadata and both project files are each read
+  # through a descriptor, whose number must not turn into a float.
+  run run_zsh '
+    cd "$DEV_PROJECT" || return 90
+    setopt force_float
+    dev-update-python --yes || return 91
+    [[ -o force_float ]]
+  '
+
+  [ "$status" -eq 0 ]
+  [ "$(cat "$UV_UPDATE_LOG")" = "python install --upgrade 3.14" ]
+  [ ! -e "$DEV_PROJECT/.venv/interpreter-invoked" ]
 }
 
 @test "dev python update: virtualenv metadata with both version fields plans the upgrade" {

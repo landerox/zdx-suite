@@ -44,7 +44,8 @@ _sys_diag_clock_seconds() {
   REPLY="$EPOCHREALTIME"
 }
 
-# stdout: elapsed milliseconds for one interactive Zsh startup.
+# stdout: elapsed milliseconds for one interactive startup of <zsh-program>.
+# Usage: _sys_diag_measure_startup_once <zsh-program>
 _sys_diag_measure_startup_once() {
   local -F started_at finished_at elapsed_ms
   local collection_rc
@@ -61,7 +62,7 @@ _sys_diag_measure_startup_once() {
   # /etc/zsh/zshrc or a user rc. That status is unrelated to whether the
   # startup completed, and treating it as a probe failure discards a perfectly
   # good measurement. Only a real timeout or spawn failure should be non-zero.
-  _sys_run_with_timeout 15 zsh -i -c 'exit 0' </dev/null >/dev/null 2>&1
+  _sys_run_with_timeout 15 "$1" -i -c 'exit 0' </dev/null >/dev/null 2>&1
   collection_rc=$?
   (( collection_rc == 0 )) || return $collection_rc
   _sys_diag_clock_seconds || return 1
@@ -96,11 +97,12 @@ _sys_diag_startup_zshrc_label() {
   return 0
 }
 
-# stdout: zprof report generated while explicitly sourcing <zshrc-file>, by
-# default the effective .zshrc. Status 3 when that file is not readable.
-# Usage: _sys_diag_profile_startup [<zshrc-file>]
+# stdout: zprof report generated while <zsh-program> explicitly sources
+# <zshrc-file>, by default the effective .zshrc. Status 3 when that file is not
+# readable.
+# Usage: _sys_diag_profile_startup <zsh-program> [<zshrc-file>]
 _sys_diag_profile_startup() {
-  local REPLY="" zshrc_file="${1:-}"
+  local REPLY="" zsh_program="${1:-}" zshrc_file="${2:-}"
   if [[ -z "$zshrc_file" ]]; then
     _sys_diag_startup_zshrc
     zshrc_file="$REPLY"
@@ -110,9 +112,12 @@ _sys_diag_profile_startup() {
   if (( ${+ZDOTDIR} )); then
     local -x ZDOTDIR="$ZDOTDIR"
   fi
-  _sys_run_with_timeout 15 env ZDX_PROFILE_ZSHRC="$zshrc_file" zsh -dfi -c '
+  # A daemon that the startup file leaves running inherits the null device, not
+  # the captured stdout, so it cannot hold the reader or add to the report.
+  ZDX_PROFILE_ZSHRC="$zshrc_file" _sys_run_bounded_probe 15 1048576 \
+    "$zsh_program" -dfi -c '
     zmodload zsh/zprof || exit 1
-    source "$ZDX_PROFILE_ZSHRC"
+    source "$ZDX_PROFILE_ZSHRC" >/dev/null
     profile_rc=$?
     (( profile_rc == 130 || profile_rc == 143 )) && exit $profile_rc
     zprof
@@ -179,7 +184,7 @@ _sys_diag_render_startup_hints() {
 sys-startup() {
   emulate -L zsh
   local MATCH MBEGIN MEND
-  local -a match=() mbegin=() mend=()
+  local -a match=() mbegin=() mend=() reply=()
   case "${1:-}" in
     -h|--help)
       (( $# == 1 )) || {
@@ -201,8 +206,15 @@ sys-startup() {
       ;;
   esac
 
+  # Resolved once: every sample and the profile run the same program.
+  local REPLY="" zsh_program="" zshrc_file="" zshrc_label=""
+  _sys_tool_program zsh || {
+    _sys_error "The startup benchmark requires zsh${reply[1]:+, not a ${reply[1]}}."
+    return 1
+  }
+  zsh_program="$REPLY"
+
   # Resolved once: the profile and the hints read the same file.
-  local REPLY="" zshrc_file="" zshrc_label=""
   _sys_diag_startup_zshrc
   zshrc_file="$REPLY"
   _sys_diag_startup_zshrc_label "$zshrc_file"
@@ -217,7 +229,7 @@ sys-startup() {
   _sys_info "Measuring startup time ($run_count runs)..."
 
   for (( run_index = 1; run_index <= run_count; run_index++ )); do
-    measurement=$(_sys_diag_measure_startup_once)
+    measurement=$(_sys_diag_measure_startup_once "$zsh_program")
     collection_rc=$?
     # An interruption ends the run: every later sample and the profile pass
     # would execute the startup files again after the cancellation.
@@ -262,7 +274,7 @@ sys-startup() {
   _sys_blank
   _sys_info "Profiling $zshrc_label with zprof..."
   local profile_output
-  profile_output=$(_sys_diag_profile_startup "$zshrc_file")
+  profile_output=$(_sys_diag_profile_startup "$zsh_program" "$zshrc_file")
   local profile_rc=$?
   if (( profile_rc == 130 || profile_rc == 143 )); then
     _sys_error "Startup profile interrupted (status $profile_rc)."

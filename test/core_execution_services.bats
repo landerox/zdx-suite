@@ -40,11 +40,11 @@ _exec_bounded() {
 # Hides timeout and gtimeout from the service's backend check, as on a stock
 # macOS host; every other command runs unchanged.
 _exec_hide_timeout() {
-  command() {
-    if [[ "$1" == -v && ( "$2" == timeout || "$2" == gtimeout ) ]]; then
+  whence() {
+    if [[ "$1" == -p && "${@[-1]}" == (timeout|gtimeout) ]]; then
       return 1
     fi
-    builtin command "$@"
+    builtin whence "$@"
   }
 }
 
@@ -521,6 +521,21 @@ MOCK
   [ -z "$(ls -A "$TMPDIR")" ]
 }
 
+@test "execution services: a probe returns the status of a program that a signal key ended" {
+  core_probe_program exit-with <<'MOCK'
+exit "$1"
+MOCK
+  run run_core_probe_zsh '
+    local code=""
+    for code in 0 7 130 131 143; do
+      _zdx_probe_tool 5 "$CORE_PROBE_BIN/exit-with" "$code"
+      print -r -- "$code=$?"
+    done
+  '
+  [ "$status" -eq 0 ]
+  [ "$output" = $'0=0\n7=7\n130=130\n131=131\n143=143' ]
+}
+
 @test "execution services: a probe never runs a function named like its program" {
   run run_zsh '
     local true_path=""
@@ -608,6 +623,24 @@ SH
   grep -Fq -- '--with-nth={1} --filter=probe' "$EXEC_FZF_PROBES"
 }
 
+@test "execution services: each fzf executable is checked once while PATH alternates between two" {
+  mkdir "$HOME/second"
+  cp "$TEST_MOCK_BIN/fzf" "$HOME/second/"
+  export MOCK_FZF_MODE=response MOCK_FZF_RESPONSE=probe
+  run run_zsh '
+    export ZDX_FZF_TEMPLATES=auto ZDX_FZF_START_ROW=auto
+    local original="$PATH" directory="" REPLY=""
+    for directory in "$TEST_MOCK_BIN" "$HOME/second" "$TEST_MOCK_BIN" "$HOME/second"; do
+      PATH="$directory:$original"
+      _zdx_fzf_nth_template_option --with-nth=1 || exit 31
+      _zdx_fzf_start_row_option "── One ──|:|First." "  Run Task|task|Runs it." || exit 32
+    done
+  '
+  [ "$status" -eq 0 ]
+  # Two capabilities for each of the two executables.
+  [ "$(grep -c -- '--filter=probe' "$MOCK_FZF_ARGS_FILE")" -eq 4 ]
+}
+
 @test "execution services: the field-template answer survives write-limited pickers" {
   export EXEC_FZF_PROBES="$TEST_TEMP_DIR/fzf-probes"
   export EXEC_FZF_ARGS="$TEST_TEMP_DIR/fzf-args"
@@ -635,4 +668,111 @@ SH
   [ "$output" = $'first=130\nsecond=130' ]
   [ "$(wc -l < "$EXEC_FZF_PROBES")" -eq 1 ]
   [ "$(grep -Fxc -- '--with-nth={1}' "$EXEC_FZF_ARGS")" -eq 2 ]
+}
+
+# --- Zsh without sysopen's nonblock option ------------------------------------
+
+# Zsh before 5.9 rejects the option and leaves the file closed.
+_exec_zsh_without_nonblock='
+    ZSH_VERSION=5.8.1
+    zmodload -F zsh/system b:sysopen || return 90
+    sysopen() {
+      if [[ "$*" == *nonblock* ]]; then
+        print -u2 -r -- "sysopen: unsupported option: nonblock"
+        return 1
+      fi
+      builtin sysopen "$@"
+    }
+    source "$ZSH_CUSTOM/functions.zsh" || return 91
+    source "$ZSH_CUSTOM/functions/sys-common.zsh" || return 92
+    source "$ZSH_CUSTOM/functions/dev-menu.zsh" || return 93
+'
+
+@test "core execution services: file reads and the watchdog work on a Zsh without nonblock" {
+  mkdir -p "$HOME/project"
+  printf '3.14\n' > "$HOME/project/.python-version"
+  chmod -- 600 "$HOME/project/.python-version"
+  # The run starts without the core, so this version is the first to load it.
+  run zsh -f -c '
+    emulate -R zsh
+    ZSH_CUSTOM="$1"
+    source "$EXEC_HELPERS" || exit 94
+    '"$_exec_zsh_without_nonblock"'
+    print -r -- "$_ZDX_OPEN_OPTIONS $_SYS_OPEN_OPTIONS $_DEV_OPEN_OPTIONS"
+    cd "$HOME/project" || exit 95
+    _dev_read_python_pin && print -r -- "pin=$REPLY"
+    _dev_file_checksum "$HOME/project/.python-version" pin private
+    print -r -- "checksum=$?"
+    _exec_hide_timeout
+    slow() { "$EXEC_REAL_SLEEP" 30; }
+    _zdx_run_with_timeout 1 slow 2>/dev/null
+    print -r -- "core watchdog=$?"
+    unfunction _zdx_run_with_timeout
+    _sys_run_with_timeout 1 slow 2>/dev/null
+    print -r -- "system watchdog=$?"
+  ' _ "$TEST_SUITE_ROOT"
+  [ "$status" -eq 0 ]
+  [ "$output" = "nofollow,cloexec nofollow,cloexec nofollow,cloexec"$'\n'"pin=3.14"$'\n'"checksum=0"$'\n'"core watchdog=124"$'\n'"system watchdog=124" ]
+}
+
+@test "core execution services: a FIFO never blocks a read on a Zsh without nonblock" {
+  mkfifo "$HOME/pipe"
+  run zsh -f -c '
+    emulate -R zsh
+    ZSH_CUSTOM="$1"
+    source "$EXEC_HELPERS" || exit 94
+    '"$_exec_zsh_without_nonblock"'
+    zmodload -F zsh/stat b:zstat || exit 95
+    print -r -- "tflint $(_exec_bounded _dev_tflint_config_snapshot "$HOME/pipe")"
+    print -r -- "appledouble $(_exec_bounded _dev_clean_appledouble "$HOME/pipe")"
+    print -r -- "pin $(_exec_bounded _dev_read_python_pin "$HOME/pipe")"
+  ' _ "$TEST_SUITE_ROOT"
+  [ "$status" -eq 0 ]
+  [ "$output" = $'tflint rc=1\nappledouble rc=1\npin rc=1' ]
+}
+
+@test "core execution services: a FIFO in place of the captured log never blocks its replay" {
+  run zsh -f -c '
+    emulate -R zsh
+    ZSH_CUSTOM="$1"
+    source "$EXEC_HELPERS" || exit 94
+    '"$_exec_zsh_without_nonblock"'
+    replaced() {
+      command mv -- "$_zdx_cap_log" "$_zdx_cap_log.old" && mkfifo "$_zdx_cap_log"
+      return 7
+    }
+    print -r -- "replay $(_exec_bounded _zdx_run_captured_here demo 4096 5 replaced)"
+  ' _ "$TEST_SUITE_ROOT"
+  [ "$status" -eq 0 ]
+  [ "$output" = "replay rc=7" ]
+}
+
+@test "core execution services: every picker capture reads its result without waiting on this Zsh" {
+  run run_zsh '
+    zmodload -F zsh/system b:sysopen || exit 90
+    local expected=nofollow,cloexec copy=""
+    [[ "$ZSH_VERSION" != (5.<9->*|<6->.*) ]] || expected+=",nonblock"
+    sysopen() { print -r -- "$1 $3" >> "$HOME/$copy.opens"; builtin sysopen "$@"; }
+    _exec_error() { print -ru2 -- "$*"; }
+    _exec_picker() { print -r -- chosen; }
+    _exec_root() { REPLY="$TMPDIR"; }
+    for copy in _zdx_picker_capture _zdx_menu_picker_capture _sys_picker_capture _dev_picker_capture; do
+      "$copy" --tag exec --noun Exec --error _exec_error --picker _exec_picker \
+        --temp-root _exec_root -- || exit 91
+      [[ "$REPLY" == chosen ]] || exit 92
+      # The picker inherits the write end, which has to keep blocking mode.
+      [[ "$(<"$HOME/$copy.opens")" == "-w nofollow,cloexec"$'"'"'\n'"'"'"-r $expected" ]] \
+        || { print -r -- "$copy: $(<"$HOME/$copy.opens")"; exit 93; }
+    done
+  '
+  [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; false; }
+}
+
+@test "core execution services: only the version check names nonblock" {
+  local source_file line
+  cd "$TEST_SUITE_ROOT" || return 1
+  while IFS=: read -r source_file line; do
+    [[ "$line" == *'5.<9->*|<6->.*) ]] || '*'+=,nonblock' || "$line" == '#'* || "$line" == '  # '* ]] \
+      || { printf 'literal option in %s: %s\n' "$source_file" "$line"; return 1; }
+  done < <(grep -r nonblock functions.zsh functions scripts agent-tools zdx-suite.plugin.zsh)
 }

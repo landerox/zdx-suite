@@ -20,8 +20,8 @@ teardown() {
 
 copy_primitive_sources() {
   mkdir -p "$1"
-  cp -R "$TEST_SUITE_ROOT/functions" "$TEST_SUITE_ROOT/functions.zsh" \
-    "$TEST_SUITE_ROOT/scripts" "$1/"
+  cp -R "$TEST_SUITE_ROOT/agent-tools" "$TEST_SUITE_ROOT/functions" \
+    "$TEST_SUITE_ROOT/functions.zsh" "$TEST_SUITE_ROOT/scripts" "$1/"
 }
 
 @test "primitive sync: a drifted copy is reported and rewritten" {
@@ -59,6 +59,28 @@ copy_primitive_sources() {
     [[ "$output" == *"$target has no complete confirm-prompt block"* ]]
     [[ "$output" != *"updated "* ]]
     diff -r "$TEST_TEMP_DIR/before-${target##*/}" "$copy"
+    mv "$TEST_TEMP_DIR/saved" "$copy/$target"
+  done
+}
+
+@test "primitive sync: both modes reject a block without its function before changing any file" {
+  local copy="$TEST_TEMP_DIR/repo" case_name target name mode
+  copy_primitive_sources "$copy"
+  perl -pi -e 's/^# >>> zdx-primitive picker-capture$/$&\n# drift/' \
+    "$copy/functions/sys-common.zsh"
+  for case_name in functions/dev-common.zsh:_dev_confirm_prompt functions.zsh:_zdx_confirm_prompt; do
+    target="${case_name%%:*}" name="${case_name#*:}"
+    cp "$copy/$target" "$TEST_TEMP_DIR/saved"
+    NAME="$name" perl -pi -e 's/^\Q$ENV{NAME}\E\(\) \{$/_local_prompt() {/' "$copy/$target"
+    ! cmp -s "$TEST_TEMP_DIR/saved" "$copy/$target" || false
+    rm -rf "$TEST_TEMP_DIR/before"
+    cp -R "$copy" "$TEST_TEMP_DIR/before"
+    for mode in --check ''; do
+      run -1 zsh -f "$copy/scripts/sync-primitives.zsh" ${mode:+"$mode"}
+      [[ "$output" == *"$target has no $name definition in its confirm-prompt block"* ]]
+      [[ "$output" != *"updated "* ]]
+      diff -r "$TEST_TEMP_DIR/before" "$copy"
+    done
     mv "$TEST_TEMP_DIR/saved" "$copy/$target"
   done
 }
@@ -317,6 +339,28 @@ MOCK
   ' _ "$TEST_SUITE_ROOT"
   [ "$status" -eq 0 ]
   [ "$output" = $'line-y=0\nline-yes=1\nline-eof=2\nkey-Y=0\nno-terminal=2\npicker-yes=0\npicker-no=1\npicker-forged=3\npicker-cancel=1\npicker-failed=3\nusage=3' ]
+}
+
+@test "primitive sync: a confirmation offers the picker of an fzf installed after Zsh listed its commands" {
+  mkdir "$HOME/programs"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$HOME/programs/later"
+  chmod +x "$HOME/programs/later"
+  run zsh -f -c '
+    emulate -R zsh
+    source "$1/functions.zsh" 2>/dev/null || exit 90
+    zmodload -F zsh/files b:zf_mv || exit 91
+    _fixture_error() { print -u2 -r -- "error: $1"; }
+    _fixture_terminal() { return 0; }
+    _fixture_capture() { print -r -- picker; REPLY=Yes; }
+    path=("$HOME/programs")
+    (( ! ${+commands[fzf]} )) || exit 92
+    zf_mv "$HOME/programs/later" "$HOME/programs/fzf" || exit 93
+    _zdx_confirm_prompt --style picker --error _fixture_error \
+      --available _fixture_terminal --capture _fixture_capture -- "Go?" </dev/null
+    print -r -- "status=$?"
+  ' _ "$TEST_SUITE_ROOT"
+  [ "$status" -eq 0 ]
+  [ "$output" = $'picker\nstatus=0' ]
 }
 
 @test "core match state: picker:_zdx_picker_capture preserves seeded caller state" {

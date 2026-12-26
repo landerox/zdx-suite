@@ -260,6 +260,76 @@ teardown() {
   done
 }
 
+# --- Capability snapshot ------------------------------------------------------
+
+@test "sys resources: a command takes one capability snapshot after validating its target" {
+  write_sudo_recorders
+  local invocation route
+  for invocation in \
+    'sys-ports' 'sys-ports --list' \
+    'sys-ports --kill-port 3000 --protocol tcp --yes' \
+    'sys-processes' 'sys-processes --list' \
+    'sys-processes --terminate 4242 --yes' \
+    'sys-services' 'sys-services --list' 'sys-services --show demo.service' \
+    'sys-services --restart demo.service --yes'; do
+    for route in direct nested; do
+      export BROWSER_INVOCATION="$invocation" BROWSER_ROUTE="$route"
+      : > "$PROBE_LOG"
+      run run_zsh '
+        source "$HOME/browser-context.zsh" || exit 90
+        local -a prefix=()
+        [[ "$BROWSER_ROUTE" == direct ]] || prefix=(sys-menu)
+        "${prefix[@]}" ${=BROWSER_INVOCATION} >/dev/null 2>"$HOME/snapshot.stderr"
+      '
+      [ "$status" -eq 0 ]
+      [ "$(grep -c '^capability-refresh$' "$PROBE_LOG")" -eq 1 ] || {
+        printf '%s %s:\n%s\n' "$route" "$invocation" "$(cat "$PROBE_LOG")" >&2
+        false
+      }
+    done
+  done
+
+  # The action of a selected row reuses the snapshot of its browser. A signal
+  # or a state change stops here, for want of a terminal to confirm it.
+  printf '#!%s\nIFS= read -r row\ncat > /dev/null\nprintf "%%s\\n" "$SELECTED_KEY" "$row"\n' \
+    "$BASH" > "$TEST_MOCK_BIN/fzf"
+  local selection
+  for selection in 'sys-ports 0' 'sys-ports 1 ctrl-t' 'sys-processes 0' \
+    'sys-processes 1 ctrl-t' 'sys-services 0' 'sys-services 1 ctrl-s'; do
+    for route in direct nested; do
+      # shellcheck disable=SC2086 # Each case is split into its fields.
+      set -- $selection
+      export BROWSER_INVOCATION="$1" BROWSER_ROUTE="$route" SELECTED_KEY="${3:-}"
+      : > "$PROBE_LOG"
+      run run_zsh '
+        source "$HOME/browser-context.zsh" || exit 90
+        local -a prefix=()
+        [[ "$BROWSER_ROUTE" == direct ]] || prefix=(sys-menu)
+        "${prefix[@]}" "$BROWSER_INVOCATION"
+      '
+      [ "$status" -eq "$2" ]
+      [ "$2" -eq 0 ] || [[ "$output" == *"requires --yes."* ]] || return 1
+      [ "$(grep -c '^capability-refresh$' "$PROBE_LOG")" -eq 1 ] || {
+        printf '%s %s:\n%s\n' "$route" "$selection" "$(cat "$PROBE_LOG")" >&2
+        false
+      }
+    done
+  done
+
+  for invocation in 'sys-ports --kill-port 0 --yes' \
+    'sys-ports --kill port:65536 --yes' 'sys-processes --terminate node --yes' \
+    'sys-services --show -x' 'sys-services --restart a/b --yes'; do
+    export BROWSER_INVOCATION="$invocation"
+    : > "$PROBE_LOG"
+    run run_zsh '
+      source "$HOME/browser-context.zsh" || exit 90
+      sys-menu ${=BROWSER_INVOCATION}
+    '
+    [ "$status" -eq 2 ]
+    [ ! -s "$PROBE_LOG" ]
+  done
+}
+
 # --- Browser name in diagnostics ----------------------------------------------
 
 @test "sys-ports: both picker failures name the listener browser" {
@@ -553,6 +623,49 @@ ZSH
   [ ! -e "$SUDO_FUNCTION_LOG" ]
 }
 
+@test "sys-services: a manager function in the calling shell never supplies state or runs an action" {
+  write_sudo_recorders
+  cat > "$HOME/manager-functions.zsh" <<'ZSH'
+systemctl() {
+  print -r -- "systemctl ${(j: :)@}" >> "$HOME/manager-function.log"
+  case "$1" in
+    list-units) print -r -- 'wrapper.service loaded active running Wrapper' ;;
+    show) print -l LoadState=loaded ActiveState=active SubState=running UnitFileState=enabled ;;
+  esac
+}
+launchctl() {
+  print -r -- "launchctl ${(j: :)@}" >> "$HOME/manager-function.log"
+  [[ "$1" != list ]] || print -r -- $'777\t0\tcom.example.wrapper'
+}
+ZSH
+
+  run run_zsh '
+    source "$HOME/browser-context.zsh" || exit 90
+    source "$HOME/manager-functions.zsh" || exit 91
+    sys-services --list && sys-services --restart demo.service --yes
+  '
+  [ "$status" -eq 0 ]
+  [[ "$output" == *$'service\tsystemd\tdemo.service\tactive'* ]]
+  [[ "$output" != *wrapper.service* ]]
+  [ "$(cat "$SUDO_PROGRAM_LOG")" = \
+    $'-v\n-n systemctl restart -- demo.service' ]
+
+  # The external launchctl finds no domain for the job, so nothing is stopped.
+  export BROWSER_SERVICE_MANAGER=launchd
+  : > "$PROBE_LOG"
+  run run_zsh '
+    source "$HOME/browser-context.zsh" || exit 90
+    source "$HOME/manager-functions.zsh" || exit 91
+    sys-services --stop com.example.wrapper --yes
+  '
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"No launchd domain of UID $EUID holds com.example.wrapper."* ]]
+  grep -Fxq "launchctl print gui/$EUID/com.example.wrapper" "$PROBE_LOG"
+  run grep -E '^launchctl (kill|kickstart)' "$PROBE_LOG"
+  [ "$status" -eq 1 ]
+  [ ! -e "$HOME/manager-function.log" ]
+}
+
 @test "sys browsers: interrupted privilege and execution preserve status without a success result" {
   (( EUID != 0 )) || skip "direct root does not request sudo"
   write_sudo_recorders
@@ -583,7 +696,9 @@ ZSH
         [ ! -e "$SUDO_FUNCTION_LOG" ]
         [ ! -s "$SIGNAL_LOG" ]
         expected="-n kill -s TERM 4242"
-        if [[ "$action" == services ]]; then expected="-n systemctl restart -- demo.service"; fi
+        if [[ "$action" == services ]]; then
+          expected="-n systemctl restart -- demo.service"
+        fi
         [[ "$output" == *"Privileged operation: sudo $expected"* ]]
         [[ "$output" != *"failed"* && "$output" != *"sent to PID"* && "$output" != *"completed"* ]]
         if [[ "$stage" == authenticate ]]; then
@@ -657,7 +772,7 @@ ZSH
   run run_zsh '
     export ZDOTDIR="$HOME/zdot"
     # One real sample records which file an interactive startup reads.
-    _sys_diag_measure_startup_once >/dev/null || exit 80
+    _sys_diag_measure_startup_once "$(whence -p zsh)" >/dev/null || exit 80
     _sys_diag_measure_startup_once() { print -r -- 125; }
     sys-startup >"$HOME/startup.stdout" 2>"$HOME/startup.stderr"
   '
@@ -825,6 +940,36 @@ ZSH
   [ "$status" -eq 1 ]
 }
 
+@test "sys-startup: only a usable zsh program is run, the same one for every startup" {
+  write_startup_files
+  mkdir "$HOME/startup-bin"
+  printf '#!%s\nprintf "%%s\\n" "$1" >> "$HOME/startup-children.log"\n' "$BASH" \
+    > "$HOME/startup-bin/zsh"
+
+  # A program that any user can write runs neither a sample nor the profile.
+  chmod -- 777 "$HOME/startup-bin/zsh"
+  run run_zsh '
+    path=("$HOME/startup-bin" $path)
+    sys-startup >"$HOME/startup.stdout" 2>"$HOME/startup.stderr"
+  '
+  [ "$status" -eq 1 ]
+  [ ! -s "$HOME/startup.stdout" ]
+  [ ! -e "$HOME/startup-children.log" ]
+  grep -Fq 'requires zsh, not a world-writable executable.' "$HOME/startup.stderr"
+
+  # A function with its name is not the program.
+  chmod -- 755 "$HOME/startup-bin/zsh"
+  run run_zsh '
+    path=("$HOME/startup-bin" $path)
+    zsh() { print -r -- function >> "$HOME/startup-children.log"; }
+    sys-startup >"$HOME/startup.stdout" 2>"$HOME/startup.stderr"
+  '
+  [ "$status" -eq 0 ]
+  [ "$(grep -c '^-i$' "$HOME/startup-children.log")" -eq 10 ]
+  [ "$(grep -c '^-dfi$' "$HOME/startup-children.log")" -eq 1 ]
+  [ "$(wc -l < "$HOME/startup-children.log")" -eq 11 ]
+}
+
 # --- Interrupted benchmark ----------------------------------------------------
 
 @test "sys-startup: an interrupted sample stops the benchmark with its status" {
@@ -905,4 +1050,49 @@ MOCK
   grep -Fq 'Startup measurement 2 failed (status 124)' "$HOME/startup.stderr"
   grep -Fq '9/10' "$HOME/startup.stderr"
   [ "$(tail -n 2 "$HOME/startup.calls")" = $'profile\nhints' ]
+}
+
+@test "sys resources: a picker program that any user can write counts as missing" {
+  # Every entry point that opens a picker, and the message it must show.
+  local spec command_line message
+  printf '#!%s\nprintf "fzf ran\\n" >> "$PROBE_LOG"\nexit 130\n' "$BASH" \
+    > "$TEST_MOCK_BIN/fzf"
+  chmod -- 777 "$TEST_MOCK_BIN/fzf"
+  for spec in \
+    'sys-menu|fzf is required for the interactive System menu.' \
+    'sys-ports|fzf is required for the interactive listener browser.' \
+    'sys-processes|fzf is required for the interactive process browser.' \
+    'sys-services|fzf is required for the interactive service browser.' \
+    "sys-telemetry --browse|fzf not found. Use 'sys-telemetry --dashboard' instead." \
+    'sys-telemetry|fzf not found. Use a direct sys-telemetry flag instead.'; do
+    command_line="${spec%%|*}"
+    message="${spec#*|}"
+    export BROWSER_COMMAND_LINE="$command_line"
+    run run_zsh '
+      source "$HOME/browser-context.zsh" || exit 90
+      "${(@z)BROWSER_COMMAND_LINE}"
+    '
+    [ "$status" -eq 1 ] || { printf '%s: status %s\n%s\n' "$command_line" "$status" "$output"; return 1; }
+    [[ "$output" == *"$message"* ]] || { printf '%s\n%s\n' "$command_line" "$output"; return 1; }
+  done
+  ! grep -q 'fzf ran' "$PROBE_LOG" || return 1
+}
+
+@test "sys resources: a confirmation asks for a line when any user can write the picker program" {
+  printf '#!%s\nexit 130\n' "$BASH" > "$TEST_MOCK_BIN/fzf"
+  local mode
+  for mode in 700 777; do
+    chmod -- "$mode" "$TEST_MOCK_BIN/fzf"
+    run run_zsh '
+      source "$HOME/browser-context.zsh" || exit 90
+      _zdx_confirm_prompt() { print -r -- "$1 $2"; }
+      _sys_confirm_ask "Proceed?"
+    '
+    [ "$status" -eq 0 ]
+    if [ "$mode" = 700 ]; then
+      [ "$output" = '--style picker' ]
+    else
+      [ "$output" = '--style line' ]
+    fi
+  done
 }

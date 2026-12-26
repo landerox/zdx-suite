@@ -184,7 +184,7 @@ case "$*" in
     ;;
   '-n kill -s TERM 4242'|'-n kill -s KILL 4242'|\
   '-n systemctl start -- demo.service'|'-n systemctl stop -- demo.service'|\
-  '-n systemctl restart -- demo.service') ;;
+  '-n systemctl restart -- demo.service'|'-n systemctl disable -- demo.service') ;;
   *) exit 98 ;;
 esac
 # Deliberately record only; never execute a real signal or service operation.
@@ -231,6 +231,7 @@ run_resources_zsh() {
       wsl_interop unavailable
     )
     _SYS_CAPABILITIES_READY=1
+    _sys_capabilities_refresh() { return 0; }
     kill() {
       print -r -- \"\$*\" >> \"\$RESOURCE_LOG\"
       return \${MOCK_KILL_FAIL:-0}
@@ -318,7 +319,7 @@ run_resources_zsh() {
   [ "$status" -eq 0 ]
   [[ "$output" == *$'process\t4343\t'"$MOCK_PROCESS_UID"$'\t0.5\t0.1\tworker'* ]]
   [ "$(cat "$RESOURCE_LOG")" = \
-    "ps -axro pid=,uid=,%cpu=,%mem=,comm= " ]
+    "ps -ww -axro pid=,uid=,%cpu=,%mem=,comm= " ]
 }
 
 @test "sys-processes: protected PIDs never reach kill" {
@@ -407,6 +408,39 @@ run_resources_zsh() {
   [ "$status" -eq 0 ]
   [[ "$output" == *$'port\ttcp\t3000\t127.0.0.1\t4242\tnode'* ]]
   [[ "$output" == *$'port\tudp\t5353\t127.0.0.1\t4343\tmdns'* ]]
+}
+
+@test "sys-ports: an lsof listing of 1 MiB is read in full and without delay" {
+  # Records of 38 bytes; a longer last command name completes the size.
+  LC_ALL=C awk 'BEGIN {
+    size = 1048576; record = 38; count = int(size / record)
+    for (i = 1; i <= count; i++) {
+      name = "node"
+      if (i == count) for (j = size - count * record; j > 0; j--) name = name "x"
+      printf "p%05d\nc%s\nf3\nPTCP\nn127.0.0.1:%05d\n", 10000 + i, name, 10000 + i
+    }
+  }' > "$HOME/listing"
+  [ "$(file_size "$HOME/listing")" -eq 1048576 ]
+  cat > "$TEST_MOCK_BIN/lsof" <<'EOF'
+#!/usr/bin/env bash
+[[ " $* " == *" -iTCP "* ]] || exit 1
+exec cat "$HOME/listing"
+EOF
+  run run_resources_zsh '
+    local -F started=$SECONDS
+    _sys_ports_lsof_output > "$HOME/records" || return 91
+    (( SECONDS - started < 30 )) || return 92
+    # An empty line separates the TCP records from the empty UDP listing.
+    print -r -- "$(<"$HOME/records")" > "$HOME/read"
+  ' lsof
+  [ "$status" -eq 0 ]
+  cmp "$HOME/listing" "$HOME/read"
+
+  printf 'x' >> "$HOME/listing"
+  run run_resources_zsh '_sys_ports_lsof_output > "$HOME/records"' lsof
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"lsof failed while listing TCP sockets"* ]]
+  [ ! -s "$HOME/records" ]
 }
 
 @test "sys-ports: a bare numeric kill target is rejected without a port prefix" {
@@ -616,6 +650,55 @@ MOCK
   [[ "$output" == *"PID is not visible"* ]]
 }
 
+@test "sys-ports: no signal follows an inventory with another owner or a moved listener" {
+  cat <<'MOCK' > "$TEST_MOCK_BIN/ss"
+#!/usr/bin/env bash
+count=0
+[[ -f "$LSOF_COUNT_FILE" ]] && count=$(<"$LSOF_COUNT_FILE")
+count=$((count + 1))
+printf '%s\n' "$count" > "$LSOF_COUNT_FILE"
+address=127.0.0.1 change=""
+(( count < MOCK_CHANGE_SCAN )) || change="$MOCK_CHANGE"
+[[ "$change" != moved ]] || address=192.0.2.10
+printf 'tcp LISTEN 0 511 %s:3000 0.0.0.0:* users:(("node",pid=4242,fd=3))\n' \
+  "$address"
+case "$change" in
+  visible) printf '%s\n' 'tcp LISTEN 0 511 [::1]:3000 [::]:* users:(("other",pid=4343,fd=4))' ;;
+  hidden) printf '%s\n' 'tcp LISTEN 0 511 [::1]:3000 [::]:*' ;;
+esac
+MOCK
+  chmod +x "$TEST_MOCK_BIN/ss"
+
+  # Each change appears at every scan in turn, so the case holds for the last
+  # scan however many the command makes. Discovery is only the first one.
+  local change scan
+  for change in visible hidden moved; do
+    for scan in 2 3 4 5; do
+      export MOCK_CHANGE="$change" MOCK_CHANGE_SCAN="$scan"
+      : > "$RESOURCE_LOG"
+      rm -f "$LSOF_COUNT_FILE"
+      run run_resources_zsh \
+        "sys-ports --kill-port 3000 --protocol tcp --yes" ss
+      if (( $(cat "$LSOF_COUNT_FILE") < scan )); then
+        [ "$scan" -gt 2 ]
+        continue
+      fi
+      [ "$status" -eq 1 ]
+      [ ! -s "$RESOURCE_LOG" ]
+      [[ "$output" == *"no signal was sent"* ]]
+    done
+  done
+}
+
+@test "sys-services: help states the identifier that each backend expects" {
+  run run_resources_zsh 'sys-services --show demo'
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"Invalid systemd service identifier: demo"* ]]
+  run run_resources_zsh 'sys-services --help'
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"<SERVICE> is the exact ID from --list"*".service"*"launchd label"* ]]
+}
+
 @test "sys-services: systemd identifiers accept systemd escape sequences" {
   run run_resources_zsh '
     _sys_services_validate_id systemd \
@@ -636,15 +719,37 @@ MOCK
   [ "$status" -eq 0 ]
   [ "$output" = "ss" ]
 
+  # Neither a refused executable nor a shell function counts as ss.
+  chmod -- 777 "$TEST_MOCK_BIN/ss"
+  run run_zsh '_sys_linux_ports_backend'
+  [ "$status" -eq 0 ]
+  [ "$output" = "lsof" ]
+
+  rm "$TEST_MOCK_BIN/ss"
   run run_zsh '
-    command() {
-      [[ "$1" == -v && "$2" == ss ]] && return 1
-      builtin command "$@"
-    }
+    ss() { :; }
+    PATH="$TEST_MOCK_BIN"
     _sys_linux_ports_backend
   '
   [ "$status" -eq 0 ]
   [ "$output" = "lsof" ]
+}
+
+@test "sys resources: a refused backend executable is named and never supplies records" {
+  local case_fields command_name tool ports_backend service_backend
+  for case_fields in 'sys-ports ss ss systemd' 'sys-ports lsof lsof systemd' \
+    'sys-processes ps ss systemd' 'sys-services systemctl ss systemd' \
+    'sys-services launchctl ss launchd'; do
+    read -r command_name tool ports_backend service_backend <<< "$case_fields"
+    chmod -- 777 "$TEST_MOCK_BIN/$tool"
+    run run_resources_zsh \
+      "$command_name --list 2>'$TEST_TEMP_DIR/refused.stderr'" \
+      "$ports_backend" "$service_backend"
+    [ "$status" -eq 1 ]
+    [ -z "$output" ]
+    grep -Fq "requires $tool, not a world-writable executable." \
+      "$TEST_TEMP_DIR/refused.stderr"
+  done
 }
 
 # One native ps batch binds the private browser record's start value. All PIDs
@@ -687,6 +792,66 @@ MOCK
   chmod -- 700 "$TEST_MOCK_BIN/ps"
 }
 
+# A ps that cuts each line at the output width unless -ww is given, as procps
+# does with COLUMNS set and BSD ps does at the terminal width or at 79 columns.
+write_width_limited_ps() {
+  cat > "$TEST_MOCK_BIN/ps" <<'MOCK'
+#!/usr/bin/env bash
+args=" $* "
+width=${COLUMNS:-${MOCK_PS_WIDTH:-0}}
+[[ "$args" != *ww* ]] || width=0
+emit() {
+  if (( width > 0 )); then
+    printf '%s\n' "${1:0:width}"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+case "$args" in
+  *lstart=*comm=*)
+    emit "4242 $MOCK_PROCESS_UID 1.5 0.2 Fri Jul 24 12:00:00 2026 $WIDE_COMMAND" ;;
+  *' -eo '*|*' -axro '*) emit "4242 $MOCK_PROCESS_UID 1.5 0.2 $WIDE_COMMAND" ;;
+  *' -o uid='*) emit "$MOCK_PROCESS_UID" ;;
+  *' -o lstart='*) emit 'Fri Jul 24 12:00:00 2026' ;;
+  *' -o comm='*) emit "$WIDE_COMMAND" ;;
+  *) exit 97 ;;
+esac
+MOCK
+  chmod -- 700 "$TEST_MOCK_BIN/ps"
+  export WIDE_COMMAND='/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)'
+}
+
+@test "sys-processes: the list keeps a command name wider than the output" {
+  write_width_limited_ps
+  run run_resources_zsh "export COLUMNS=60; sys-processes --list"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *$'\t'"$WIDE_COMMAND"* ]]
+
+  export MOCK_PS_WIDTH=79
+  run run_resources_zsh "sys-processes --list" lsof systemd bsd-ps
+  [ "$status" -eq 0 ]
+  [[ "$output" == *$'\t'"$WIDE_COMMAND"* ]]
+}
+
+@test "sys-processes: the browser accepts a command wider than 79 columns" {
+  write_width_limited_ps
+  export MOCK_PS_WIDTH=79
+  run run_resources_zsh '
+    _sys_fzf_capture() {
+      local selected=""
+      IFS= read -r selected || return 90
+      REPLY=$'"'"'ctrl-t\n'"'"'"$selected"
+    }
+    sys-processes
+  ' lsof systemd bsd-ps
+  # Without a terminal the signal stops at the confirmation requirement, which
+  # comes after the selected row matched the live process.
+  [ "$status" -eq 1 ]
+  [[ "$output" != *"selected process changed"* ]]
+  [[ "$output" == *"requires --yes"* ]]
+  [ ! -s "$RESOURCE_LOG" ]
+}
+
 @test "sys privilege transactions: browser identity changes fail before confirmation" {
   write_selected_process_ps
   local replacement
@@ -712,6 +877,23 @@ MOCK
     run grep -F 'fingerprint:before' "$PROCESS_BATCH_LOG"
     [ "$status" -eq 1 ]
   done
+}
+
+@test "sys-processes: details describe the selected process, never a later occupant of its PID" {
+  write_selected_process_ps
+  export MOCK_PICK_REPLACE=command
+  run run_resources_zsh '
+    functions[_test_matches]="${functions[_sys_processes_fingerprint_matches]}"
+    _sys_processes_fingerprint_matches() {
+      _test_matches "$@" || return $?
+      : > "$PICKER_MARKER"
+    }
+    sys-processes
+  '
+  [ "$status" -eq 0 ]
+  [ -e "$PICKER_MARKER" ]
+  [[ "$output" == *"PID:"*4242*"Started:"*"12:00:00 2026"*"Command:"*node* ]]
+  [[ "$output" != *other* ]]
 }
 
 @test "sys privilege transactions: a frozen process record cannot be replaced by a fresh occupant" {
@@ -805,4 +987,27 @@ MOCK
   [ -e "$PICKER_MARKER" ]
   [ "$(cat "$RESOURCE_LOG")" = 'sudo -v' ]
   [[ "$output" == *"identity changed"*"no signal was sent"* ]]
+}
+
+@test "sys-services: a Turkish locale accepts unit names spelled with i or I" {
+  use_zsh_locale tr_TR
+  run run_resources_zsh "$TEST_ZSH_LOCALE"'
+    _sys_services_validate_id systemd systemd-timesyncd.service || exit 11
+    _sys_services_validate_id systemd Important.service || exit 12
+    _sys_services_validate_id launchd com.apple.Finder || exit 13
+    sys-services --disable demo.service --yes || exit 14
+  '
+  [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; false; }
+  [[ "$output" == *"DISABLE completed for demo.service."* ]]
+}
+
+@test "sys-services: identifiers stay ASCII where ranges follow collation" {
+  use_zsh_locale en_US
+  export UMLAUT=$'\xc3\xa4'
+  run run_resources_zsh "$TEST_ZSH_LOCALE"'
+    _sys_services_validate_id systemd "x$UMLAUT.service" && exit 11
+    _sys_services_validate_id launchd "x$UMLAUT" && exit 12
+    exit 0
+  '
+  [ "$status" -eq 0 ]
 }

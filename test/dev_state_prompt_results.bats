@@ -540,6 +540,51 @@ REPORT
   done
 }
 
+@test "dev consent: a Windows fzf on WSL leaves the question to a line prompt" {
+  printf '#!%s\nexit 130\n' "$BASH" > "$TEST_MOCK_BIN/fzf.exe"
+  chmod -- 700 "$TEST_MOCK_BIN/fzf.exe"
+  ln -sf fzf.exe "$TEST_MOCK_BIN/fzf"
+  run run_zsh '
+    _zdx_confirm_prompt() { print -r -- "$1 $2"; }
+    _dev_host_wsl_version() { return 1; }
+    _dev_confirm_ask "Proceed?"
+    _dev_host_wsl_version() { return 0; }
+    _dev_confirm_ask "Proceed?"
+  '
+  [ "$status" -eq 0 ]
+  [ "$output" = $'--style picker\n--style line' ]
+}
+
+@test "dev consent: an fzf that any user can write counts as missing for questions and the menu" {
+  printf '#!%s\nexit 130\n' "$BASH" > "$TEST_MOCK_BIN/fzf"
+  local mode
+  for mode in 700 777; do
+    chmod -- "$mode" "$TEST_MOCK_BIN/fzf"
+    run run_zsh '
+      _zdx_confirm_prompt() { print -r -- "$1 $2"; }
+      _dev_confirm_ask "Proceed?"
+      dev-menu
+      print -r -- "menu=$?"
+    '
+    [ "$status" -eq 0 ]
+    if [ "$mode" = 700 ]; then
+      [[ "$output" == '--style picker'*'menu=0' ]]
+    else
+      [[ "$output" == '--style line'*'menu=1' ]]
+      [[ "$output" == *"Any user can write $TEST_MOCK_BIN/fzf, so ZDX does not run it."* ]]
+    fi
+  done
+
+  # A shell function still wraps the picker of a safe program.
+  chmod -- 700 "$TEST_MOCK_BIN/fzf"
+  run run_zsh '
+    fzf() { print -u2 -r -- wrapped; return 130; }
+    dev-menu
+  '
+  [ "$status" -eq 0 ]
+  [[ "$output" == *wrapped* ]]
+}
+
 @test "dev consent: accept decline unavailable and yes retain their public policies" {
   local mode code op
   for mode in accept decline unavailable yes nontty; do

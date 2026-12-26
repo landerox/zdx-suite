@@ -64,6 +64,34 @@ teardown() {
   [ "$status" -eq 0 ]
 }
 
+@test "menu templates: fzf is checked again when another program takes its place" {
+  mkdir -p "$HOME/first" "$HOME/second"
+  cp "$TEST_MOCK_BIN/fzf" "$HOME/second/fzf"
+  cp "$TEST_MOCK_BIN/fzf" "$HOME/templates"
+  # A package manager repoints the same link on an upgrade or a downgrade.
+  sed 's/MOCK_FZF_TEMPLATES:-1/MOCK_FZF_TEMPLATES:-0/' "$TEST_MOCK_BIN/fzf" > "$HOME/plain"
+  chmod -- 755 "$HOME/plain"
+  ln -s ../templates "$HOME/first/fzf"
+  run run_zsh '
+    local rest="$PATH" step=""
+    local -a shown=()
+    for step in first second first second downgrade first; do
+      if [[ "$step" == downgrade ]]; then
+        command ln -sf ../plain "$HOME/first/fzf" || exit 90
+        continue
+      fi
+      PATH="$HOME/$step:$rest"
+      _zdx_fzf --delimiter="[|]" --with-nth=1 < /dev/null
+      shown=(${(M)${(f)"$(<"$TEMPLATE_ARGS")"}:#--with-nth=*})
+      print -r -- "$step ${shown[-1]}"
+    done
+  '
+  [ "$status" -eq 0 ]
+  [ "$output" = $'first --with-nth={1}\nsecond --with-nth={1}\nfirst --with-nth={1}\nsecond --with-nth={1}\nfirst --with-nth=1' ]
+  # Going back to an unchanged program needs no new check.
+  [ "$(wc -l < "$TEMPLATE_PROBES")" -eq 3 ]
+}
+
 @test "menu templates: pickers that show several fields are left unchanged" {
   run run_zsh '
     _zdx_fzf --delimiter="[|]" --with-nth=1,3 < /dev/null

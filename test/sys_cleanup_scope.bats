@@ -67,7 +67,8 @@ for arg in "$@"; do
   [[ "$arg" == "$TEST_TEMP_DIR" || "$arg" == "$TEST_TEMP_DIR/"* ]] || exit 97
 done
 case "$*" in
-  *"$HOME/releases/"*|*"$HOME/.nvm/versions/node/"*|*"$HOME/aws/v2/"*)
+  *"$HOME/releases/"*|*"$HOME/.nvm/versions/node/"*|*"$HOME/aws/v2/"*\
+    |*"$HOME/.cargo/registry/cache/"*|*"$HOME/.rustup/downloads/"*)
     printf 'rm %s\n' "$*" >> "$SCOPE_LOG"
     exit "$SCOPE_STATUS"
     ;;
@@ -78,12 +79,6 @@ MOCK
   cat > "$HOME/scope-context.zsh" <<'ZSH'
 emulate -R zsh
 builtin cd -q -- "$TEST_TEMP_DIR" || return 90
-command() {
-  if [[ "$1" == -v ]]; then
-    case "${2:-}" in apt-get|npm|pip|pip3|python3|rustup|go|pre-commit) return 1 ;; esac
-  fi
-  builtin command "$@"
-}
 _sys_clean_running_executables() { reply=(); }
 _sys_clean_protected_roots() { reply=(); }
 _sys_capabilities_refresh() { return 0; }
@@ -99,17 +94,18 @@ functions[_scope_native_tool_program]="${functions[_sys_tool_program]}"
 _sys_tool_program() {
   [[ "$1" != fnm || "$SCOPE_BACKEND" != nvm ]] || return 1
   case "$1:$SCOPE_BACKEND" in
-    sha256sum:*|shasum:*) _scope_native_tool_program "$@" ;;
+    sha256sum:*|shasum:*|find:*|head:*|env:*) _scope_native_tool_program "$@" ;;
     aws:brew) REPLY="$HOME/homebrew/Cellar/awscli/2.30.0/bin/aws" ;;
     starship:brew) REPLY="$HOME/homebrew/Cellar/starship/1.0.0/bin/starship" ;;
     starship:cargo) REPLY="$HOME/.cargo/bin/starship" ;;
     *) REPLY="$TEST_MOCK_BIN/$1" ;;
   esac
 }
-_sys_tool_available() { [[ "$1" == cargo ]]; }
+_sys_tool_available() { [[ "$1" == (brew|cargo) ]]; }
 _sys_uv_resolved_program() { REPLY="$TEST_MOCK_BIN/uv"; }
 _sys_uv_updated_version() { REPLY=0.9.0; }
 _sys_uv_homebrew_managed() { [[ "$SCOPE_BACKEND" == brew ]]; }
+_sys_uv_self_managed() { return 0; }
 _sys_gcloud_owner() { REPLY=self; reply=("$TEST_MOCK_BIN/gcloud"); }
 _sys_brew_askpass_program() { REPLY=/usr/bin/false; }
 nvm() {
@@ -126,7 +122,10 @@ nvm() {
 }
 ZSH
   mkdir -p "$HOME/.nvm/versions/node/v24.21.0/lib/node_modules/demo" \
-    "$HOME/.nvm/versions/node/v24.22.0/lib/node_modules/npm" "$HOME/.nvm/alias"
+    "$HOME/.nvm/versions/node/v24.22.0/lib/node_modules/npm" \
+    "$HOME/.nvm/versions/node/v24.22.0/bin" "$HOME/.nvm/alias"
+  printf '#!/bin/sh\n' > "$HOME/.nvm/versions/node/v24.22.0/bin/node"
+  chmod -- 700 "$HOME/.nvm/versions/node/v24.22.0/bin/node"
   printf '%s\n' v24.22.0 > "$HOME/.nvm/alias/default"
   printf '#!%s\n' "$BASH" > "$TEST_MOCK_BIN/apt-scope-env"
   cat >> "$TEST_MOCK_BIN/apt-scope-env" <<'MOCK'
@@ -240,14 +239,14 @@ scope_failure() {
 }
 
 @test "sys cleanup scope: interrupted nvm removal stops before later runtimes" {
-  mkdir -p "$HOME/.nvm/versions/node/v24.20.0"
+  mkdir -p "$HOME/.nvm/versions/node/v24.22.0/lib/node_modules/demo" \
+    "$HOME/.nvm/versions/node/v24.20.0/lib/node_modules"
   local interrupt
   for interrupt in 130 143; do
     export SCOPE_STATUS="$interrupt"
     : > "$SCOPE_LOG"
     run run_zsh '
       source "$HOME/scope-context.zsh" || exit 90
-      _sys_clean_nvm_targets() { REPLY="$HOME/.nvm/versions/node"; reply=(v24.20.0 v24.21.0); }
       _sys_clean_step_nvm_runtimes "$HOME/.nvm/versions/node|v24.20.0 v24.21.0"
     '
     [ "$status" -eq "$interrupt" ] || scope_failure
@@ -289,6 +288,66 @@ scope_failure() {
   [ "$status" -eq 143 ] || scope_failure
   [ "$(wc -l < "$SCOPE_LOG")" -eq 1 ]
   [[ "$output" == *"not run"* || "$output" == *"not-run"* ]]
+}
+
+@test "sys cleanup scope: interrupted Cargo and rustup removals stop the aggregate with their status" {
+  mkdir -p "$HOME/.cargo/registry/cache" "$HOME/.rustup/downloads"
+  : > "$HOME/.cargo/registry/cache/demo.crate"
+  : > "$HOME/.rustup/downloads/demo.partial"
+  local step interrupt
+  for step in 'Cargo registry cache;_sys_clean_step_cargo_cache;.cargo/registry/cache' \
+    'Rust downloads;_sys_clean_step_rust_downloads;.rustup/downloads'; do
+    for interrupt in 130 143; do
+      export SCOPE_STEP="$step" SCOPE_STATUS="$interrupt"
+      : > "$SCOPE_LOG"
+      run run_zsh '
+        source "$HOME/scope-context.zsh" || exit 90
+        _sys_tool_available() { return 0; }
+        local -a step=("${(@s:;:)SCOPE_STEP}")
+        _sys_clean_mode_steps() {
+          reply=("${SCOPE_STEP%;*}" "Temporary files;_scope_later")
+        }
+        _scope_later() { print -r -- later >> "$SCOPE_LOG"; }
+        _sys_clean_directory_identity "$HOME/${step[3]}" || exit 91
+        _sys_clean_run deep \
+          "${step[1]}|$HOME/${step[3]}|$REPLY"$'"'"'\nTemporary files|fixture'"'"'
+      '
+      [ "$status" -eq "$interrupt" ] || scope_failure
+      [ "$(wc -l < "$SCOPE_LOG")" -eq 1 ]
+      [[ "$output" == *"System cleanup interrupted (status $interrupt): ${step%%;*}"* ]]
+    done
+  done
+}
+
+@test "sys cleanup scope: only a completed Cargo cache measurement reports a freed size" {
+  mkdir -p "$HOME/.cargo/registry/cache"
+  : > "$HOME/.cargo/registry/cache/demo.crate"
+  # BSD du pads its size on the left.
+  printf '#!%s\nprintf "  9.0M\\t%%s\\n" "${@: -1}"\nexit "$SCOPE_DU_STATUS"\n' "$BASH" \
+    > "$TEST_MOCK_BIN/du"
+  chmod -- 700 "$TEST_MOCK_BIN/du"
+  export SCOPE_STATUS=0 SCOPE_DU_STATUS
+  local size
+  for SCOPE_DU_STATUS in 0 1 130 143; do
+    : > "$SCOPE_LOG"
+    run run_zsh '
+      source "$HOME/scope-context.zsh" || exit 90
+      IFS=:
+      _sys_clean_directory_identity "$HOME/.cargo/registry/cache" || exit 91
+      _sys_clean_step_cargo_cache "$HOME/.cargo/registry/cache|$REPLY"
+    '
+    if [ "$SCOPE_DU_STATUS" -gt 1 ]; then
+      # An interrupted measurement removes nothing.
+      [ "$status" -eq "$SCOPE_DU_STATUS" ] || scope_failure
+      [ ! -s "$SCOPE_LOG" ]
+      continue
+    fi
+    [ "$status" -eq 0 ] || scope_failure
+    size=9.0M
+    [ "$SCOPE_DU_STATUS" -eq 0 ] || size="some space"
+    [[ "$output" == *"Freed $size from cargo registry cache."* ]]
+    [ "$(wc -l < "$SCOPE_LOG")" -eq 1 ]
+  done
 }
 
 @test "sys cleanup scope: Snap removal interruptions stop before the next revision" {
@@ -553,7 +612,7 @@ scope_failure() {
   run run_zsh '
     source "$HOME/scope-context.zsh" || exit 90
     TRAPDEBUG() {
-      if [[ "$ZSH_DEBUG_CMD" == alias_target=* && -e "$HOME/.nvm/alias/team" ]]; then
+      if [[ "$ZSH_DEBUG_CMD" == text=* && "$entry" == */team && -e "$entry" ]]; then
         builtin command rm -- "$HOME/.nvm/alias/team" || return 86
         print -r -- read-failed >> "$SCOPE_LOG"
       fi
@@ -602,7 +661,7 @@ scope_failure() {
       source "$HOME/scope-context.zsh" || exit 90
       functions[_scope_bounded_probe]="${functions[_sys_run_bounded_probe]}"
       _sys_run_bounded_probe() {
-        [[ "${3:-}" != find ]] || return "$SCOPE_STATUS"
+        [[ "${3:t}" != find ]] || return "$SCOPE_STATUS"
         _scope_bounded_probe "$@"
       }
       _sys_clean_nvm_candidates "$HOME/.nvm" "$HOME/.nvm/versions/node"
@@ -620,7 +679,7 @@ scope_failure() {
     source "$HOME/scope-context.zsh" || exit 90
     functions[_scope_bounded_probe]="${functions[_sys_run_bounded_probe]}"
     _sys_run_bounded_probe() {
-      if [[ "${3:-}" == find ]]; then
+      if [[ "${3:t}" == find ]]; then
         print -rn -- "$HOME/.nvm/alias"
         return 0
       fi
@@ -640,7 +699,7 @@ scope_failure() {
       source "$HOME/scope-context.zsh" || exit 90
       functions[_scope_bounded_probe]="${functions[_sys_run_bounded_probe]}"
       _sys_run_bounded_probe() {
-        [[ "${3:-}" != find ]] || return "$SCOPE_STATUS"
+        [[ "${3:t}" != find ]] || return "$SCOPE_STATUS"
         _scope_bounded_probe "$@"
       }
       _sys_clean_run() { print -r -- mutation >> "$SCOPE_LOG"; }
@@ -650,6 +709,85 @@ scope_failure() {
     [ ! -s "$HOME/result.stdout" ]
     run grep -F mutation "$SCOPE_LOG"
     [ "$status" -eq 1 ]
+  done
+}
+
+# Creates the cache tools that setup leaves out, from the same mock.
+make_cache_tools() {
+  local name
+  for name in npm pip python3 go; do
+    cp "$HOME/tool-mock" "$TEST_MOCK_BIN/$name"
+    chmod -- 700 "$TEST_MOCK_BIN/$name"
+  done
+}
+
+@test "sys cleanup scope: an interrupted planning probe starts no cleanup" {
+  make_cache_tools
+  mkdir -p "$TEST_TEMP_DIR/.git"
+  local probe interrupt
+  # Each row is a tool and the first argument of the probe that is interrupted.
+  for probe in 'npm config' 'uv cache' 'pip cache' 'python3 -m' 'go env' \
+    'nvm version' 'git rev-parse'; do
+    export SCOPE_TOOL="${probe% *}" SCOPE_FAIL_PHASE="${probe#* }"
+    for interrupt in 130 143; do
+      export SCOPE_STATUS="$interrupt"
+      : > "$SCOPE_LOG"
+      run run_zsh '
+        source "$HOME/scope-context.zsh" || exit 90
+        _sys_tool_available() { [[ "$1" == "$SCOPE_TOOL" ]]; }
+        _sys_update_git_read() {
+          [[ "$SCOPE_TOOL" != git ]] || return "$SCOPE_STATUS"
+          return 1
+        }
+        if [[ "$SCOPE_TOOL" == nvm ]]; then
+          nvm() { return "$SCOPE_STATUS"; }
+          print -r -- "lts/*" > "$HOME/.nvm/alias/default"
+        fi
+        _sys_clean_run() { print -r -- mutation >> "$SCOPE_LOG"; }
+        clean-system --deep --yes < /dev/null \
+          > "$HOME/result.stdout" 2> "$HOME/result.stderr"
+      '
+      [ "$status" -eq "$interrupt" ] || scope_failure
+      [ ! -s "$HOME/result.stdout" ]
+      [[ "$(cat "$SCOPE_LOG")" != *mutation* ]]
+      [[ "$(cat "$HOME/result.stderr")" != *Skipping* ]]
+      printf '%s\n' v24.22.0 > "$HOME/.nvm/alias/default"
+    done
+  done
+}
+
+@test "sys cleanup scope: an interrupted cache revalidation starts no purge" {
+  make_cache_tools
+  mkdir -p "$HOME/cache"
+  : > "$HOME/cache/CACHEDIR.TAG"
+  local probe interrupt
+  for probe in 'npm config npm' 'uv cache uv' 'pip cache pip' 'python3 -m pip' \
+    'go env go' 'tag head uv'; do
+    read -r SCOPE_TOOL SCOPE_FAIL_PHASE SCOPE_CACHE <<< "$probe"
+    export SCOPE_TOOL SCOPE_FAIL_PHASE SCOPE_CACHE
+    for interrupt in 130 143; do
+      export SCOPE_STATUS="$interrupt"
+      : > "$SCOPE_LOG"
+      run run_zsh '
+        source "$HOME/scope-context.zsh" || exit 90
+        _sys_tool_available() {
+          [[ "$1" == "$SCOPE_TOOL" || "$SCOPE_TOOL:$1" == tag:uv ]]
+        }
+        if [[ "$SCOPE_TOOL" == tag ]]; then
+          # The directory is confirmed; reading its tag is interrupted.
+          _sys_clean_uv_cache_dir() { print -r -- "$HOME/cache"; }
+          _sys_run_bounded_probe() { return "$SCOPE_STATUS"; }
+        fi
+        case "$SCOPE_CACHE" in
+          go) _sys_clean_step_go_modcache "$HOME/cache" ;;
+          *) "_sys_clean_step_${SCOPE_CACHE}_cache" "$HOME/cache" ;;
+        esac < /dev/null
+      '
+      [ "$status" -eq "$interrupt" ] || scope_failure
+      [[ "$output" != *"no longer"* && "$output" != *"not installed"* ]]
+      # Only the interrupted probe ran.
+      [ "$(wc -l < "$SCOPE_LOG")" -le 1 ]
+    done
   done
 }
 
@@ -666,7 +804,7 @@ scope_failure() {
       source "$HOME/scope-context.zsh" || exit 90
       functions[_scope_bounded_probe]="${functions[_sys_run_bounded_probe]}"
       _sys_run_bounded_probe() {
-        if [[ "${3:-}" == find && -e "$HOME/alias-interrupted" ]]; then
+        if [[ "${3:t}" == find && -e "$HOME/alias-interrupted" ]]; then
           return "$SCOPE_STATUS"
         fi
         _scope_bounded_probe "$@"
@@ -689,4 +827,82 @@ scope_failure() {
     [[ "$output" == *"Removed before stopping:"*v24.20.0* ]]
     [[ "$output" == *"Not run:"*v24.21.0* ]]
   done
+}
+
+@test "sys cleanup scope: planning probes run programs, not functions with their names, and leave the caller's input unread" {
+  local tool
+  # Each program drains its input before it answers.
+  for tool in npm env find head snap; do
+    printf '#!%s\ncat > /dev/null\nprintf "%s\\n" >> "$SCOPE_LOG"\n' "$BASH" "$tool" \
+      > "$TEST_MOCK_BIN/$tool"
+  done
+  cat >> "$TEST_MOCK_BIN/npm" <<'MOCK'
+printf '%s\n' "$HOME/.npm"
+MOCK
+  cat >> "$TEST_MOCK_BIN/env" <<'MOCK'
+while [[ "${1:-}" == *=* ]]; do export "$1"; shift; done
+exec "$@"
+MOCK
+  cat >> "$TEST_MOCK_BIN/find" <<'MOCK'
+printf '%s\0' "$HOME/.nvm/alias" "$HOME/.nvm/alias/default"
+MOCK
+  cat >> "$TEST_MOCK_BIN/head" <<'MOCK'
+printf '%s' 'Signature: 8a477f597d28d172789f06886806bc55'
+MOCK
+  cat >> "$TEST_MOCK_BIN/snap" <<'MOCK'
+printf '%s\n' 'Name Version Rev Tracking Publisher Notes' 'demo 1 7 latest one disabled'
+MOCK
+  printf '#!%s\ncat > /dev/null\nprintf "%%s\\n" "$HOME/go/pkg/mod"\n' "$BASH" \
+    > "$TEST_MOCK_BIN/go"
+  chmod -- 700 "$TEST_MOCK_BIN"/{npm,env,find,head,snap,go}
+  mkdir -p "$HOME/.npm" "$HOME/go/pkg/mod" "$HOME/tagged"
+  : > "$HOME/tagged/CACHEDIR.TAG"
+
+  run run_zsh '
+    source "$HOME/scope-context.zsh" || exit 90
+    local name
+    for name in npm env find head snap; do
+      functions[$name]="print -r -- \"function $name\" >> \"\$SCOPE_LOG\"; return 1"
+    done
+    print -r -- "next line" | {
+      _sys_clean_npm_cache_dir > "$HOME/npm.dir" || exit 91
+      _sys_clean_go_cache_dir > "$HOME/go.dir" || exit 92
+      _sys_clean_uv_cache_layout "$HOME/tagged" || exit 93
+      _sys_clean_nvm_candidates "$HOME/.nvm" "$HOME/.nvm/versions/node" || exit 94
+      _sys_disabled_snap_revisions > "$HOME/snaps" || exit 95
+      IFS= read -r remaining
+      print -r -- "$remaining"
+    }
+  '
+  [ "$status" -eq 0 ] || scope_failure
+  [ "$output" = "next line" ] || scope_failure
+  ! grep -q '^function ' "$SCOPE_LOG" || scope_failure
+  [ "$(sort -u "$SCOPE_LOG")" = $'env\nfind\nhead\nnpm\nsnap' ] || scope_failure
+  [ "$(cat "$HOME/npm.dir")" = "$HOME/.npm" ]
+  [ "$(cat "$HOME/go.dir")" = "$HOME/go/pkg/mod" ]
+  [ "$(cat "$HOME/snaps")" = 'demo 7' ]
+}
+
+@test "sys cleanup scope: a cache probe does not wait for a descendant that holds its output" {
+  # The tool answers at once; its child keeps the inherited stdout open.
+  cat > "$TEST_MOCK_BIN/npm" <<'MOCK'
+#!/usr/bin/env bash
+sleep 20 2>/dev/null 3>&- &
+printf '%s\n' "$!" > "$HOME/holder.pid"
+printf '%s\n' "$HOME/.npm"
+MOCK
+  chmod -- 700 "$TEST_MOCK_BIN/npm"
+  mkdir -p "$HOME/.npm"
+  run run_zsh '
+    source "$HOME/scope-context.zsh" || exit 90
+    functions[_scope_read_bounded]="${functions[_sys_read_bounded]}"
+    _sys_read_bounded() { _scope_read_bounded 1 "$2"; }
+    local -i probe_rc=0
+    _sys_clean_npm_cache_dir > "$HOME/npm.dir" || probe_rc=$?
+    # The child still runs, so the probe did not wait for it.
+    builtin kill -KILL "$(<"$HOME/holder.pid")" || exit 91
+    exit $probe_rc
+  '
+  [ "$status" -eq 1 ] || scope_failure
+  [ ! -s "$HOME/npm.dir" ]
 }

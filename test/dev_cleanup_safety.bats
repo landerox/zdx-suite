@@ -111,8 +111,9 @@ dev_scope_failed_protected_inventory() {
     cd "$DEV_PROJECT" || return 81
     functions[_dev_scope_timeout_original]="${functions[_dev_run_with_timeout]}"
     _dev_run_with_timeout() {
-      if [[ "$2" == find \
+      if [[ "$2" == /*/find \
         && ( "$3" == "$DEV_PROJECT/build" || "$3" == ./build ) ]]; then
+        print -r -- "$DEV_SCOPE_SCAN_MODE" >> "$HOME/injected"
         case "$DEV_SCOPE_SCAN_MODE" in
           partial)
             print -rn -- "$DEV_PROJECT/build/vendor/repo/.git"
@@ -131,7 +132,18 @@ dev_scope_failed_protected_inventory() {
     dev-clean-py --yes
   '
   [ "$status" -eq 0 ]
+  # A complete scan would report the nested repository instead.
+  [[ "$output" == *"could not be completely checked for protected data: build"* ]]
+  grep -Fxq "$1" "$HOME/injected"
   [ "$(cat "$DEV_PROJECT/build/vendor/repo/keep.txt")" = keep ]
+}
+
+@test "dev cleanup scope: the protected inventory fixture is removed when complete" {
+  mkdir -p "$DEV_PROJECT/build/vendor/repo"
+  printf 'keep\n' > "$DEV_PROJECT/build/vendor/repo/keep.txt"
+  run run_zsh 'cd "$DEV_PROJECT" && dev-clean-py --yes'
+  [ "$status" -eq 0 ]
+  [ ! -e "$DEV_PROJECT/build" ]
 }
 
 @test "dev cleanup scope: incomplete protected records cannot authorize removal" {
@@ -144,6 +156,41 @@ dev_scope_failed_protected_inventory() {
 
 @test "dev cleanup scope: timed out protected discovery keeps its whole directory" {
   dev_scope_failed_protected_inventory timeout
+}
+
+@test "dev cleanup scope: the check before a removal runs the installed find, not a same-named function" {
+  mkdir -p "$DEV_PROJECT/build"
+  printf 'build output\n' > "$DEV_PROJECT/build/generated"
+  export REAL_FIND
+  REAL_FIND=$(command -v find)
+  cat > "$TEST_MOCK_BIN/find" <<'EOF'
+#!/usr/bin/env sh
+printf '%s\n' "$1" >> "$HOME/find-roots"
+exec "$REAL_FIND" "$@"
+EOF
+  chmod -- 755 "$TEST_MOCK_BIN/find"
+
+  run run_zsh '
+    cd "$DEV_PROJECT" || return 90
+    find() { print -r -- called >> "$HOME/function-calls"; }
+    functions[bounded_run]="${functions[_dev_run_with_timeout]}"
+    _dev_run_with_timeout() {
+      print -r -- "$2 ${3-}" >> "$HOME/programs"
+      bounded_run "$@"
+    }
+    dev-clean-py --yes
+  '
+
+  [ "$status" -eq 0 ]
+  [ ! -e "$DEV_PROJECT/build" ]
+  [ ! -e "$HOME/function-calls" ]
+  # The plan checks the absolute path, and the removal checks it again.
+  local root
+  for root in "$DEV_PROJECT/build" ./build; do
+    grep -Fxq "$root" "$HOME/find-roots" || return 1
+    # A bare name here would let PATH choose again after the lookup.
+    grep -Fxq "$TEST_MOCK_BIN/find $root" "$HOME/programs" || return 1
+  done
 }
 
 @test "dev cleanup scope: a protected marker limit keeps the whole directory" {

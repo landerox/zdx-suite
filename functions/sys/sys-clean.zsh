@@ -50,10 +50,11 @@ _sys_clean_is_git_dir() {
 # is, always counts. The bounded Git reader adds the Git directory and the
 # work tree top level it reports, which a planted core.worktree can move
 # elsewhere. Git is not run outside a repository, and a failed probe keeps
-# the directory found on disk. rev-parse reads no index, so no fsmonitor or
-# other configured command runs.
+# the directory found on disk; status 130 or 143 when it was interrupted.
+# rev-parse reads no index, so no fsmonitor or other configured command runs.
 _sys_clean_repository_roots() {
   local directory="${PWD:A}" answer="" line
+  local -i git_rc=0
   reply=()
   until [[ -e "$directory/.git" || -L "$directory/.git" ]] \
     || _sys_clean_is_git_dir "$directory"; do
@@ -62,7 +63,9 @@ _sys_clean_repository_roots() {
   done
   if (( ${+functions[_sys_update_git_read]} )) && _sys_tool_available git; then
     answer=$(_sys_update_git_read -C "${PWD:A}" rev-parse --absolute-git-dir \
-      --show-toplevel </dev/null 2>/dev/null) || answer=""
+      --show-toplevel </dev/null 2>/dev/null) || git_rc=$?
+    (( git_rc == 130 || git_rc == 143 )) && return $git_rc
+    (( git_rc == 0 )) || answer=""
   fi
   reply=("$directory")
   for line in "${(@f)answer}"; do
@@ -75,7 +78,7 @@ _sys_clean_repository_roots() {
 # reply: "<label>|<root>" records of the canonical directories that no
 # cleanup target may be or contain: the suite root, both the core's and this
 # suite's own, and the top levels of the repository that contains the
-# working directory.
+# working directory. Status 130 or 143 when the Git probe was interrupted.
 _sys_clean_resolve_protected_roots() {
   local root
   local -a roots=() repository_roots=()
@@ -83,7 +86,7 @@ _sys_clean_resolve_protected_roots() {
     && roots+=("the ZDX suite|${_ZDX_FUNCTIONS_DIR:h:A}")
   [[ -n "${_SYS_CLEAN_SUITE_ROOT:-}" ]] \
     && roots+=("the ZDX suite|${_SYS_CLEAN_SUITE_ROOT:A}")
-  _sys_clean_repository_roots
+  _sys_clean_repository_roots || return $?
   repository_roots=("${reply[@]}")
   for root in "${repository_roots[@]}"; do
     roots+=("the current repository|$root")
@@ -92,7 +95,7 @@ _sys_clean_resolve_protected_roots() {
 }
 
 # reply: the protected-root records of this cleanup run, which
-# _sys_clean_system_main resolves once before any probe; a direct call
+# _sys_clean_system_main resolves once before any cache probe; a direct call
 # resolves them now.
 _sys_clean_protected_roots() {
   if (( ${_sys_clean_protected_ready:-0} )); then
@@ -135,7 +138,7 @@ _sys_clean_validate_user_path() {
     return 1
   }
   target="${candidate:A}"
-  _sys_clean_protected_roots
+  _sys_clean_protected_roots || return $?
   for record in "${reply[@]}"; do
     root="${record#*|}"
     [[ -n "$root" ]] \
@@ -222,17 +225,38 @@ _sys_clean_in_neutral_dir() {
   )
 }
 
+# Runs one cache probe through _sys_clean_in_neutral_dir for at most five
+# seconds, without the caller's input, and prints its complete output of at
+# most 64 KiB. A name runs the program that PATH selects, never a function.
+# Status: 0, 130 or 143 when it was interrupted, and 1 for any other failure,
+# so that a tool's own status is never read as a refusal.
+# Usage: _sys_clean_cache_probe <program> [args...]
+_sys_clean_cache_probe() {
+  local REPLY="" program="${1:-}"
+  local -a reply=()
+  local -i probe_rc=0
+  if [[ "$program" != /* ]]; then
+    _sys_tool_program "$program" || return 1
+    program="$REPLY"
+  fi
+  _sys_clean_in_neutral_dir _sys_run_bounded_probe 5 65536 \
+    "$program" "${@:2}" </dev/null || probe_rc=$?
+  (( probe_rc == 0 || probe_rc == 130 || probe_rc == 143 )) || return 1
+  return $probe_rc
+}
+
 # The npm, uv, and Go probes and cleans run through _sys_clean_in_neutral_dir,
 # so a project .npmrc, uv.toml, [tool.uv] table, or go.mod in the working
 # directory never chooses a target; the user's own configuration and
 # environment still apply. Each probe prints its validated directory, with
 # status 1 when it fails or, after the validator's error, when the directory
-# is refused; with --quiet a refusal prints its reason and returns 3.
+# is refused; with --quiet a refusal prints its reason and returns 3. An
+# interrupted probe returns 130 or 143.
 # Usage: _sys_clean_npm_cache_dir [--quiet]
 _sys_clean_npm_cache_dir() {
   local cache_dir
-  cache_dir=$(_sys_clean_in_neutral_dir _sys_run_with_timeout 5 \
-    npm config get cache 2>/dev/null) || return 1
+  cache_dir=$(_sys_clean_cache_probe npm config get cache 2>/dev/null) \
+    || return $?
   _sys_clean_print_validated "$@" "$cache_dir"
 }
 
@@ -241,19 +265,21 @@ _sys_clean_uv_cache_dir() {
   local REPLY cache_dir program
   _sys_tool_program uv || return 1
   program="$REPLY"
-  cache_dir=$(_sys_clean_in_neutral_dir _sys_run_with_timeout 5 \
-    "$program" cache dir 2>/dev/null) || return 1
+  cache_dir=$(_sys_clean_cache_probe "$program" cache dir 2>/dev/null) \
+    || return $?
   _sys_clean_print_validated "$@" "$cache_dir"
 }
 
 # True when <dir> is a uv cache root: uv's default
 # ${XDG_CACHE_HOME:-~/.cache}/uv, or a directory holding the CACHEDIR.TAG that
 # uv writes, a regular file of at most 4096 bytes that starts with the
-# 43-byte signature of the Cache Directory Tagging Specification.
+# 43-byte signature of the Cache Directory Tagging Specification. Status 130
+# or 143 when the read of the tag was interrupted.
 # Usage: _sys_clean_uv_cache_layout <dir>
 _sys_clean_uv_cache_layout() {
   local dir="${1:-}" cache_home="${XDG_CACHE_HOME:-}" default_dir tag
   local signature=""
+  local -i read_rc=0
   local -A tag_state=() read_state=()
   [[ "$dir" == /* ]] || return 1
   # uv, like the XDG specification, ignores a relative XDG_CACHE_HOME.
@@ -267,8 +293,10 @@ _sys_clean_uv_cache_layout() {
   (( tag_state[size] <= 4096 )) || return 1
   # The name can be swapped for a FIFO after these checks, so the read is
   # bounded in time and size, and the file must still be the one checked.
-  signature=$(_sys_run_bounded_probe 2 64 head -c 43 -- "$tag" \
-    </dev/null 2>/dev/null) || return 1
+  signature=$(_sys_run_native_probe 2 64 head -c 43 -- "$tag" 2>/dev/null) \
+    || read_rc=$?
+  (( read_rc == 130 || read_rc == 143 )) && return $read_rc
+  (( read_rc == 0 )) || return 1
   zstat -L -H read_state -- "$tag" 2>/dev/null || return 1
   [[ -f "$tag" && ! -L "$tag" \
     && "${read_state[device]}:${read_state[inode]}" \
@@ -292,7 +320,8 @@ _sys_clean_go_cache_layout() {
 # PYTHONSAFEPATH=1, which Python 3.11 and later honor, so a pip.py or pip/
 # package in the working directory is never imported. The module form keeps
 # the user site, where it may be the only pip, so it never runs with -I.
-# Status 1 when none is usable.
+# Status 1 when none is usable, and 130 or 143 when the --version probe was
+# interrupted.
 _sys_clean_pip_command() {
   reply=()
   REPLY=""
@@ -307,9 +336,9 @@ _sys_clean_pip_command() {
       return 0
     fi
   done
-  _sys_tool_available python3 \
-    && _sys_clean_in_neutral_dir _sys_run_with_timeout 5 \
-      "${module_form[@]}" --version </dev/null >/dev/null 2>&1 || return 1
+  _sys_tool_available python3 || return 1
+  _sys_clean_cache_probe "${module_form[@]}" --version >/dev/null 2>&1 \
+    || return $?
   reply=("${module_form[@]}")
   REPLY="python3 -m pip"
 }
@@ -318,9 +347,9 @@ _sys_clean_pip_cache_dir() {
   local REPLY
   local -a reply=()
   local cache_dir
-  _sys_clean_pip_command || return 1
-  cache_dir=$(_sys_clean_in_neutral_dir _sys_run_with_timeout 5 \
-    "${reply[@]}" cache dir </dev/null 2>/dev/null) || return 1
+  _sys_clean_pip_command || return $?
+  cache_dir=$(_sys_clean_cache_probe "${reply[@]}" cache dir 2>/dev/null) \
+    || return $?
   _sys_clean_validate_user_path "$cache_dir" || return 1
   print -r -- "$REPLY"
 }
@@ -332,8 +361,8 @@ _sys_clean_go_cache_dir() {
   local REPLY cache_dir program
   _sys_tool_program go || return 1
   program="$REPLY"
-  cache_dir=$(_sys_clean_in_neutral_dir _sys_run_with_timeout 5 \
-    env GOTOOLCHAIN=local "$program" env GOMODCACHE 2>/dev/null) || return 1
+  cache_dir=$(_sys_clean_cache_probe env GOTOOLCHAIN=local \
+    "$program" env GOMODCACHE 2>/dev/null) || return $?
   _sys_clean_print_validated "$@" "$cache_dir"
 }
 
@@ -380,7 +409,7 @@ _sys_clean_proc_exe_available() {
 # then.
 _sys_clean_running_executables() {
   emulate -L zsh
-  local exe line output lsof_program
+  local exe line output
   local -a link=()
   local -i lsof_rc=0
   reply=()
@@ -393,9 +422,8 @@ _sys_clean_running_executables() {
     done
     return 0
   fi
-  lsof_program=$(builtin whence -p lsof 2>/dev/null) || return 1
-  output=$(_sys_run_with_timeout 15 "$lsof_program" -nP -w -a \
-    -u "$EUID" -d txt -F n </dev/null 2>/dev/null) || lsof_rc=$?
+  output=$(_sys_run_native_probe 15 16777216 lsof -nP -w -a \
+    -u "$EUID" -d txt -F n 2>/dev/null) || lsof_rc=$?
   # Only a listing that lsof finished is an inventory. An interruption, a
   # timeout, or an error status leaves output that may stop before a running
   # program, and a missing program would look like one that is not running.
@@ -407,6 +435,31 @@ _sys_clean_running_executables() {
   # This shell's own program is always listed, so an empty answer means lsof
   # saw nothing.
   (( ${#reply} > 0 ))
+}
+
+# Lists the running programs for the next removal of a step, before the step
+# reads the selection that decides it: a listing can take seconds, in which an
+# updater may select a planned version. The step declares
+# _sys_clean_held_programs and _sys_clean_held_status. Status 130 or 143 when
+# the listing was interrupted.
+_sys_clean_hold_running_programs() {
+  local -a reply=()
+  _sys_clean_held_status=0
+  _sys_clean_running_executables || _sys_clean_held_status=$?
+  _sys_clean_held_programs=("${reply[@]}")
+  (( _sys_clean_held_status != 130 && _sys_clean_held_status != 143 )) \
+    || return $_sys_clean_held_status
+}
+
+# reply: the running programs that the removal step in progress holds, or a
+# new listing outside one, as in a plan. Status: the listing's.
+_sys_clean_running_programs() {
+  if (( ! ${+_sys_clean_held_status} )); then
+    _sys_clean_running_executables
+    return
+  fi
+  reply=("${_sys_clean_held_programs[@]}")
+  return $_sys_clean_held_status
 }
 
 # REPLY: the root directory of one release target. reply: its stores as
@@ -442,7 +495,8 @@ _sys_clean_release_layout() {
 # installer's lock files, <state>/claude/locks/<version>.lock, each a small
 # JSON record whose "pid" names the holder. A lock that is not a small regular
 # file or has no readable PID keeps its version; a lock whose process has
-# exited is ignored.
+# exited is ignored. Status 1 when a lock directory exists but cannot be
+# listed, or is hidden (_sys_path_hidden), so any version may be locked.
 _sys_clean_claude_locked_versions() {
   emulate -L zsh
   local lock_dir lock_file content MATCH MBEGIN MEND
@@ -453,6 +507,9 @@ _sys_clean_claude_locked_versions() {
   )
   reply=()
   for lock_dir in "${lock_dirs[@]}"; do
+    _sys_path_hidden "$lock_dir" && return 1
+    [[ -e "$lock_dir" ]] || continue
+    [[ -d "$lock_dir" && -r "$lock_dir" && -x "$lock_dir" ]] || return 1
     readable=("$lock_dir"/*.lock(N.Lk-64))
     for lock_file in "$lock_dir"/*.lock(N); do
       content=""
@@ -522,7 +579,7 @@ _sys_clean_release_candidates() {
   done
   (( ${#older} > 0 )) || return 0
 
-  _sys_clean_running_executables || running_rc=$?
+  _sys_clean_running_programs || running_rc=$?
   running_executables=("${reply[@]}")
   reply=()
   (( running_rc == 130 || running_rc == 143 )) && return $running_rc
@@ -538,8 +595,8 @@ _sys_clean_release_candidates() {
 
 # reply: the superseded entries of every store of one release target, as
 # absolute paths; REPLY: its validated root. A store whose selected release
-# cannot be determined, or whose running programs cannot be inspected,
-# contributes nothing and is named in a warning. Status 1 when the root is
+# cannot be determined, or whose running programs or installer locks cannot be
+# inspected, contributes nothing and is named in a warning. Status 1 when the root is
 # absent, or unsafe after a warning, and 130 or 143, with an empty reply,
 # when the observation of running programs was interrupted.
 # Usage: _sys_clean_release_targets <label>
@@ -557,7 +614,10 @@ _sys_clean_release_targets() {
   }
   root="$REPLY"
   if [[ "$label" == "Claude CLI versions" ]]; then
-    _sys_clean_claude_locked_versions
+    _sys_clean_claude_locked_versions || {
+      _sys_warn "Skipping $label: their installer locks could not be read."
+      stores=()
+    }
     protected=("${reply[@]}")
   fi
   for record in "${stores[@]}"; do
@@ -593,8 +653,8 @@ _sys_clean_release_targets() {
   reply=("${targets[@]}")
 }
 
-# True when every directory from / down to <dir> is a real directory that
-# group and other users cannot write, owned by root or by <owner-uid>. With
+# True when every directory from / down to <dir> is a real directory that no
+# other user can write, owned by root or by <owner-uid>. With
 # owner 0, as for a privileged removal, every component must be root's, so no
 # other account can swap the path between the check and its use.
 # Usage: _sys_clean_trusted_directory_chain <dir> <owner-uid>
@@ -614,8 +674,9 @@ _sys_clean_trusted_directory_chain() {
     [[ -d "$cursor" && ! -L "$cursor" ]] || return 1
     state=()
     zstat -H state -- "$cursor" 2>/dev/null || return 1
-    (( (state[mode] & 8#22) == 0 \
-      && (state[uid] == 0 || state[uid] == owner) )) || return 1
+    (( state[uid] == 0 || state[uid] == owner )) \
+      && _sys_owner_only_write "${state[uid]}" "${state[gid]}" \
+        "${state[mode]}" || return 1
   done
 }
 
@@ -634,7 +695,8 @@ _sys_clean_awscli_root() {
   program="$REPLY"
   REPLY=""
   reply=()
-  resolved="${program:A}"
+  # The program that runs: :A would apply a .. in PATH before its links.
+  resolved="${program:P}"
   [[ "$resolved" == /?*/v2/2.<->.<->/dist/aws ]] || return 1
   version_dir="${resolved%/dist/aws}"
   v2_root="${version_dir:h}"
@@ -714,10 +776,10 @@ _sys_nvm_pin_selects() {
   return 1
 }
 
-# REPLY: the text of the pin file <file>. Status 1 when it cannot be
-# inspected reliably: it is not a readable regular file below 1 MiB, with a
-# symbolic link followed, its read fails, or it holds a NUL byte, as a binary
-# or UTF-16 file does.
+# REPLY: the text of the pin file <file>, or of the file that this link names.
+# Status 1 when it cannot be inspected reliably: it is not a readable regular
+# file below 1 MiB, its read fails, or it holds a NUL byte, as a binary or
+# UTF-16 file does.
 # Usage: _sys_nvm_pin_file_text <file>
 _sys_nvm_pin_file_text() {
   emulate -L zsh
@@ -767,26 +829,40 @@ _sys_nvm_pin_entries() {
 # does not satisfy. A checkout is a directory exactly three levels below the
 # checkout root, $WS_BASE_DIR or ~/workspaces when that is unset, such as
 # <root>/github/<owner>/<repository>. No other directory is inspected, and a
-# root that is not an existing absolute directory pins nothing. Pins are read
+# root that is absent, relative, or not a directory pins nothing. Pins are read
 # from the .nvmrc and .node-version files and the package.json "node" entries
 # (_sys_nvm_pin_entries), such as engines, of each checkout. Every dotted
 # number in a pin counts as a version prefix, so a range keeps a runtime that
 # the replacement might already satisfy rather than risk removing one a
 # project needs. REPLY: the pinning file. Status 3 when no inspected file
-# pins <version> but one could not be inspected reliably, so it may pin any
-# runtime; REPLY: that file.
+# pins <version> but one, or a directory that leads to checkouts, could not be
+# reached or inspected reliably, so it may pin any runtime; REPLY: its path.
 # Usage: _sys_nvm_pinned_by_project <version> <replacement>
 _sys_nvm_pinned_by_project() {
   emulate -L zsh
   local version="${1:-}" replacement="${2:-}"
-  local base="${WS_BASE_DIR-${HOME:A}/workspaces}" name file entry
+  local base="${WS_BASE_DIR-${HOME:A}/workspaces}" name file entry directory
   local uninspected=""
   local -a reply=() entries=()
   REPLY=""
-  [[ "$version" == v<->.<->.<-> && "$base" == /* && -d "$base" ]] || return 1
+  [[ "$version" == v<->.<->.<-> && "$base" == /* ]] || return 1
+  if [[ ! -d "$base" ]]; then
+    _sys_path_hidden "$base" || return 1
+    REPLY="$base"
+    return 3
+  fi
+  # A glob silently skips what it cannot list: a closed directory or a broken
+  # link. Another user's closed directory, such as lost+found, holds none of
+  # this user's checkouts. Only a repository name may start with a dot.
+  for directory in "$base" "$base"/*(N-U/,-@) "$base"/*/*(N-U/,-@) \
+    "$base"/*/*/{,.}*(N-U/,-@); do
+    [[ -r "$directory" && -x "$directory" ]] && continue
+    uninspected="$directory"
+    break
+  done
   for name in .nvmrc .node-version package.json; do
     # Bounded discovery: the checkout depth only, never a recursive walk.
-    for file in "$base"/*/*/*/"$name"(N); do
+    for file in "$base"/*/*/{,.}*/"$name"(N); do
       if _sys_nvm_pin_file_text "$file" \
         && _sys_nvm_pin_entries "$name" "$REPLY"; then
         entries=("${reply[@]}")
@@ -808,73 +884,113 @@ _sys_nvm_pinned_by_project() {
 }
 
 # REPLY: the version that nvm selects as its default (vX.Y.Z): the exact
-# version in <nvm-dir>/alias/default, or otherwise nvm's own resolution of
-# that alias when the nvm function is loaded. Status 1 when it cannot be
-# determined or is not installed.
+# version in <nvm-dir>/alias/default, with or without its leading v, or
+# otherwise nvm's own resolution of that alias when the nvm function is
+# loaded. Status 1 when it cannot be determined, or its bin/node is not an
+# executable file or belongs to another nvm runtime, as after an interrupted
+# installation: such a default replaces nothing. Status 130 or 143 when nvm
+# was interrupted.
 # Usage: _sys_clean_nvm_default_version <nvm-dir>
 _sys_clean_nvm_default_version() {
   emulate -L zsh
-  local nvm_dir="${1:-}" alias_file alias_value resolved=""
+  local nvm_dir="${1:-}" alias_file alias_value resolved="" root node
+  local -i nvm_rc=0
   REPLY=""
   alias_file="$nvm_dir/alias/default"
   [[ -f "$alias_file" && ! -L "$alias_file" && -r "$alias_file" ]] \
     || return 1
   alias_value="$(<"$alias_file")" || return 1
   alias_value="${alias_value%%$'\n'*}"
-  if [[ "$alias_value" == v<->.<->.<-> ]]; then
-    resolved="$alias_value"
+  if [[ "$alias_value" == (v|)<->.<->.<-> ]]; then
+    resolved="v${alias_value#v}"
   elif (( ${+functions[nvm]} )); then
-    resolved=$(nvm version default </dev/null 2>/dev/null) || return 1
+    resolved=$(nvm version default </dev/null 2>/dev/null) || nvm_rc=$?
+    (( nvm_rc == 130 || nvm_rc == 143 )) && return $nvm_rc
+    (( nvm_rc == 0 )) || return 1
   fi
-  [[ "$resolved" == v<->.<->.<-> \
-    && -d "$nvm_dir/versions/node/$resolved" ]] || return 1
+  root="$nvm_dir/versions/node"
+  node="$root/$resolved/bin/node"
+  [[ "$resolved" == v<->.<->.<-> && -f "$node" && -x "$node" ]] || return 1
+  root="${root:P}"
+  node="${node:P}"
+  [[ "$node" != "$root"/* || "$node" == "$root/$resolved"/* ]] || return 1
   REPLY="$resolved"
+}
+
+# reply: one element per nvm alias, the default included: its file, a NUL and
+# its text. Status 1 when the inventory is incomplete, 130 or 143 when it was
+# interrupted. find reports a directory that it cannot read, which a recursive
+# glob leaves out without a word.
+# Usage: _sys_clean_nvm_alias_inventory <nvm-dir>
+_sys_clean_nvm_alias_inventory() {
+  emulate -L zsh
+  local inventory="" entry text
+  local -a aliases=()
+  local -i inventory_rc=0
+  reply=()
+  inventory=$(_sys_run_native_probe 5 1048576 find \
+    "${1:-}/alias" -print0 2>/dev/null) || inventory_rc=$?
+  (( inventory_rc == 130 || inventory_rc == 143 )) && return $inventory_rc
+  (( inventory_rc == 0 )) && [[ "$inventory" == *$'\0' ]] || return 1
+  for entry in "${(@0)${inventory%$'\0'}}"; do
+    [[ ! -L "$entry" ]] || return 1
+    if [[ -d "$entry" ]]; then
+      [[ -r "$entry" && -x "$entry" ]] || return 1
+      continue
+    fi
+    [[ -f "$entry" && -r "$entry" ]] || return 1
+    text="$(<"$entry")" || return 1
+    aliases+=("$entry"$'\0'"$text")
+  done
+  reply=("${(@o)aliases}")
 }
 
 # reply: the superseded nvm runtimes below <versions-root>, as vX.Y.Z names:
 # each installed runtime older than the default on the default's major line
-# that no nvm alias or project checkout selects, that this shell's PATH does
-# not use, that runs no process, and whose global npm packages the default
-# runtime already holds. A project pin file that cannot be inspected counts
-# as selecting every such runtime. Other release lines and newer runtimes
-# stay. REPLY: the default version. Status 1 when the default cannot be
-# determined, 3 when running executables cannot be determined, and 130 or
-# 143 when an observation was interrupted.
+# that no nvm alias or project checkout selects, that this shell's PATH and
+# active node do not use, that runs no process, and whose global npm packages
+# the default runtime already holds. A pin file or project directory that
+# cannot be inspected counts as selecting every such runtime. Other release
+# lines and newer runtimes stay. REPLY: the default version. Status 1 when the
+# default cannot be determined, 3 when running executables cannot be
+# determined, and 130 or 143 when an observation was interrupted. A caller
+# that declares _sys_clean_nvm_aliases receives the alias inventory in it.
 # Usage: _sys_clean_nvm_candidates <nvm-dir> <versions-root>
 _sys_clean_nvm_candidates() {
   emulate -L zsh
   local nvm_dir="${1:-}" root="${2:-}" default_version entry version
-  local alias_file alias_target alias_inventory running
+  local alias_file alias_target running active_node used
   local -a alias_files=() alias_targets=()
+  local -aU used_paths=()
   local -i alias_index=0 observation_rc=0 pin_rc=0
   local -a candidates=() default_packages=() packages=() missing=()
   local -a running_executables=()
+  # A partial alias inventory cannot prove that a runtime is unselected. It
+  # comes first, so that a default that changes afterwards differs from it.
+  _sys_clean_nvm_alias_inventory "$nvm_dir" || return $?
+  (( ! ${+_sys_clean_nvm_aliases} )) || _sys_clean_nvm_aliases=("${reply[@]}")
+  for entry in "${reply[@]}"; do
+    alias_file="${entry%%$'\0'*}"
+    [[ "$alias_file" != "$nvm_dir/alias/default" ]] || continue
+    alias_target="${entry#*$'\0'}"
+    alias_files+=("$alias_file")
+    alias_targets+=("${alias_target%%$'\n'*}")
+  done
   reply=()
   _sys_clean_nvm_default_version "$nvm_dir" || return $?
   default_version="$REPLY"
   _sys_nvm_global_packages "$root/$default_version" || return 1
   default_packages=("${reply[@]}")
   reply=()
-  # A partial alias inventory cannot prove that a runtime is unselected.
-  # find reports failed directory reads; a recursive glob silently omits them.
-  alias_inventory=$(_sys_run_bounded_probe 5 1048576 find \
-    "$nvm_dir/alias" -print0 </dev/null 2>/dev/null) || observation_rc=$?
-  (( observation_rc == 130 || observation_rc == 143 )) && return $observation_rc
-  (( observation_rc == 0 )) || return 1
-  [[ "$alias_inventory" == *$'\0' ]] || return 1
-  alias_inventory="${alias_inventory%$'\0'}"
-  for alias_file in "${(@0)alias_inventory}"; do
-    [[ ! -L "$alias_file" ]] || return 1
-    if [[ -d "$alias_file" ]]; then
-      [[ -r "$alias_file" && -x "$alias_file" ]] || return 1
-      continue
-    fi
-    [[ -f "$alias_file" && -r "$alias_file" ]] || return 1
-    [[ "$alias_file" != "$nvm_dir/alias/default" ]] || continue
-    alias_target="$(<"$alias_file")" || return 1
-    alias_files+=("$alias_file")
-    alias_targets+=("${alias_target%%$'\n'*}")
+  # PATH may spell a runtime directory in another way or reach it through a
+  # link, and the active node may itself link into a runtime. :P applies ..
+  # after links, as the kernel does, where :A applies it before them. Only
+  # existing paths are resolved: Zsh 5.8 follows a link loop without end.
+  for used in "${path[@]}"; do
+    [[ -d "$used" ]] && used_paths+=("${used:P}")
   done
+  active_node=$(builtin whence -p node 2>/dev/null) \
+    && used_paths+=("${active_node:P}")
   for entry in "$root"/v<->.<->.<->(Nn/); do
     version="${entry:t}"
     [[ ! -L "$entry" && -O "$entry" ]] || continue
@@ -897,12 +1013,16 @@ _sys_clean_nvm_candidates() {
       _sys_verbose_dim "Keeping $version: $(_sys_display_escape "${REPLY/#$HOME/~}") could not be inspected for a pin."
       continue
     fi
-    if (( ${path[(Ie)$root/$version/bin]} \
-      || ${path[(Ie)$nvm_dir/versions/node/$version/bin]} )); then
+    for used in "${used_paths[@]}"; do
+      [[ "$used/" == "$entry"/* || "$used" -ef "$entry/bin" \
+        || "$used" -ef "$entry/bin/node" ]] || continue
       _sys_verbose_dim "Keeping $version: this shell's PATH uses it."
+      continue 2
+    done
+    _sys_nvm_global_packages "$entry" || {
+      _sys_verbose_dim "Keeping $version: its global npm packages could not be read."
       continue
-    fi
-    _sys_nvm_global_packages "$entry" || continue
+    }
     packages=("${reply[@]}")
     missing=("${(@)packages:|default_packages}")
     if (( ${#missing} > 0 )); then
@@ -914,7 +1034,7 @@ _sys_clean_nvm_candidates() {
   REPLY="$default_version"
   reply=()
   (( ${#candidates} > 0 )) || return 0
-  _sys_clean_running_executables || observation_rc=$?
+  _sys_clean_running_programs || observation_rc=$?
   running_executables=("${reply[@]}")
   reply=()
   (( observation_rc == 130 || observation_rc == 143 )) && return $observation_rc
@@ -964,7 +1084,7 @@ _sys_clean_nvm_targets() {
 
 _sys_disabled_snap_revisions() {
   local output
-  output=$(LC_ALL=C _sys_run_with_timeout 20 snap list --all 2>/dev/null)
+  output=$(LC_ALL=C _sys_run_native_probe 20 1048576 snap list --all 2>/dev/null)
   local rc=$?
   (( rc != 0 )) && return "$rc"
   # Only the Notes column marks a revision as disabled.
@@ -981,7 +1101,7 @@ _sys_validate_disabled_snap_revisions() {
 
   local record name rev extra
   for record in "${(@f)disabled_snaps}"; do
-    read -r name rev extra <<< "$record"
+    IFS=' ' read -r name rev extra <<< "$record"
     [[ -z "$extra" && "$name" =~ '^[[:alnum:]][[:alnum:]._-]*$' \
       && "$rev" =~ '^[0-9]+$' ]] || {
       _sys_error "Invalid disabled Snap record; refusing the cleanup plan."
@@ -1006,7 +1126,7 @@ _sys_remove_disabled_snap_revisions() {
   local -a operations=()
   local planned_name planned_revision planned_record
   for planned_record in "${(@f)disabled_snaps}"; do
-    read -r planned_name planned_revision <<< "$planned_record"
+    IFS=' ' read -r planned_name planned_revision <<< "$planned_record"
     operations+=("snap remove $planned_name --revision=$planned_revision")
   done
   _sys_privilege_authorize "${operations[@]}" || {
@@ -1024,7 +1144,7 @@ _sys_remove_disabled_snap_revisions() {
   reply=()
   for record in "${snap_records[@]}"; do
     (( ++revision_index ))
-    read -r name rev <<< "$record"
+    IFS=' ' read -r name rev <<< "$record"
     [[ "$name" =~ '^[[:alnum:]][[:alnum:]._-]*$' \
       && "$rev" =~ '^[0-9]+$' ]] || {
       _sys_error "Invalid disabled Snap record; refusing to remove it."
@@ -1107,7 +1227,7 @@ _sys_clean_step_apt_cache() {
 }
 
 _sys_clean_step_homebrew() {
-  if ! command -v brew &>/dev/null; then
+  if ! _sys_tool_available brew; then
     _sys_report_result skipped "not installed" \
       "Homebrew not installed, skipping."
     return 0
@@ -1143,7 +1263,7 @@ _sys_clean_step_npm_cache() {
 
   local expected_cache="${1:-}"
   local cache_dir
-  cache_dir=$(_sys_clean_npm_cache_dir) || return 1
+  cache_dir=$(_sys_clean_npm_cache_dir) || return $?
   [[ -n "$expected_cache" && "$cache_dir" == "$expected_cache" ]] || {
     _sys_error "npm cache path changed after confirmation."
     return 1
@@ -1169,7 +1289,7 @@ _sys_clean_step_uv_cache() {
   local uv_program="$REPLY"
   local expected_cache="${1:-}"
   local cache_dir
-  cache_dir=$(_sys_clean_uv_cache_dir) || return 1
+  cache_dir=$(_sys_clean_uv_cache_dir) || return $?
   [[ -n "$expected_cache" && "$cache_dir" == "$expected_cache" ]] || {
     _sys_error "uv cache path changed after confirmation."
     return 1
@@ -1181,6 +1301,8 @@ _sys_clean_step_uv_cache() {
     return 1
   }
   _sys_clean_uv_cache_layout "$cache_dir" || {
+    local -i layout_rc=$?
+    (( layout_rc == 130 || layout_rc == 143 )) && return $layout_rc
     _sys_error "The confirmed uv cache directory no longer has its CACHEDIR.TAG."
     return 1
   }
@@ -1191,16 +1313,18 @@ _sys_clean_step_uv_cache() {
 _sys_clean_step_pip_cache() {
   local REPLY pip_display
   local -a reply=() pip_command=()
-  if ! _sys_clean_pip_command; then
+  _sys_clean_pip_command || {
+    local -i pip_rc=$?
+    (( pip_rc == 130 || pip_rc == 143 )) && return $pip_rc
     _sys_report_result skipped "not installed" "pip not installed, skipping."
     return 0
-  fi
+  }
   pip_command=("${reply[@]}")
   pip_display="$REPLY"
 
   local expected_cache="${1:-}"
   local cache_dir
-  cache_dir=$(_sys_clean_pip_cache_dir) || return 1
+  cache_dir=$(_sys_clean_pip_cache_dir) || return $?
   [[ -n "$expected_cache" && "$cache_dir" == "$expected_cache" ]] || {
     _sys_error "pip cache path changed after confirmation."
     return 1
@@ -1238,7 +1362,7 @@ _sys_clean_step_precommit_cache() {
   }
   # gc removes only the hook repositories that no known config still uses.
   _sys_run_logged "pre-commit gc" \
-    env PRE_COMMIT_HOME="$cache_dir" pre-commit gc
+    command env PRE_COMMIT_HOME="$cache_dir" pre-commit gc
 }
 
 # REPLY: the root of a "<root>|<names>" scope; reply: its names. Status 1
@@ -1261,13 +1385,14 @@ _sys_clean_split_version_scope() {
 # own pruning, is skipped, and one that is no longer superseded is refused as
 # a failure. The target is resolved before the first name and again after
 # every removal, because an updater can select another planned release while
-# an earlier one is being removed. A target that cannot be resolved again
-# stops the step and names what was removed and what was not run.
+# an earlier one is being removed; running programs are listed before each
+# resolution. A target that cannot be resolved again stops the step and names
+# what was removed and what was not run.
 # Usage: _sys_clean_step_releases <label> <confirmed-root>|<names>
 _sys_clean_step_releases() {
   local label="${1:-}" REPLY expected_root name target
-  local -a reply=() names=() current=() removed=()
-  local -i failures=0 plan_index=0 stale=1 targets_rc=0
+  local -a reply=() names=() current=() removed=() _sys_clean_held_programs=()
+  local -i failures=0 plan_index=0 stale=1 targets_rc=0 _sys_clean_held_status=0
   _sys_clean_split_version_scope "${2:-}" || {
     _sys_error "Invalid $label plan record."
     return 1
@@ -1280,7 +1405,8 @@ _sys_clean_step_releases() {
     target="$expected_root/$name"
     if (( stale )); then
       targets_rc=0
-      _sys_clean_release_targets "$label" || targets_rc=$?
+      _sys_clean_hold_running_programs \
+        && _sys_clean_release_targets "$label" || targets_rc=$?
       if (( targets_rc != 0 )) || [[ "$REPLY" != "$expected_root" ]]; then
         if (( targets_rc == 130 || targets_rc == 143 )); then
           _sys_warn "$label revalidation interrupted (status $targets_rc)."
@@ -1297,7 +1423,8 @@ _sys_clean_step_releases() {
       current=("${reply[@]}")
       stale=0
     fi
-    [[ -e "$target" || -L "$target" ]] || continue
+    [[ -e "$target" || -L "$target" ]] || _sys_path_hidden "$target" \
+      || continue
     if (( ! ${current[(Ie)$target]} )); then
       _sys_error "$(_sys_display_escape "$name") is no longer superseded; it was kept."
       (( ++failures ))
@@ -1382,12 +1509,6 @@ _sys_clean_step_awscli_bundles() {
     for name in "${names[@]}"; do operations+=("rm -rf -- $expected_root/$name"); done
     _sys_privilege_authorize "${operations[@]}" || return $?
     privilege_prefix=("${reply[@]}")
-    _sys_clean_awscli_root \
-      && [[ "$REPLY" == "$expected_root" && "${reply[1]}" == "$version" \
-        && "${reply[2]}" == "$owner" ]] || {
-      _sys_error "The AWS CLI selection changed during authentication; no bundle was removed."
-      return 1
-    }
   fi
   _sys_clean_awscli_superseded "$expected_root" "$version" "$owner" \
     || superseded_rc=$?
@@ -1406,6 +1527,14 @@ _sys_clean_step_awscli_bundles() {
       return 1
       ;;
   esac
+  # Authentication and the listing of running programs take time, so the
+  # selection that the removal relies on is read again after both.
+  _sys_clean_awscli_root \
+    && [[ "$REPLY" == "$expected_root" && "${reply[1]}" == "$version" \
+      && "${reply[2]}" == "$owner" ]] || {
+    _sys_error "The AWS CLI selection changed during revalidation; no bundle was removed."
+    return 1
+  }
 
   for name in "${names[@]}"; do
     target="$expected_root/$name"
@@ -1459,12 +1588,17 @@ _sys_clean_step_awscli_bundles() {
 
 # Removes the planned superseded nvm runtimes below the confirmed root.
 # Planned versions follow the rules of _sys_clean_step_releases; the default
-# runtime and every other release line stay installed.
+# runtime and every other release line stay installed. The alias, project pin,
+# and package checks can take seconds, so running programs are listed again
+# after them: a program that started meanwhile keeps its runtime. That listing
+# can take seconds too, so the runtime also stays when the aliases are no longer
+# the ones that the selection read, or can no longer be read in full.
 # Usage: _sys_clean_step_nvm_runtimes <confirmed-root>|<versions>
 _sys_clean_step_nvm_runtimes() {
-  local REPLY expected_root name target
-  local -a reply=() names=() current=() removed=()
-  local -i failures=0 plan_index=0
+  local REPLY expected_root name target running
+  local -a reply=() names=() current=() removed=() _sys_clean_held_programs=()
+  local -a _sys_clean_nvm_aliases=()
+  local -i failures=0 plan_index=0 _sys_clean_held_status=0
   _sys_clean_split_version_scope "${1:-}" || {
     _sys_error "Invalid Node.js runtimes plan record."
     return 1
@@ -1479,9 +1613,18 @@ _sys_clean_step_nvm_runtimes() {
       (( ++failures ))
       continue
     fi
-    [[ -e "$target" || -L "$target" ]] || continue
+    [[ -e "$target" || -L "$target" ]] || _sys_path_hidden "$target" \
+      || continue
     local -i targets_rc=0
-    _sys_clean_nvm_targets || targets_rc=$?
+    _sys_clean_hold_running_programs && _sys_clean_nvm_targets \
+      && _sys_clean_hold_running_programs \
+      && (( _sys_clean_held_status == 0 )) || targets_rc=$?
+    if (( targets_rc == 0 )); then
+      current=("${reply[@]}")
+      _sys_clean_nvm_alias_inventory "${NVM_DIR:-$HOME/.nvm}" || targets_rc=$?
+      [[ "${(pj:\0\0:)reply}" == "${(pj:\0\0:)_sys_clean_nvm_aliases}" ]] \
+        || current=()
+    fi
     if (( targets_rc != 0 )); then
       if (( targets_rc == 130 || targets_rc == 143 )); then
         _sys_warn "Node.js runtime revalidation interrupted (status $targets_rc)."
@@ -1497,7 +1640,9 @@ _sys_clean_step_nvm_runtimes() {
       _sys_error "nvm runtime path changed after confirmation."
       return 1
     }
-    current=("${reply[@]}")
+    for running in "${_sys_clean_held_programs[@]}"; do
+      [[ "$running" == "$target"/* ]] && current=()
+    done
     if (( ! ${current[(Ie)$name]} )); then
       _sys_error "Node.js $name is no longer superseded; it was kept."
       (( ++failures ))
@@ -1579,19 +1724,28 @@ _sys_clean_split_static_scope() {
 }
 
 # REPLY: the validated directory of the static <scope> of <label>, when it
-# exists and may be a cleanup target; reply: its planned identity. Status 1
-# after an error for a malformed record or a refused directory, and 3 when
-# the directory is gone, so nothing is left to clean.
+# holds entries and may be a cleanup target; reply: its planned identity.
+# Status 1 after an error for a malformed record or a directory that is
+# refused, replaced, hidden or cannot be listed, and 3 when the directory is
+# gone or empty, so nothing is left to clean.
 # Usage: _sys_clean_static_target <label> <scope>
 _sys_clean_static_target() {
   local identity
+  local -a entries=()
   _sys_clean_split_static_scope "${2:-}" || {
     _sys_error "Invalid ${1:-} plan record."
     return 1
   }
   identity="${reply[1]}"
-  [[ -d "$REPLY" ]] || return 3
+  [[ -e "$REPLY" || -L "$REPLY" ]] || _sys_path_hidden "$REPLY" || return 3
   _sys_clean_validate_user_path "$REPLY" || return 1
+  [[ -r "$REPLY" && -x "$REPLY" ]] || {
+    _sys_error "The confirmed $1 directory could not be read; nothing was removed."
+    return 1
+  }
+  _sys_clean_static_unchanged "$1" "$REPLY" "$identity" || return 1
+  entries=("$REPLY"/*(ND))
+  (( ${#entries} > 0 )) || return 3
   reply=("$identity")
 }
 
@@ -1630,7 +1784,9 @@ _sys_clean_step_rust_downloads() {
   _sys_clean_static_unchanged "Rust downloads" "$rustup_downloads" \
     "${reply[1]}" || return 1
   command rm -rf -- "$rustup_downloads"/*(ND) || {
+    local -i cleanup_rc=$?
     _sys_error "Some rustup download cache entries could not be removed."
+    (( cleanup_rc == 130 || cleanup_rc == 143 )) && return $cleanup_rc
     return 1
   }
   _sys_report_result done "download cache cleared" \
@@ -1653,9 +1809,12 @@ _sys_clean_step_cargo_cache() {
     return 0
   fi
   (( target_rc == 0 )) || return 1
-  local cargo_cache="$REPLY" identity="${reply[1]}" cache_size
-  cache_size=$(command du -sh -- "$cargo_cache" 2>/dev/null \
-    | command awk '{print $1}')
+  local cargo_cache="$REPLY" identity="${reply[1]}" usage cache_size ignored
+  local -i usage_rc=0
+  usage=$(_sys_run_native_probe 15 4096 du -sh -- "$cargo_cache" 2>/dev/null) \
+    || usage_rc=$?
+  (( usage_rc == 130 || usage_rc == 143 )) && return $usage_rc
+  IFS=$' \t' read -r cache_size ignored <<< "$usage"
   # Measuring a large cache takes time, so the identity is compared after it.
   _sys_clean_static_unchanged "Cargo registry cache" "$cargo_cache" \
     "$identity" || return 1
@@ -1681,7 +1840,7 @@ _sys_clean_step_go_modcache() {
   _sys_dim "May take several minutes for large module caches."
   local expected_cache="${1:-}"
   local cache_dir
-  cache_dir=$(_sys_clean_go_cache_dir) || return 1
+  cache_dir=$(_sys_clean_go_cache_dir) || return $?
   [[ -n "$expected_cache" && "$cache_dir" == "$expected_cache" ]] || {
     _sys_error "Go module cache path changed after confirmation."
     return 1
@@ -1758,14 +1917,16 @@ _sys_clean_step_temp_files() {
 # that says why it is skipped: the probe failed, the validator refused the
 # directory, which it reports with --quiet, or the directory lacks its
 # layout signature. An absent cache has nothing to clean and is skipped
-# silently.
+# silently. Status 130 or 143 when an observation was interrupted.
 # Usage: _sys_clean_plan_cache <label> <dir-function> [<layout-function> <signature>]
 _sys_clean_plan_cache() {
   local label="${1:-}" dir_function="${2:-}" layout_function="${3:-}"
   local signature="${4:-}" cache_dir REPLY
   local -i cache_rc=0
   cache_dir=$("$dir_function" --quiet) || cache_rc=$?
-  if (( cache_rc == 3 )); then
+  if (( cache_rc == 130 || cache_rc == 143 )); then
+    return $cache_rc
+  elif (( cache_rc == 3 )); then
     _sys_warn "Skipping $label: $cache_dir"
     return 0
   elif (( cache_rc != 0 )); then
@@ -1773,7 +1934,10 @@ _sys_clean_plan_cache() {
     return 0
   fi
   [[ -d "$cache_dir" ]] || return 0
-  if [[ -n "$layout_function" ]] && ! "$layout_function" "$cache_dir"; then
+  [[ -z "$layout_function" ]] || "$layout_function" "$cache_dir" || cache_rc=$?
+  if (( cache_rc == 130 || cache_rc == 143 )); then
+    return $cache_rc
+  elif (( cache_rc != 0 )); then
     _sys_clean_display_path "$cache_dir"
     _sys_warn "Skipping $label: $REPLY has no $signature."
     return 0
@@ -1809,21 +1973,28 @@ _sys_clean_plan() {
   local cache_dir
   # A failed cache probe omits only that tool's step, for example when the
   # tool is a lazy shell function that the timeout helper cannot execute.
-  # Nothing is removed for a cache whose directory cannot be resolved.
+  # Nothing is removed for a cache whose directory cannot be resolved. An
+  # interrupted probe ends the plan with its status.
   # A Windows npm that WSL reaches through its appended Windows PATH is not
   # this host's npm.
-  _sys_tool_available npm \
-    && _sys_clean_plan_cache "npm cache" _sys_clean_npm_cache_dir
-  _sys_tool_available uv \
-    && _sys_clean_plan_cache "uv cache" _sys_clean_uv_cache_dir \
-      _sys_clean_uv_cache_layout "uv CACHEDIR.TAG"
-  if _sys_clean_pip_command; then
-    if cache_dir=$(_sys_clean_pip_cache_dir); then
-      [[ -d "$cache_dir" ]] && print -r -- "pip cache|$cache_dir"
-    else
+  if _sys_tool_available npm; then
+    _sys_clean_plan_cache "npm cache" _sys_clean_npm_cache_dir || return $?
+  fi
+  if _sys_tool_available uv; then
+    _sys_clean_plan_cache "uv cache" _sys_clean_uv_cache_dir \
+      _sys_clean_uv_cache_layout "uv CACHEDIR.TAG" || return $?
+  fi
+  local -i pip_rc=0
+  _sys_clean_pip_command || pip_rc=$?
+  if (( pip_rc == 0 )); then
+    cache_dir=$(_sys_clean_pip_cache_dir) || pip_rc=$?
+    if (( pip_rc == 1 )); then
       _sys_warn "Skipping pip cache: its directory could not be resolved."
+    elif (( pip_rc == 0 )) && [[ -d "$cache_dir" ]]; then
+      print -r -- "pip cache|$cache_dir"
     fi
   fi
+  (( pip_rc == 130 || pip_rc == 143 )) && return $pip_rc
   if _sys_tool_available pre-commit; then
     if cache_dir=$(_sys_clean_precommit_cache_dir); then
       [[ -d "$cache_dir" ]] && print -r -- "pre-commit cache|$cache_dir"
@@ -1888,15 +2059,16 @@ _sys_clean_plan() {
   fi
 
   if [[ "$mode" == "deep" ]]; then
-    command -v brew &>/dev/null \
+    _sys_tool_available brew \
       && print -r -- "Homebrew cleanup|brew cleanup --prune=all"
     if _sys_tool_available rustup \
       && [[ -d "${RUSTUP_HOME:-$HOME/.rustup}/downloads" ]]; then
       _sys_clean_plan_static "Rust downloads" "${RUSTUP_HOME:-$HOME/.rustup}/downloads"
     fi
-    _sys_tool_available go \
-      && _sys_clean_plan_cache "Go module cache" _sys_clean_go_cache_dir \
-        _sys_clean_go_cache_layout "cache/download directory"
+    if _sys_tool_available go; then
+      _sys_clean_plan_cache "Go module cache" _sys_clean_go_cache_dir \
+        _sys_clean_go_cache_layout "cache/download directory" || return $?
+    fi
   fi
   return 0
 }
@@ -2107,14 +2279,14 @@ _sys_clean_mode_summary() {
   local -a parts=()
   case "${1:-}" in
     quick)
-      parts=("package and language caches" "superseded tool versions")
+      parts=("package, language and Cargo registry caches" "superseded tool versions")
       _sys_has_systemd && parts+=("old journal logs")
       _sys_has_capability "os:linux" && parts+=("thumbnails")
       parts+=("the user temporary cache")
       ;;
     deep-extra)
-      command -v brew &>/dev/null && parts+=("Homebrew cleanup")
-      parts+=("Rust and Go caches")
+      _sys_tool_available brew && parts+=("Homebrew cleanup")
+      parts+=("rustup downloads" "the Go module cache")
       ;;
     *) return 2 ;;
   esac
@@ -2137,11 +2309,14 @@ _sys_clean_system_main() {
   local REPLY
   local -a reply=()
 
+  # Taken here because a snapshot taken by the plan's subshell would be lost.
+  _sys_capabilities_ensure || return 1
+
   # The protected roots come from the caller's directory once, before any
-  # probe; the plan and every step's revalidation reuse them.
+  # cache probe; the plan and every step's revalidation reuse them.
   local -a _sys_clean_protected_cache=()
   local -i _sys_clean_protected_ready=0
-  _sys_clean_resolve_protected_roots
+  _sys_clean_resolve_protected_roots || return $?
   _sys_clean_protected_cache=("${reply[@]}")
   _sys_clean_protected_ready=1
 
@@ -2314,9 +2489,12 @@ clean-journal() {
   _sys_header "Journal Cleanup Plan"
 
   local before_size
-  before_size=$(_sys_run_with_timeout 5 journalctl --disk-usage 2>/dev/null \
-    | command grep -oE '[0-9]+([.][0-9]+)?([KMGTPE](i?B)?|B)' \
-    | command head -1)
+  local -i size_rc=0
+  before_size=$(_sys_diag_journal_size 2>/dev/null) || size_rc=$?
+  if (( size_rc == 130 || size_rc == 143 )); then
+    _sys_warn "Journal size inspection interrupted (status $size_rc)."
+    return $size_rc
+  fi
   _sys_info "Current journal size: ${before_size:-unknown}"
   _sys_info "Target: journal entries older than 3 days."
   (( dry_run )) && {
@@ -2361,10 +2539,11 @@ clean-journal() {
   }
 
   local after_size
-  after_size=$(_sys_run_with_timeout 5 journalctl --disk-usage 2>/dev/null \
-    | command grep -oE '[0-9]+([.][0-9]+)?([KMGTPE](i?B)?|B)' \
-    | command head -1)
+  size_rc=0
+  after_size=$(_sys_diag_journal_size 2>/dev/null) || size_rc=$?
   _sys_success "Journal cleaned. Now: ${after_size:-unknown}"
+  (( size_rc == 130 || size_rc == 143 )) && return $size_rc
+  return 0
 }
 
 clean-snaps() {
@@ -2430,7 +2609,7 @@ clean-snaps() {
   scope="$REPLY"
   _sys_header "Snap Cleanup Plan"
   for line in "${snap_lines[@]}"; do
-    read -r name rev <<< "$line"
+    IFS=' ' read -r name rev <<< "$line"
     (( ++plan_index ))
     plan_rows+=("$plan_index"$'\t'"$name"$'\t'"$rev")
   done
@@ -2549,8 +2728,17 @@ clean-system() {
       else
         printf "? Select mode [1/2/c]: " >&2
       fi
-      read -r choice
-      case "${choice:l}" in
+      local -i read_rc=0
+      read -r choice || read_rc=$?
+      if (( read_rc != 0 )); then
+        _sys_blank
+        (( read_rc == 130 || read_rc == 143 )) && return $read_rc
+        _sys_error "The cleanup mode could not be read; pass --quick or --deep."
+        return 1
+      fi
+      # The answers are ASCII; a Turkish locale would fold I to a dotless i.
+      () { local LC_ALL=C; choice="${choice:l}" }
+      case "$choice" in
         1|quick)   mode="quick" ;;
         2|d|deep)  mode="deep" ;;
         *) _sys_info "Cancelled."; return 0 ;;

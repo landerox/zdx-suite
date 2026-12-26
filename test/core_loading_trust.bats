@@ -81,6 +81,7 @@ _core_resolve_all='
 # --- Compiled companions of user files ---------------------------------------
 
 @test "core loading: an untrusted compiled companion of the configuration never runs" {
+  use_test_accounts shared
   local config="$TRUST_HOME/.config/zdx/config.zsh"
   printf '%s\n' 'typeset -g ZDX_TRUST_PROBE=text' > "$config"
   chmod -- 600 "$config"
@@ -172,31 +173,31 @@ _core_resolve_all='
   local copy="$TEST_TEMP_DIR/companion-copy"
   mkdir -p "$copy/functions"
   cp "$TEST_SUITE_ROOT/functions.zsh" "$copy/"
-  printf '%s\n' 'dev-menu() { print -r -- inside-body; }' > "$copy/functions/dev-menu.zsh"
-  touch -t 200001010000 "$copy/functions/dev-menu.zsh"
+  printf '%s\n' 'zdx zdx-menu() { print -r -- inside-body; }' > "$copy/functions/zdx-menu.zsh"
+  touch -t 200001010000 "$copy/functions/zdx-menu.zsh"
   _core_compile "$(printf '%s\n' 'print -r -- ran >> "$HOME/outside-ran"' \
-    'dev-menu() { print -r -- outside-body; }')" dev-menu.zsh "$TEST_TEMP_DIR/outside"
-  ln -s "$TEST_TEMP_DIR/outside/dev-menu.zsh.zwc" "$copy/functions/dev-menu.zsh.zwc"
+    'zdx zdx-menu() { print -r -- outside-body; }')" zdx-menu.zsh "$TEST_TEMP_DIR/outside"
+  ln -s "$TEST_TEMP_DIR/outside/zdx-menu.zsh.zwc" "$copy/functions/zdx-menu.zsh.zwc"
 
   run env -u TEST_TEMP_DIR -u BATS_TEST_DIRNAME ZDX_LAZY_LOAD=1 zsh -f -c '
     emulate -R zsh
     source "$1/functions.zsh" || exit 90
-    dev-menu 2> "$HOME/call.err"
-    print -r -- "dev-menu=$?"
+    zdx 2> "$HOME/call.err"
+    print -r -- "zdx=$?"
     print -r -- "$(<"$HOME/call.err")"
   ' _ "$copy"
   [ "$status" -eq 0 ]
-  [ "$output" = $'dev-menu=1\nzdx: failed to resolve lazy command dev-menu' ]
+  [ "$output" = $'zdx=1\nzdx: failed to resolve lazy command zdx' ]
   [ ! -e "$HOME/outside-ran" ]
 
   # A compiled companion that is a regular file of the checkout still loads.
-  rm -f -- "$copy/functions/dev-menu.zsh.zwc"
-  _core_compile 'dev-menu() { print -r -- compiled-inside-body; }' dev-menu.zsh \
+  rm -f -- "$copy/functions/zdx-menu.zsh.zwc"
+  _core_compile 'zdx zdx-menu() { print -r -- compiled-inside-body; }' zdx-menu.zsh \
     "$copy/functions"
   run env -u TEST_TEMP_DIR -u BATS_TEST_DIRNAME ZDX_LAZY_LOAD=1 zsh -f -c '
     emulate -R zsh
     source "$1/functions.zsh" || exit 90
-    dev-menu
+    zdx
   ' _ "$copy"
   [ "$status" -eq 0 ]
   [ "$output" = compiled-inside-body ]

@@ -58,13 +58,14 @@ _sys_ports_normalize_port() {
 }
 
 _sys_ports_backend() {
-  local ports_backend
+  local ports_backend REPLY
+  local -a reply=()
   ports_backend=$(_sys_capability_value ports_backend) || return 1
 
   case "$ports_backend" in
     lsof|ss)
-      if ! command -v "$ports_backend" &>/dev/null; then
-        _sys_error "The selected port backend requires $ports_backend."
+      if ! _sys_tool_program "$ports_backend"; then
+        _sys_error "The selected port backend requires $ports_backend${reply[1]:+, not a ${reply[1]}}."
         return 1
       fi
       print -r -- "$ports_backend"
@@ -80,24 +81,43 @@ _sys_ports_backend() {
   esac
 }
 
+# lsof exits 1 without output when no socket matched. Rows with that status
+# come from a listing that hit an error, so they are not an inventory. A
+# bounded probe drops the output of a failed command, so a shell prints lsof's
+# own status as a last line of three characters. The limit allows for those five
+# bytes above its 1 MiB.
 _sys_ports_lsof_output() {
-  local tcp_output="" udp_output=""
-  local tcp_rc=0 udp_rc=0
+  local protocol="" output="" lsof_program="" lsof_rc="" records="" REPLY
+  local -a selection=() reply=()
 
-  tcp_output=$(
-    _sys_run_with_timeout 5 \
-      lsof -nP -iTCP -sTCP:LISTEN -FpcfPn 2>/dev/null
-  ) || tcp_rc=$?
-  (( tcp_rc == 0 || tcp_rc == 1 )) || return "$tcp_rc"
-  udp_output=$(
-    _sys_run_with_timeout 5 \
-      lsof -nP -iUDP -FpcfPn 2>/dev/null
-  ) || udp_rc=$?
-
-  (( udp_rc == 0 || udp_rc == 1 )) || return "$udp_rc"
-  [[ -n "$tcp_output" ]] && print -r -- "$tcp_output"
-  [[ -n "$udp_output" ]] && print -r -- "$udp_output"
-  return 0
+  _sys_tool_program lsof || return 1
+  lsof_program="$REPLY"
+  for protocol in TCP UDP; do
+    selection=("-i$protocol")
+    [[ "$protocol" != TCP ]] || selection+=(-sTCP:LISTEN)
+    lsof_rc=0
+    output=$(_sys_run_bounded_probe 5 1048581 \
+      /bin/sh -c '"$@"; printf "\n%3d\n" "$?"' sh \
+      "$lsof_program" -nP "${selection[@]}" -FpcfPn </dev/null 2>/dev/null) \
+      || lsof_rc=$?
+    if (( lsof_rc == 0 )); then
+      # By index: Zsh needs minutes to trim a long text with a pattern.
+      lsof_rc="${output[-3,-1]// /}"
+      if [[ "$lsof_rc" == <-> ]]; then
+        output="${output[1,-5]}"
+        [[ "$lsof_rc" == 1 && -z "$output" ]] && lsof_rc=0
+      else
+        lsof_rc=1
+      fi
+    fi
+    [[ "$lsof_rc" == 0 ]] || {
+      _sys_action_failure "$lsof_rc" \
+        "lsof failed while listing $protocol sockets (status $lsof_rc)."
+      return "$lsof_rc"
+    }
+    records+="$output"$'\n'
+  done
+  print -r -- "$records"
 }
 
 # stdout TSV: port, protocol, port number, local address, PID, command name.
@@ -157,9 +177,14 @@ _sys_ports_ss_records() {
   local MATCH MBEGIN MEND
   local -a match=() mbegin=() mend=()
   local ss_output
+  local -i ss_rc=0
   ss_output=$(
-    _sys_run_with_timeout 5 env LC_ALL=C ss -H -lntup 2>/dev/null
-  ) || return $?
+    LC_ALL=C _sys_run_native_probe 5 1048576 ss -H -lntup 2>/dev/null
+  ) || {
+    ss_rc=$?
+    _sys_action_failure "$ss_rc" "ss failed while listing sockets (status $ss_rc)."
+    return "$ss_rc"
+  }
 
   local line protocol state recv_queue send_queue local_endpoint
   local peer_endpoint process_data address port_number process_pid command_name
@@ -247,38 +272,14 @@ _sys_ports_validate_record() {
   [[ "$process_pid" == "-" || "$process_pid" == <-> ]]
 }
 
-_sys_ports_record_is_current() {
-  local expected_record="${1:-}"
-  _sys_ports_validate_record "$expected_record" || return 2
-  local -a expected_fields=("${(@ps:\t:)expected_record}")
-
-  local records_output
-  records_output=$(_sys_ports_records) || return $?
-  local current_record
-  local -a current_records=()
-  [[ -n "$records_output" ]] && current_records=("${(@f)records_output}")
-  for current_record in "${current_records[@]}"; do
-    _sys_ports_validate_record "$current_record" || continue
-    local -a current_fields=("${(@ps:\t:)current_record}")
-    if [[ "${current_fields[2]}" == "${expected_fields[2]}" \
-      && "${current_fields[3]}" == "${expected_fields[3]}" \
-      && "${current_fields[4]}" == "${expected_fields[4]}" \
-      && "${current_fields[5]}" == "${expected_fields[5]}" ]]; then
-      return 0
-    fi
-  done
-  return 1
-}
-
 # Resolve a port to one exact listener record. Multiple or hidden owners fail.
+# With an expected record, the same inventory must also still hold its
+# protocol, port, address and PID.
+# Usage: _sys_ports_resolve_port <normalized-port> [protocol] [expected-record]
 _sys_ports_resolve_port() {
-  local raw_port="${1:-}"
+  local port_number="${1:-}"
   local requested_protocol="${2:-}"
-  local port_number
-  port_number=$(_sys_ports_normalize_port "$raw_port") || {
-    _sys_error "Port must be an integer between 1 and 65535."
-    return 2
-  }
+  local expected_record="${3:-}"
 
   if [[ -n "$requested_protocol" ]]; then
     requested_protocol="${requested_protocol:l}"
@@ -306,7 +307,11 @@ _sys_ports_resolve_port() {
       continue
     fi
     matching_pids[${fields[5]}]=1
-    [[ -z "$matched_record" ]] && matched_record="$record"
+    # Everything before the last tab identifies the socket and its owner.
+    [[ -z "$matched_record" ]] \
+      && [[ -z "$expected_record" \
+        || "${record%$'\t'*}" == "${expected_record%$'\t'*}" ]] \
+      && matched_record="$record"
   done
 
   if (( hidden_owner )); then
@@ -322,34 +327,25 @@ _sys_ports_resolve_port() {
     return 1
   fi
 
+  [[ -n "$matched_record" ]] || return 1
   print -r -- "$matched_record"
 }
 
-# A port target (optional fourth and fifth arguments) is resolved again after
-# confirmation so its exactly-one-visible-owner rule holds at signal time.
-# Revalidate the socket record and unique owner after any authentication.
+# Revalidate a selected listener after confirmation and after authentication.
+# One inventory proves both that the port has a single visible owner and that
+# the selected socket still belongs to it. A port target keeps the scope that
+# the user gave; without one, the record names the port and protocol.
 _sys_ports_signal_target_matches() {
   local listener_record="$1" port_target="${2:-}" port_protocol="${3:-}"
   _sys_ports_validate_record "$listener_record" || return 2
   local -a fields=("${(@ps:\t:)listener_record}")
-  local current=""
   if [[ -z "$port_target" ]]; then
     port_target="${fields[3]}"
     port_protocol="${fields[2]}"
   fi
-  if [[ -n "$port_target" ]]; then
-    current=$(_sys_ports_resolve_port "$port_target" "$port_protocol") || {
-      _sys_action_failure "$?" "The listener no longer has one visible owner; no signal was sent."
-      return $?
-    }
-    local -a current_fields=("${(@ps:\t:)current}")
-    [[ "${current_fields[5]:-}" == "${fields[5]:-}" ]] || {
-      _sys_error "The listener changed owner; no signal was sent."
-      return 1
-    }
-  fi
-  _sys_ports_record_is_current "$listener_record" || {
-    _sys_action_failure "$?" "The selected listener changed; no signal was sent."
+  _sys_ports_resolve_port "$port_target" "$port_protocol" "$listener_record" \
+    >/dev/null || {
+    _sys_action_failure "$?" "The selected ${fields[2]}:${fields[3]} listener changed or could not be confirmed; no signal was sent."
     return $?
   }
 }
@@ -406,25 +402,8 @@ _sys_ports_terminate_record() {
     esac
   fi
 
-  if [[ -n "$port_target" ]]; then
-    local current_record=""
-    local -a current_fields=()
-    current_record=$(
-      _sys_ports_resolve_port "$port_target" "$port_protocol"
-    ) || {
-      _sys_action_failure "$?" "Port $port_number no longer resolves to one visible owner; no signal was sent."
-      return $?
-    }
-    current_fields=("${(@ps:\t:)current_record}")
-    [[ "${current_fields[5]:-}" == "$process_pid" ]] || {
-      _sys_error "The ${protocol}:${port_number} listener changed owner; no signal was sent."
-      return 1
-    }
-  fi
-  _sys_ports_record_is_current "$listener_record" || {
-    _sys_action_failure "$?" "The selected ${protocol}:${port_number} listener changed; no signal was sent."
-    return $?
-  }
+  _sys_ports_signal_target_matches \
+    "$listener_record" "$port_target" "$port_protocol" || return $?
   _sys_processes_fingerprint_matches "$fingerprint" || {
     _sys_action_failure "$?" "Process identity changed for PID $process_pid; no signal was sent."
     return $?
@@ -435,7 +414,8 @@ _sys_ports_terminate_record() {
 
 _sys_ports_interactive() {
   local REPLY
-  if ! command -v fzf &>/dev/null; then
+  _sys_capabilities_refresh_for_command || return 1
+  if ! _sys_tool_available fzf; then
     _sys_error "fzf is required for the interactive listener browser."
     _sys_dim "Run sys-ports --list to inspect records without a picker."
     return 1
@@ -554,7 +534,12 @@ _sys_ports_parse_mutation() {
     esac
     shift
   done
+  target_port=$(_sys_ports_normalize_port "$target_port") || {
+    _sys_error "Port must be an integer between 1 and 65535."
+    return 2
+  }
 
+  _sys_capabilities_refresh_for_command || return 1
   local listener_record
   listener_record=$(
     _sys_ports_resolve_port "$target_port" "$requested_protocol"
@@ -586,6 +571,7 @@ sys-ports() {
         _sys_error "--list must be the only argument."
         return 2
       }
+      _sys_capabilities_refresh_for_command || return 1
       local records_output
       records_output=$(_sys_ports_records) || return $?
       if [[ -n "$records_output" ]]; then

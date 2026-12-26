@@ -282,3 +282,58 @@ EOF
   [ "$status" -eq 0 ]
   [[ "$output" == *"APT update plan completed; no package changes were needed."* ]]
 }
+
+@test "sys APT recovery: any changed package in either summary is an update" {
+  local none='0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.'
+  # upgrade summary | autoremove summary | outcome and detail
+  local rows=(
+    "$none|$none|current:no package changes"
+    "0 upgraded, 0 newly installed, 2 reinstalled, 0 to remove and 0 not upgraded.|$none|updated:0 upgraded, 0 newly installed, 2 reinstalled, 0 removed"
+    "0 upgraded, 0 newly installed, 3 downgraded, 0 to remove and 0 not upgraded.|$none|updated:0 upgraded, 0 newly installed, 3 downgraded, 0 removed"
+    "$none|0 upgraded, 1 newly installed, 0 to remove and 0 not upgraded.|updated:0 upgraded, 1 newly installed, 0 removed"
+    "${none/0 not/4 not}|${none/0 not/4 not}|current:no package changes, 4 held back"
+    "0 upgraded, 0 newly installed, 5 unknown, 0 to remove and 0 not upgraded.|$none|done:transaction completed"
+  )
+  local row upgrade autoremove expected
+  for row in "${rows[@]}"; do
+    IFS='|' read -r upgrade autoremove expected <<< "$row"
+    export APT_UPGRADE_SUMMARY="$upgrade" APT_AUTOREMOVE_SUMMARY="$autoremove"
+    run run_zsh '
+      _sys_apt_transaction_outcome "$APT_UPGRADE_SUMMARY" "$APT_AUTOREMOVE_SUMMARY" ""
+      print -r -- "${reply[1]}:${reply[2]}"
+      # An option that turns integers into fractions does not reach the counts.
+      setopt FORCE_FLOAT
+      _sys_apt_transaction_outcome "$APT_UPGRADE_SUMMARY" "$APT_AUTOREMOVE_SUMMARY" ""
+      print -r -- "${reply[1]}:${reply[2]}"
+    '
+    [ "$status" -eq 0 ]
+    [ "$output" = "$expected"$'\n'"$expected" ] || { printf '%s\n' "$row" "$output" >&2; false; }
+  done
+}
+
+@test "sys APT recovery: a summary that leaves the retained output still counts" {
+  local removals
+  printf -v removals 'Removing linux-modules-extra-6.8.0-%04d-generic (6.8.0-1) ...\n' {1..1200}
+  (( ${#removals} > 65536 ))
+  export APT_UPGRADE_SUMMARY='0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.'
+  export APT_AUTOREMOVE_SUMMARY="0 upgraded, 0 newly installed, 1200 to remove and 0 not upgraded.
+$removals"
+  run run_apt_recovery_zsh
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"APT update plan completed: 0 upgraded, 0 newly installed, 1200 removed."* ]]
+
+  export APT_AUTOREMOVE_SUMMARY="$APT_UPGRADE_SUMMARY"
+  export APT_UPGRADE_SUMMARY="0 upgraded, 0 newly installed, 2 reinstalled, 1200 downgraded, 0 to remove and 0 not upgraded.
+$removals"
+  run run_apt_recovery_zsh
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"APT update plan completed: 0 upgraded, 0 newly installed, 2 reinstalled, 1200 downgraded, 0 removed."* ]]
+}
+
+@test "sys APT recovery: a missing autoremove summary is not evidence of no changes" {
+  export APT_UPGRADE_SUMMARY='0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.'
+  run run_apt_recovery_zsh
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"APT update plan completed."* ]]
+  [[ "$output" != *"no package changes were needed"* ]]
+}

@@ -53,7 +53,8 @@ EOF
 #!/usr/bin/env bash
 printf 'hooks:%s\n' "$*" >> "$TX_LOG"
 case "$1" in
-  install-hooks)
+  autoupdate|install-hooks)
+    [[ "$1" == "${TX_HOOK_INTERRUPT_STAGE:-install-hooks}" ]] || exit 0
     case "${TX_HOOK_INTERRUPT_STATUS:-0}" in
       130|143)
         printf '# changed during hook installation\n' >> .pre-commit-config.yaml
@@ -62,7 +63,7 @@ case "$1" in
     esac
     exit 0
     ;;
-  autoupdate|validate-config|install|run) exit 0 ;;
+  validate-config|install|run) exit 0 ;;
   *) exit 98 ;;
 esac
 EOF
@@ -122,6 +123,24 @@ assert_planned_diff_private() {
   run grep -Eq -- 'ZdxOpaqueAlpha42|ZdxOpaqueBeta73' "$TX_OBSERVATIONS/diff-ui"
   [ "$status" -eq 1 ]
   grep -Fq -- '[redacted potentially sensitive diff line]' "$TX_OBSERVATIONS/diff-ui"
+}
+
+@test "dev transactions: a Latin-1 locale shows a diff with characters it cannot encode" {
+  use_zsh_locale en_US ISO-8859-1
+  printf '[project]\nname = "demo"\ndescription = "Small \xe2\x80\x94 fast"\ndependencies = ["demo>=1.0.0"]\n' \
+    > "$HOME/private-original"
+  sed 's/demo>=1.0.0/demo>=2.0.0/' "$HOME/private-original" > "$HOME/private-candidate"
+  chmod -- 600 "$HOME/private-original" "$HOME/private-candidate"
+  run run_transaction "$TEST_ZSH_LOCALE"'
+    _dev_update_file_fingerprint "$HOME/private-original" || return 91
+    local original_id="$REPLY"
+    _dev_update_file_fingerprint "$HOME/private-candidate" || return 92
+    local candidate_id="$REPLY"
+    _dev_update_show_planned_diff "$HOME/private-original" "$original_id" \
+      "$HOME/private-candidate" "$candidate_id" 2> "$TX_OBSERVATIONS/diff-ui"
+  '
+  [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; cat "$TX_OBSERVATIONS/diff-ui" >&2; false; }
+  grep -Fq -- 'demo>=2.0.0' "$TX_OBSERVATIONS/diff-ui"
 }
 
 @test "dev transactions: planned diff withholds credential-bearing unchanged context" {
@@ -244,6 +263,78 @@ SH
         [[ "$output" != *"rollback"* ]]
       fi
     done
+  done
+}
+
+# cp sends TX_SIGNAL to the command's shell while TX_STAGED_FILE is staged,
+# after the last check that the command itself makes. mv lists every rename onto
+# a live project file in publications.
+write_staging_signal_mocks() {
+  cat > "$TEST_MOCK_BIN/cp" <<'SH'
+#!/usr/bin/env sh
+for last do :; done
+case "$last" in
+  "$DEV_PROJECT/$TX_STAGED_FILE".zdx-publish.*) kill -s "$TX_SIGNAL" "$TX_TEST_SHELL_PID" ;;
+esac
+exec /bin/cp "$@"
+SH
+  cat > "$TEST_MOCK_BIN/mv" <<'SH'
+#!/usr/bin/env sh
+for last do :; done
+case "$last" in
+  "$DEV_PROJECT"/pyproject.toml | "$DEV_PROJECT"/.pre-commit-config.yaml)
+    printf '%s\n' "${last##*/}" >> "$HOME/publications"
+    ;;
+esac
+exec /bin/mv "$@"
+SH
+  chmod -- 755 "$TEST_MOCK_BIN/cp" "$TEST_MOCK_BIN/mv"
+}
+
+@test "dev transactions: a signal while the pre-commit specifier is staged publishes nothing" {
+  write_staging_signal_mocks
+  export TX_STAGED_FILE=pyproject.toml TX_SIGNAL
+  local interruption
+  for interruption in 'INT 130' 'TERM 143'; do
+    TX_SIGNAL="${interruption% *}"
+    run run_transaction 'dev-update-precommit --yes'
+    [ "$status" -eq "${interruption#* }" ]
+    [[ "$output" == *"Backup saved"* ]]
+    # A publication that is rolled back later would also leave the same bytes.
+    [ ! -e "$HOME/publications" ]
+    [[ "$output" != *"Could not publish"* && "$output" != *"rollback"* ]]
+    assert_exact_original
+    [ ! -s "$TX_LOG" ]
+    cmp "$HOME/original.hooks" "$DEV_PROJECT/.pre-commit-config.yaml"
+  done
+}
+
+@test "dev transactions: a signal while the frozen hook revisions are staged publishes nothing" {
+  write_staging_signal_mocks
+  # A newer frozen revision gives the command a hook configuration to publish.
+  cat > "$TEST_MOCK_BIN/pre-commit" <<'SH'
+#!/usr/bin/env bash
+printf 'hooks:%s\n' "$*" >> "$TX_LOG"
+[[ "$1" == autoupdate ]] || exit 0
+perl -pi -e 's/a{40} # frozen: v1\.0\.0/("b" x 40) . " # frozen: v1.1.0"/e' "$4"
+SH
+  export TX_STAGED_FILE=.pre-commit-config.yaml TX_SIGNAL
+  local interruption
+  for interruption in 'INT 130' 'TERM 143'; do
+    TX_SIGNAL="${interruption% *}"
+    : > "$TX_LOG"
+    run run_transaction '
+      _dev_pypi_latest() { print -r -- "1.0.0"; }
+      dev-update-precommit --yes
+    '
+    [ "$status" -eq "${interruption#* }" ]
+    # The planned revisions passed every check, and nothing after them ran.
+    grep -q '^hooks:install-hooks --config ' "$TX_LOG"
+    ! grep -Eq '^hooks:(install --install-hooks|run )' "$TX_LOG" || return 1
+    [ ! -e "$HOME/publications" ]
+    [[ "$output" != *"Could not publish"* && "$output" != *"Published the validated"* ]]
+    cmp "$HOME/original.hooks" "$DEV_PROJECT/.pre-commit-config.yaml"
+    assert_exact_original
   done
 }
 
@@ -416,6 +507,38 @@ assert_isolated_query() {
   assert_isolated_query
 }
 
+@test "dev transactions: tag query ignores a repository that contains TMPDIR offline" {
+  write_git_inspector
+  "$REAL_GIT" init --quiet "$TEST_TEMP_DIR"
+  "$REAL_GIT" -C "$TEST_TEMP_DIR" config http.https://github.com/.extraheader 'AUTHORIZATION: fixture-parent'
+  "$REAL_GIT" -C "$TEST_TEMP_DIR" config url.https://parent-mirror.invalid/.insteadOf https://github.com/
+  # Git separates its list of discovery ceilings with colons.
+  mkdir -m 700 "$TEST_TEMP_DIR/build:tmp"
+  local temporary_root
+  for temporary_root in "$TMPDIR" "$TEST_TEMP_DIR/build:tmp"; do
+    export TMPDIR="$temporary_root"
+    run run_transaction '_dev_actions_list_tags actions checkout "$TX_OBSERVATIONS/tags" "$TX_OBSERVATIONS/query.err"'
+    [ "$status" -eq 0 ]
+    assert_isolated_query
+  done
+}
+
+@test "dev transactions: tag query runs the git that PATH selects through a link and .." {
+  write_git_inspector
+  mkdir -p "$HOME/tools/v1" "$HOME/tools/bin" "$HOME/opt/bin"
+  ln -s "$HOME/tools/v1" "$HOME/opt/live"
+  mv "$TEST_MOCK_BIN/git" "$HOME/tools/bin/git"
+  # The text opt/live/../bin reads as opt/bin, which holds another program.
+  printf '#!/usr/bin/env bash\nexit 97\n' > "$HOME/opt/bin/git"
+  chmod -- 755 "$HOME/opt/bin/git"
+  run run_transaction '
+    path=("$HOME/opt/live/../bin" $path)
+    _dev_actions_list_tags actions checkout "$TX_OBSERVATIONS/tags" "$TX_OBSERVATIONS/query.err"
+  '
+  [ "$status" -eq 0 ]
+  assert_isolated_query
+}
+
 @test "dev transactions: a readonly inherited Git configuration cannot authorize a query" {
   write_git_inspector
   run run_transaction '
@@ -514,6 +637,43 @@ assert_interrupted_config_preserved() {
   run run_transaction 'dev-update-precommit'
   [ "$status" -eq 143 ]
   assert_interrupted_config_preserved
+}
+
+@test "dev transactions: an interrupted autoupdate retains concurrent-edit recovery" {
+  export TX_HOOK_INTERRUPT_STAGE=autoupdate TX_HOOK_INTERRUPT_STATUS=143
+  run run_transaction 'dev-update-precommit'
+  [ "$status" -eq 143 ]
+  assert_interrupted_config_preserved
+  ! grep -Eq '^hooks:(validate-config|install-hooks)' "$TX_LOG" || return 1
+}
+
+@test "dev transactions: an interrupted pre-commit check stops before publication with its status" {
+  # The snapshots while planning, the live configuration, the private candidate
+  # and the publication after authorization, and the guard after autoupdate.
+  local stop
+  for stop in snapshot '*/.pre-commit-config.yaml' '*/pre-commit-config.candidate' \
+    publication guard; do
+    export TX_STOP="$stop"
+    run run_transaction '
+      functions[_tx_file_fingerprint]="${functions[_dev_update_file_fingerprint]}"
+      _dev_update_file_fingerprint() {
+        [[ -n "${TX_STOP_AT:-}" && "$1" == ${~TX_STOP_AT} ]] && return 143
+        _tx_file_fingerprint "$@"
+      }
+      case "$TX_STOP" in
+        snapshot) _dev_update_copy_snapshot() { return 143; } ;;
+        publication) _dev_update_publish_snapshot() { return 143; } ;;
+        guard) _dev_precommit_sanitize_plan() { return 143; } ;;
+        *) _dev_confirm_ask() { TX_STOP_AT="$TX_STOP"; return 0; } ;;
+      esac
+      dev-update-precommit
+    '
+    [ "$status" -eq 143 ]
+    [[ "$output" != *"plan was unsafe"* ]]
+    cmp "$HOME/original.hooks" "$DEV_PROJECT/.pre-commit-config.yaml"
+    [[ "$stop" == guard ]] || assert_exact_original
+    ! grep -Eq '^hooks:(validate-config|install|run)' "$TX_LOG" || return 1
+  done
 }
 
 @test "dev transactions: concurrent tag-query cleanup keeps distinct owned quarantines" {

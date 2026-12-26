@@ -694,6 +694,47 @@ PY
   done
 }
 
+@test "installer: a preview accepts exactly the parents that publication can use" {
+  [[ "$EUID" != 0 ]] || skip "Root bypasses discretionary access checks"
+  # Creating a name needs write and search access, not permission to list.
+  mkdir -p "$INSTALLER_CUSTOM/plugins"
+  chmod -- 300 "$INSTALLER_CUSTOM/plugins"
+  chmod -- 711 "$INSTALLER_CUSTOM"
+  run _installer_exec --dry-run
+  local preview_status="$status"
+  run _installer_exec --yes
+  chmod -- 700 "$INSTALLER_CUSTOM/plugins" "$INSTALLER_CUSTOM"
+  [ "$status" -eq "$preview_status" ]
+  if [[ "$OSTYPE" == linux* ]]; then
+    [ "$status" -eq 0 ]
+    [ -L "$INSTALLER_CUSTOM/plugins/zdx-suite" ]
+  else
+    [ "$status" -eq 1 ]
+    grep -Fq 'publication needs read and search access' "$INSTALLER_STDERR"
+    _installer_no_publication
+  fi
+}
+
+@test "installer: without search-only descriptors a preview refuses a directory it cannot read" {
+  [[ "$EUID" != 0 ]] || skip "Root bypasses discretionary access checks"
+  # macOS has no O_PATH, so publication opens every directory for reading.
+  perl -pi -e 's/^_SEARCH_ONLY = .*/_SEARCH_ONLY = 0/' "$INSTALLER_SOURCE/scripts/install_fs.py"
+  local search_only
+  mkdir -p "$INSTALLER_CUSTOM/plugins" "$HOME/.config/zdx"
+  for search_only in "$INSTALLER_CUSTOM" "$HOME/.config"; do
+    chmod -- 100 "$search_only"
+    run _installer_exec --dry-run
+    [ "$status" -eq 1 ]
+    grep -Fq "publication needs read and search access to: $search_only" "$INSTALLER_STDERR"
+    run _installer_exec --yes
+    chmod -- 700 "$search_only"
+    [ "$status" -eq 1 ]
+    _installer_no_publication
+  done
+  run _installer_exec --yes
+  [ "$status" -eq 0 ]
+}
+
 @test "installer: unchanged publication parents do not need write access" {
   run _installer_exec --yes
   [ "$status" -eq 0 ]
@@ -720,10 +761,27 @@ PY
   done
 }
 
+@test "installer: custom plugin directories cannot occupy a file that the user creates later" {
+  # This profile directory has no startup file yet.
+  INSTALLER_ZDOTDIR="$HOME/profile"
+  mkdir "$INSTALLER_ZDOTDIR"
+  local reserved option
+  for reserved in "$HOME/.config/zdx/overrides.zsh" "$HOME/.config/zdx/overrides.zsh.zwc" \
+      "$INSTALLER_ZDOTDIR/.zshrc"; do
+    INSTALLER_CUSTOM="$reserved"
+    for option in --dry-run --yes; do
+      run _installer_exec "$option"
+      [ "$status" -eq 1 ]
+      grep -Fq "would replace a file path: $reserved" "$INSTALLER_STDERR"
+      [ ! -e "$reserved" ]
+    done
+  done
+}
+
 @test "installer: a config other users can modify fails before publishing a plugin link" {
   mkdir -p "$HOME/.config/zdx"
   printf '# Preserve permissions and contents.\n' > "$HOME/.config/zdx/config.zsh"
-  chmod 620 "$HOME/.config/zdx/config.zsh"
+  chmod 602 "$HOME/.config/zdx/config.zsh"
   run _installer_exec --yes
   [ "$status" -eq 1 ]
   [ ! -e "$INSTALLER_CUSTOM" ]
@@ -731,7 +789,7 @@ PY
     "$INSTALLER_STDERR"
   [ "$(cat "$HOME/.config/zdx/config.zsh")" = '# Preserve permissions and contents.' ]
   run "$INSTALLER_PYTHON" -I -c \
-    'import os,stat,sys; assert stat.S_IMODE(os.stat(sys.argv[1]).st_mode) == 0o620' \
+    'import os,stat,sys; assert stat.S_IMODE(os.stat(sys.argv[1]).st_mode) == 0o602' \
     "$HOME/.config/zdx/config.zsh"
   [ "$status" -eq 0 ]
 }
@@ -1130,6 +1188,19 @@ PY
   _installer_no_publication
 }
 
+@test "installer: an empty or truncated filesystem helper never reports success" {
+  local helper="$INSTALLER_SOURCE/scripts/install_fs.py" option content
+  for content in '' '"""Truncated before its entry point."""'; do
+    printf '%s' "$content" > "$helper"
+    for option in --dry-run --yes; do
+      run _installer_exec "$option"
+      [ "$status" -eq 1 ]
+      grep -Fq 'scripts/install_fs.py returned no plan' "$INSTALLER_STDERR"
+      _installer_no_publication
+    done
+  done
+}
+
 @test "installer: a compiled config requires its source and both files must be safe" {
   local config="$HOME/.config/zdx/config.zsh"
   mkdir -p "$HOME/.config/zdx"
@@ -1142,7 +1213,7 @@ PY
   chmod -- 600 "$config" "$config.zwc"
   run _installer_exec --dry-run
   [ "$status" -eq 0 ]
-  chmod -- 620 "$config.zwc"
+  chmod -- 602 "$config.zwc"
   run _installer_exec --yes
   [ "$status" -eq 1 ]
   grep -Fq "$config.zwc" "$INSTALLER_STDERR"
@@ -1172,6 +1243,58 @@ PY
   [ "$status" -eq 1 ]
   _installer_no_publication
   _installer_stderr_only
+}
+
+@test "installer: a checkout and configuration written under umask 002 install only with a private group" {
+  local config="$HOME/.config/zdx/config.zsh"
+  use_test_accounts private
+  cp "$TEST_SUITE_ROOT/scripts/install_fs.py" "$INSTALLER_SOURCE/scripts/"
+  mkdir -p "$HOME/.config/zdx"
+  printf '# Written by hand.\n' > "$config"
+  chmod -R -- g+w "$INSTALLER_SOURCE" "$INSTALLER_SHELL_ROOT" "$HOME/.config"
+  chmod -- 660 "$config"
+  [ "$(file_mode "$INSTALLER_SOURCE")" = 775 ]
+
+  use_test_accounts shared
+  run _installer_exec --yes
+  [ "$status" -eq 1 ]
+  grep -Fq "other users can write in the checkout; restrict it with: chmod -R -- go-w '$INSTALLER_SOURCE'" "$INSTALLER_STDERR"
+  [ ! -e "$INSTALLER_CUSTOM" ]
+  chmod -R -- go-w "$INSTALLER_SOURCE"
+  run _installer_exec --yes
+  [ "$status" -eq 1 ]
+  grep -Fq "other users can write in $INSTALLER_SHELL_ROOT; restrict it with: chmod -- go-w $INSTALLER_SHELL_ROOT" "$INSTALLER_STDERR"
+  [ ! -e "$INSTALLER_CUSTOM" ]
+
+  use_test_accounts private
+  chmod -R -- g+w "$INSTALLER_SOURCE"
+  run _installer_exec --yes
+  [ "$status" -eq 0 ]
+  [ "$(readlink "$INSTALLER_CUSTOM/plugins/zdx-suite")" = "$INSTALLER_SOURCE" ]
+  [ "$(cat "$config")" = '# Written by hand.' ]
+  [ "$(file_mode "$config")" = 660 ]
+}
+
+@test "installer: only a configuration that another account can read gets a warning" {
+  local config="$HOME/.config/zdx/config.zsh" accounts mode warned
+  use_test_accounts private
+  cp "$TEST_SUITE_ROOT/scripts/install_fs.py" "$INSTALLER_SOURCE/scripts/"
+  mkdir -p "$HOME/.config/zdx"
+  printf '# Written by hand.\n' > "$config"
+  while read -r accounts mode warned; do
+    use_test_accounts "$accounts"
+    chmod -- "$mode" "$config"
+    run _installer_exec --dry-run
+    [ "$status" -eq 0 ]
+    run grep -Fc 'Warning: other users can read' "$INSTALLER_STDERR"
+    [ "$output" = "$warned" ] || { printf '%s %s: %s\n' "$accounts" "$mode" "$output" >&2; false; }
+  done <<'CASES'
+private 660 0
+private 640 0
+private 644 1
+shared 600 0
+shared 640 1
+CASES
 }
 
 @test "installer: symlinked checkout files are rejected before publication" {
@@ -1213,6 +1336,20 @@ PY
     "$INSTALLER_BASH" -s -- --yes < "$INSTALLER_SCRIPT"
   [ "$status" -eq 1 ]
   _installer_no_publication
+}
+
+@test "installer: the Zsh installer read from standard input cannot install" {
+  # From this directory the shell name would resolve to the real checkout.
+  cd "$INSTALLER_SOURCE/scripts"
+  run "$INSTALLER_ENV" -i "HOME=$HOME" "PATH=$INSTALLER_PATH" \
+    "ZSH=$INSTALLER_SHELL_ROOT" "ZDX_INSTALLER_FORBIDDEN_CALLS=$INSTALLER_CALLS" \
+    "$INSTALLER_ZSH" -fs -- --yes < install.zsh
+  [ "$status" -eq 1 ]
+  [ "$output" = 'installer: run the local scripts/install.zsh file; do not pipe it.' ]
+  _installer_no_publication
+  run "$INSTALLER_ENV" -i "HOME=$HOME" "PATH=$INSTALLER_PATH" \
+    "ZSH=$INSTALLER_SHELL_ROOT" "$INSTALLER_ZSH" -f install.zsh --dry-run
+  [ "$status" -eq 0 ]
 }
 
 @test "installer: sourcing the Bash launcher does not exit or alter shell options" {

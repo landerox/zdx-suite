@@ -134,7 +134,7 @@ case "$subcommand" in
   dev-run-bandit)
     _arguments \
       '(- *)'{-h,--help}'[Show command usage]' \
-      '(-h --help)--high-only[Report only high-severity findings]'
+      '(-h --help)--high-only[Report only high severity, high confidence findings]'
     ;;
   dev-update-deps)
     _arguments \

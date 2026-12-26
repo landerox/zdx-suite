@@ -14,6 +14,17 @@ if [[ "${_SYS_COMMON_SOURCED:-}" == 1 ]] \
 fi
 unset _SYS_COMMON_SOURCED
 
+# --- File descriptors -------------------------------------------------------
+# sysopen options for a file that exists: follow no link, do not wait on a FIFO
+# and leave no descriptor to a child. Zsh has nonblock since 5.9, so a
+# caller checks the file type before it opens the file.
+() {
+  emulate -L zsh
+  typeset -g _SYS_OPEN_OPTIONS=nofollow,cloexec
+  [[ "$ZSH_VERSION" != (5.<9->*|<6->.*) ]] || _SYS_OPEN_OPTIONS+=,nonblock
+  typeset -g +x _SYS_OPEN_OPTIONS
+}
+
 # --- Logging primitives -----------------------------------------------------
 
 _sys_color_enabled() {
@@ -131,6 +142,8 @@ _sys_display_escape() {
 # terminal, 3 picker failure.
 _sys_confirm_ask() {
   local -a zcp_options=(--style picker --error _sys_error --capture _sys_fzf_capture)
+  # An fzf that ZDX must not run counts as missing here too.
+  _sys_tool_available fzf || zcp_options=(--style line --error _sys_error)
   if (( ${+functions[_zdx_confirm_prompt]} )); then
     _zdx_confirm_prompt "${zcp_options[@]}" -- "$@"
   else
@@ -185,7 +198,7 @@ _sys_confirm_prompt() {
     [[ -t 0 && -t 2 ]] || return 2
   fi
 
-  if [[ "$zcp_style" == picker ]] && (( ${+commands[fzf]} )); then
+  if [[ "$zcp_style" == picker ]] && whence -p fzf &>/dev/null; then
     local REPLY="" zcp_answer=""
     local -i zcp_picker_rc=0
     "$zcp_capture_function" \
@@ -374,8 +387,8 @@ _sys_timeout_signal_tree() {
   local root_pid="${1-}" signal_name="${2-}"
   local -a reply=()
   _sys_timeout_tree_pids "$root_pid" "$signal_name" || return 1
-  (( ${#reply} > 0 )) \
-    && builtin kill "-$signal_name" "${reply[@]}" 2>/dev/null
+  (( ${#reply} == 0 )) \
+    || builtin kill "-$signal_name" "${reply[@]}" 2>/dev/null || :
   return 0
 }
 
@@ -383,7 +396,9 @@ _sys_timeout_signal_tree() {
 # and the first token settles the deadline: the caller cancelled it, or the
 # watchdog fired it. Status 0 when <token> is first, 1 when the other side's
 # token is, and 2 when the recorded marker is unusable. The expected identity
-# is device:inode:mode:uid:nlink, captured before either claimant starts.
+# is device:inode:mode:uid:nlink, captured before either claimant starts. Only
+# a caller token cancels the deadline: with an unusable marker, as on a full
+# disk, the watchdog still fires.
 _sys_timeout_claim() {
   emulate -L zsh
   unsetopt force_float
@@ -405,9 +420,9 @@ _sys_timeout_claim() {
     return 2
   fi
   {
-    sysopen -w -a -o nofollow,nonblock,cloexec -u write_fd \
+    sysopen -w -a -o "$_SYS_OPEN_OPTIONS" -u write_fd \
       -- "$marker" 2>/dev/null || return 2
-    sysopen -r -o nofollow,nonblock,cloexec -u read_fd \
+    sysopen -r -o "$_SYS_OPEN_OPTIONS" -u read_fd \
       -- "$marker" 2>/dev/null || return 2
     for claim_fd in "$write_fd" "$read_fd"; do
       fd_state=()
@@ -433,6 +448,19 @@ _sys_timeout_claim() {
     (( write_fd >= 0 )) && { exec {write_fd}>&- } 2>/dev/null
     (( read_fd >= 0 )) && { exec {read_fd}<&- } 2>/dev/null
   }
+}
+
+# Private: remove the marker while it is still the recorded object. A watchdog
+# that could not claim it does so before its first signal, so that a later
+# caller token cannot turn an expired command into one that finished in time.
+_sys_timeout_discard() {
+  emulate -L zsh
+  local marker="${1-}" identity="${2-}"
+  local -A marker_state=()
+  zstat -LH marker_state -- "$marker" 2>/dev/null || return 0
+  [[ "${marker_state[device]}:${marker_state[inode]}:${marker_state[mode]}:${marker_state[uid]}:${marker_state[nlink]}" \
+    == "$identity" ]] || return 0
+  command rm -f -- "$marker" 2>/dev/null || :
 }
 
 # Status 0 while <pid> is a running or stopped job of this shell. Zsh drops a
@@ -491,36 +519,38 @@ _sys_run_with_timeout() {
   if (( seconds == 0 )); then
     "$@"
   elif (( ! ${+functions[$1]} && ! ${+builtins[$1]} )) \
-    && command -v timeout &>/dev/null; then
+    && whence -p -- timeout &>/dev/null; then
     # GNU coreutils and current BusyBox both support -k. Avoid capability
     # probes such as `timeout --help`: the probe itself could block forever.
     command timeout -k 2s "${seconds}s" "$@"
   elif (( ! ${+functions[$1]} && ! ${+builtins[$1]} )) \
-    && command -v gtimeout &>/dev/null; then
+    && whence -p -- gtimeout &>/dev/null; then
     command gtimeout -k 2s "${seconds}s" "$@"
   else
     setopt LOCAL_OPTIONS NO_MONITOR
+    local -i start_failure=1
+    [[ "${_zdx_timeout_start_failure-}" == 125 ]] && start_failure=125
     # The marker's first token decides whether the watchdog signals, so it
     # lives only below a validated temporary root, as the core's does.
     local REPLY="" timeout_parent="" timeout_marker="" timeout_marker_id=""
     _sys_temp_parent_safe "${TMPDIR:-/tmp}" || {
       _sys_error \
         "TMPDIR must be an owner-private or root-owned sticky directory for bounded commands."
-      return 1
+      return $start_failure
     }
     timeout_parent="$REPLY"
-    zmodload -F zsh/system b:sysopen b:sysread b:syswrite 2>/dev/null || return 1
+    zmodload -F zsh/system b:sysopen b:sysread b:syswrite 2>/dev/null || return $start_failure
     timeout_marker=$(umask 077; command mktemp \
-      "${timeout_parent%/}/zdx-timeout.XXXXXX" 2>/dev/null) || return 1
+      "${timeout_parent%/}/zdx-timeout.XXXXXX" 2>/dev/null) || return $start_failure
     [[ "${timeout_marker:h}" == "$timeout_parent" && -f "$timeout_marker" \
-      && ! -L "$timeout_marker" ]] || return 1
+      && ! -L "$timeout_marker" ]] || return $start_failure
     local -A timeout_marker_state=()
-    zstat -LH timeout_marker_state -- "$timeout_marker" 2>/dev/null || return 1
+    zstat -LH timeout_marker_state -- "$timeout_marker" 2>/dev/null || return $start_failure
     (( (timeout_marker_state[mode] & 8#170000) == 8#100000 \
       && (timeout_marker_state[mode] & 8#777) == 8#600 \
       && timeout_marker_state[uid] == EUID \
       && timeout_marker_state[nlink] == 1 && timeout_marker_state[size] == 0 )) \
-      || return 1
+      || return $start_failure
     timeout_marker_id="${timeout_marker_state[device]}:${timeout_marker_state[inode]}:${timeout_marker_state[mode]}:${timeout_marker_state[uid]}:${timeout_marker_state[nlink]}"
     local _sys_timeout_ticks=""
     () {
@@ -528,7 +558,10 @@ _sys_run_with_timeout() {
       unsetopt force_float
       _sys_timeout_ticks="$(( seconds * 100 ))"
     }
+    # The command keeps the caller's options, so with ERR_EXIT every expected
+    # failure below needs its own guard.
     local -i command_pid watchdog_pid command_rc=0 timed_out=0 claim_rc=0
+    local -i watchdog_rc=0
     local caller_pid=""
     zmodload -F zsh/system p:sysparams 2>/dev/null \
       && caller_pid="${sysparams[pid]}"
@@ -539,11 +572,13 @@ _sys_run_with_timeout() {
     # After expiry the caller's TERM retires the root PID, but a surviving
     # descendant still gets a full grace period and a fresh identity check.
     (
-      local -i in_pass=0 stop_requested=0
+      local -i in_pass=0 stop_requested=0 watchdog_claim=0
       emulate -L zsh
-      unsetopt force_float
+      unsetopt force_float err_exit err_return
       local -A _sys_timeout_descendants=()
       setopt TRAPS_ASYNC
+      # Until it fires, TERM ends the watchdog, whatever the caller does with it.
+      trap - TERM
       if zmodload zsh/zselect 2>/dev/null; then
         zselect -t "$_sys_timeout_ticks" 2>/dev/null || :
       else
@@ -551,7 +586,11 @@ _sys_run_with_timeout() {
       fi
       trap 'if (( in_pass )); then stop_requested=1; else exit 0; fi' TERM
       in_pass=1
-      if _sys_timeout_claim "$timeout_marker" watchdog "$timeout_marker_id"; then
+      _sys_timeout_claim "$timeout_marker" watchdog "$timeout_marker_id" \
+        || watchdog_claim=$?
+      (( watchdog_claim != 2 )) \
+        || _sys_timeout_discard "$timeout_marker" "$timeout_marker_id"
+      if (( watchdog_claim != 1 )); then
         _sys_timeout_signal_tree "$command_pid" TERM
         (( stop_requested && ! ${#_sys_timeout_descendants} )) && exit 0
         if zmodload zsh/zselect 2>/dev/null \
@@ -576,100 +615,123 @@ _sys_run_with_timeout() {
     watchdog_pid=$!
 
     {
-      wait "$command_pid" 2>/dev/null
-      command_rc=$?
+      wait "$command_pid" 2>/dev/null || command_rc=$?
     } always {
       _sys_timeout_claim "$timeout_marker" caller "$timeout_marker_id" || claim_rc=$?
-      (( claim_rc == 1 )) && timed_out=1
       # Only a job this shell has not reaped is signaled.
       if _sys_timeout_job_running "$watchdog_pid"; then
-        if (( timed_out )); then
-          # A fired watchdog must finish checking the other tree members.
-          builtin kill -TERM "$watchdog_pid" 2>/dev/null
+        if (( claim_rc == 0 )); then
+          # Cancelled: the watchdog signals nothing.
+          builtin kill -KILL "$watchdog_pid" 2>/dev/null || :
         else
-          # Cancelled, or nothing recorded: the watchdog signals nothing.
-          builtin kill -KILL "$watchdog_pid" 2>/dev/null
+          # A fired watchdog must finish checking the other tree members.
+          builtin kill -TERM "$watchdog_pid" 2>/dev/null || :
         fi
       fi
-      wait "$watchdog_pid" 2>/dev/null
+      wait "$watchdog_pid" 2>/dev/null || watchdog_rc=$?
+      # An unusable marker recorded nothing. The watchdog exits with 0 only after
+      # it fires; TERM ends one that still sleeps.
+      (( claim_rc == 1 || ( claim_rc == 2 && watchdog_rc == 0 ) )) && timed_out=1
       if _sys_timeout_job_running "$command_pid"; then
-        _sys_timeout_signal_tree "$command_pid" TERM
-        wait "$command_pid" 2>/dev/null
+        _sys_timeout_signal_tree "$command_pid" TERM || :
+        wait "$command_pid" 2>/dev/null || :
       fi
-      timeout_marker_state=()
-      if zstat -LH timeout_marker_state -- "$timeout_marker" 2>/dev/null \
-        && [[ "${timeout_marker_state[device]}:${timeout_marker_state[inode]}:${timeout_marker_state[mode]}:${timeout_marker_state[uid]}:${timeout_marker_state[nlink]}" \
-          == "$timeout_marker_id" ]]; then
-        command rm -f -- "$timeout_marker" 2>/dev/null
-      fi
+      _sys_timeout_discard "$timeout_marker" "$timeout_marker_id"
     }
 
-    if (( claim_rc == 2 )); then
-      (( command_rc == 130 || command_rc == 143 )) && return $command_rc
-      return 1
-    fi
     (( timed_out )) && return 124
     return $command_rc
   fi
 }
 
+# Private: REPLY is everything read from stdin, held in memory until the writer
+# closes it. Status 1 beyond <max-bytes>, or 124 after <seconds> while a
+# descendant of the finished command still holds the pipe open.
+_sys_read_bounded() {
+  emulate -L zsh
+  unsetopt force_float
+  local -F deadline=$(( EPOCHREALTIME + $1 )) remaining=0
+  local -i max_bytes=$2 count=0 total=0 rc=0
+  local chunk="" payload=""
+  REPLY=""
+  while true; do
+    remaining=$(( deadline - EPOCHREALTIME ))
+    (( remaining > 0 )) || return 124
+    rc=0
+    sysread -t "$remaining" -s 65536 -c count chunk 2>/dev/null || rc=$?
+    case "$rc" in
+      0)
+        (( (total += count) <= max_bytes )) || return 1
+        payload+="$chunk"
+        ;;
+      4) continue ;;
+      5) REPLY="$payload"; return 0 ;;
+      *) return 1 ;;
+    esac
+  done
+}
+
 # stdout: command output only when it completes within both configured bounds.
+# Its timeout or interruption status comes before the byte limit, and the output
+# needs no temporary file. The command reads the caller's stdin; an observation
+# that expects no input closes it at the call.
 # --merge-stderr also captures the command's stderr within the same bound, for
 # tools such as softwareupdate that report their result on stderr.
-# Usage: _sys_run_bounded_probe [--merge-stderr] <seconds> <max-bytes> <cmd...>
+# --any-status keeps the output of a command that fails, for package managers
+# whose status reports a result. Output above the limit then returns 125.
+# Usage: _sys_run_bounded_probe [--merge-stderr] [--any-status] \
+#          <seconds> <max-bytes> <cmd...>
 _sys_run_bounded_probe() {
-  local -i merge_stderr=0
-  if [[ "${1:-}" == --merge-stderr ]]; then
-    merge_stderr=1
+  local -i merge_stderr=0 any_status=0
+  while [[ "${1:-}" == --* ]]; do
+    case "$1" in
+      --merge-stderr) merge_stderr=1 ;;
+      --any-status) any_status=1 ;;
+      *) return 2 ;;
+    esac
     shift
-  fi
+  done
   local seconds="${1:-0}"
   local max_bytes="${2:-0}"
   shift 2
   [[ "$seconds" == <-> && ${#seconds} -le 6 \
     && "$max_bytes" == <-> && ${#max_bytes} -le 9 ]] || return 2
   (( seconds > 0 && max_bytes > 0 && max_bytes <= 134217728 )) || return 2
+  # Status 1 can be a result of the program with --any-status, so a failure of
+  # the observation itself is then 125, the status timeout has for its own.
+  local -i probe_failure=$(( any_status ? 125 : 1 ))
+  local -i _zdx_timeout_start_failure=$probe_failure
+  zmodload -F zsh/system b:sysread 2>/dev/null \
+    && zmodload -F zsh/datetime p:EPOCHREALTIME 2>/dev/null \
+    || return $probe_failure
 
-  local REPLY="" capture_parent=""
-  _sys_temp_parent_safe "${TMPDIR:-/tmp}" || {
-    _sys_error "Unsafe temporary directory for bounded probes."
-    return 1
-  }
-  capture_parent="$REPLY"
-  local capture_file
-  capture_file=$(umask 077; command mktemp \
-    "${capture_parent%/}/zdx-bounded-probe.XXXXXX") || return 1
-
-  local probe_rc=0
-  {
-    # pipestatus is read inside each branch: after fi it describes the if.
-    local -a probe_status=()
-    if (( merge_stderr )); then
-      _sys_run_with_timeout "$seconds" "$@" 2>&1 \
-        | command head -c "$(( max_bytes + 1 ))" >| "$capture_file"
-      probe_status=("${pipestatus[@]}")
-    else
-      _sys_run_with_timeout "$seconds" "$@" \
-        | command head -c "$(( max_bytes + 1 ))" >| "$capture_file"
-      probe_status=("${pipestatus[@]}")
-    fi
-    (( ${#probe_status} == 2 )) || return 1
-    (( probe_status[2] == 0 )) || return "${probe_status[2]}"
-
-    local captured_bytes
-    captured_bytes=$(command wc -c < "$capture_file" 2>/dev/null) \
-      || return 1
-    captured_bytes="${captured_bytes//[[:space:]]/}"
-    [[ "$captured_bytes" == <-> ]] || return 1
-    (( captured_bytes <= max_bytes )) || return 1
-    (( probe_status[1] == 0 )) || return "${probe_status[1]}"
-
-    command cat "$capture_file"
-  } always {
-    probe_rc=$?
-    command rm -f "$capture_file" 2>/dev/null
-  }
-  return $probe_rc
+  local REPLY=""
+  # pipestatus is read inside each branch: after fi it describes the if. The
+  # reader is the last stage, so it sets REPLY in this shell. It outlasts the
+  # deadline by the two seconds a timeout backend needs to send KILL.
+  local -a probe_status=()
+  if (( merge_stderr )); then
+    _sys_pipe_producer _sys_run_with_timeout "$seconds" "$@" 2>&1 \
+      | _sys_read_bounded "$(( seconds + 2 ))" "$max_bytes"
+    probe_status=("${pipestatus[@]}")
+  else
+    _sys_pipe_producer _sys_run_with_timeout "$seconds" "$@" \
+      | _sys_read_bounded "$(( seconds + 2 ))" "$max_bytes"
+    probe_status=("${pipestatus[@]}")
+  fi
+  (( ${#probe_status} == 2 )) || return $probe_failure
+  # Undo the stand-ins of _sys_pipe_producer.
+  case "${probe_status[1]}" in
+    194) return 130 ;;
+    195) probe_status[1]=131 ;;
+    124|143) return "${probe_status[1]}" ;;
+  esac
+  if (( probe_status[2] )); then
+    (( probe_status[2] == 1 )) && return $probe_failure
+    return "${probe_status[2]}"
+  fi
+  (( any_status || probe_status[1] == 0 )) && print -rn -- "$REPLY"
+  return "${probe_status[1]}"
 }
 
 _sys_resolve_privilege_prefix() {
@@ -810,6 +872,40 @@ _sys_step_result() {
   _sys_dim "${3:-}: ${4:-done}${5:+ — $5} ($REPLY)"
 }
 
+# >>> zdx-primitive catch-interrupt
+# Runs one command in the current shell. Ctrl-C ends that command at once, as
+# anywhere in Zsh, and gives it status 130 instead of ending its callers too.
+# Only a return from the always block resets the loop breaks that come with the
+# signal, and its status is ignored, so a variable carries the interruption.
+_sys_catch_interrupt() {
+  local -i zci_rc=0 zci_stopped=0
+  () {
+    { "$@" } always {
+      if (( TRY_BLOCK_INTERRUPT )); then
+        TRY_BLOCK_INTERRUPT=0
+        zci_stopped=1
+        return
+      fi
+    }
+  } "$@" || zci_rc=$?
+  (( zci_stopped )) && return 130
+  return $zci_rc
+}
+# <<< zdx-primitive catch-interrupt
+
+# >>> zdx-primitive pipe-producer
+# Runs the first command of a pipeline that ends in a shell function. Zsh 5.8.1
+# takes its exit status 130 or 131 for a signal and abandons the caller before
+# it reads pipestatus. There, 194 stands for 130 and 195 for 131.
+# Usage: _sys_pipe_producer <command> [arguments...] | <function>
+_sys_pipe_producer() {
+  local -i zpp_rc=0
+  "$@" || zpp_rc=$?
+  (( zpp_rc != 130 && zpp_rc != 131 )) || (( zpp_rc += 64 ))
+  return $zpp_rc
+}
+# <<< zdx-primitive pipe-producer
+
 # Runs one step in the current shell; reply=(outcome detail seconds). It never
 # redirects the step's input or output.
 _sys_step_exec() {
@@ -819,7 +915,7 @@ _sys_step_exec() {
   fi
   local -i _sys_step_started=$SECONDS _sys_step_rc=0
   local -i _SYS_STEP_DEPTH=$(( ${_SYS_STEP_DEPTH:-0} + 1 ))
-  "$@" || _sys_step_rc=$?
+  _sys_catch_interrupt "$@" || _sys_step_rc=$?
   local _sys_step_outcome=done
   case $_sys_step_rc in
     0) ;;
@@ -1012,10 +1108,14 @@ _sys_run_logged_here() {
 # ZDX also disables Homebrew's curl-layer retries. Homebrew may retain separate
 # version-specific download-queue behavior outside that public setting.
 # HOMEBREW_NO_ENV_HINTS=1 removes only Homebrew's "Hide these hints" advice;
-# its normal output stays visible.
+# its normal output stays visible. The program is the one _sys_tool_program
+# accepts; its status is returned when there is none.
 _sys_brew() {
+  local REPLY
+  local -a reply=()
+  _sys_tool_program brew || return $?
   command env HOMEBREW_CURL_RETRIES=0 HOMEBREW_NO_ANALYTICS=1 \
-    HOMEBREW_NO_ENV_HINTS=1 brew "$@"
+    HOMEBREW_NO_ENV_HINTS=1 "$REPLY" "$@"
 }
 
 # Advisory binary dependencies used only to annotate menu rows. Public
@@ -1039,28 +1139,39 @@ _sys_cmd_deps() {
   esac
 }
 
-# True when neither the literal executable path nor the file it resolves to is
-# writable by other users.
+# True when other users cannot write the executable. zstat follows its links.
 _sys_tool_program_safe() {
   emulate -L zsh
-  local program="${1:-}" candidate
+  local program="${1:-}"
   [[ "$program" == /* && "$program" != *[[:cntrl:]]* ]] || return 1
   zmodload -F zsh/stat b:zstat 2>/dev/null || return 1
   local -A program_state=()
-  for candidate in "$program" "${program:A}"; do
-    program_state=()
-    zstat -H program_state -- "$candidate" 2>/dev/null || return 1
-    (( (program_state[mode] & 8#2) == 0 )) || return 1
+  zstat -H program_state -- "$program" 2>/dev/null \
+    && (( (program_state[mode] & 8#2) == 0 ))
+}
+
+# True when <path> cannot be found but may exist: a symbolic link on the way
+# to it leads to nothing that can be reached, or its nearest existing parent
+# is a directory that cannot be searched. A path that is absent holds nothing;
+# one that is hidden may hold what a removal would have to respect.
+# Usage: _sys_path_hidden <path>
+_sys_path_hidden() {
+  local parent="${1:-}"
+  [[ ! -e "$parent" ]] || return 1
+  until [[ -e "$parent" || "$parent" == "${parent:h}" ]]; do
+    [[ ! -L "$parent" ]] || return 0
+    parent="${parent:h}"
   done
+  [[ -d "$parent" && ! -x "$parent" ]]
 }
 
 # Resolves the executable that the user's own PATH selects for a tool, so a
 # tool step and sys-info act on the same program the user runs. REPLY is its
 # absolute path. Status 0: usable. 1: not on PATH. 3: present but not used,
-# with reply=(<reason>): on WSL a Windows program reached through the
-# appended Windows PATH (/mnt/<drive>/...), a world-writable executable, or on
-# macOS an Apple Command Line Tools placeholder whose execution would open an
-# installation dialog. 2: invalid name.
+# with reply=(<reason>): on WSL a Windows program (a .exe file or one below
+# /mnt/<drive>/), a world-writable executable, or on macOS an Apple Command
+# Line Tools placeholder whose execution would open an installation dialog.
+# 2: invalid name.
 # Usage: _sys_tool_program <name>
 _sys_tool_program() {
   emulate -L zsh
@@ -1072,6 +1183,8 @@ _sys_tool_program() {
   command -v "$tool_name" &>/dev/null || return 1
   program=$(builtin whence -p -- "$tool_name" 2>/dev/null) || return 1
   [[ "$program" == /* && "$program" != *[[:cntrl:]]* ]] || return 1
+  # Ownership checks resolve this path with :A, which drops link/.. as text.
+  [[ "$program" != */../* ]] || program="${program:h:P}/${program:t}"
   REPLY="$program"
   if _sys_has_capability "environment:wsl" \
     && (( ${+functions[_sys_wsl_windows_program]} )) \
@@ -1109,19 +1222,20 @@ _sys_update_program_state() {
   target="${program:A}"
   zstat -H target_state "$target" 2>/dev/null || return 1
   (( (target_state[mode] & 8#170000) == 8#100000 \
-    && (target_state[mode] & 8#22) == 0 \
     && (target_state[uid] == EUID \
-      || target_state[uid] == root_state[uid]) )) || return 1
+      || target_state[uid] == root_state[uid]) )) \
+    && _sys_owner_only_write "${target_state[uid]}" "${target_state[gid]}" \
+      "${target_state[mode]}" || return 1
   for directory in "${program:h}" "${target:h}"; do
     directory="${directory:A}"
     while true; do
       zstat -H directory_state "$directory" 2>/dev/null || return 1
       (( directory_state[uid] == EUID \
         || directory_state[uid] == root_state[uid] )) || return 1
-      if (( directory_state[mode] & 8#22 )); then
-        (( directory_state[uid] == root_state[uid] \
+      _sys_owner_only_write "${directory_state[uid]}" \
+        "${directory_state[gid]}" "${directory_state[mode]}" \
+        || (( directory_state[uid] == root_state[uid] \
           && (directory_state[mode] & 8#1000) != 0 )) || return 1
-      fi
       [[ "$directory" == / ]] && break
       directory="${directory:h}"
     done
@@ -1137,6 +1251,8 @@ _sys_update_program_state() {
 # file. The digest provider is itself an absolute, owner-validated executable.
 _sys_update_program_fingerprint() {
   emulate -L zsh
+  # A descriptor number must not print as a float.
+  unsetopt force_float
   local program="${1:-}" before after digest_program digest_state raw
   local MATCH MBEGIN MEND
   local -a match=() mbegin=() mend=() digest_args=()
@@ -1156,7 +1272,7 @@ _sys_update_program_fingerprint() {
   _sys_update_program_state "$digest_program" || return 1
   digest_state="$REPLY"
   zmodload zsh/system 2>/dev/null || return 1
-  sysopen -r -o nofollow,nonblock,cloexec -u input_fd \
+  sysopen -r -o "$_SYS_OPEN_OPTIONS" -u input_fd \
     -- "${program:A}" 2>/dev/null || return 1
   {
     zstat -H opened_state -f "$input_fd" 2>/dev/null \
@@ -1222,13 +1338,14 @@ _sys_run_native_probe() {
     "$program" "$@" </dev/null
 }
 
-# REPLY: a safe absolute uname/ps for capability bootstrap. Do not consult the
-# registry here: these programs help build it. Neither is an Apple CLT stub.
+# REPLY: a safe absolute uname, ps, ss or lsof for capability bootstrap. Do not
+# consult the registry here: these programs help build it. None is an Apple
+# CLT stub.
 _sys_bootstrap_program() {
   emulate -L zsh
   local tool_name="${1:-}" program=""
   REPLY=""
-  case "$tool_name" in uname|ps) ;; *) return 2 ;; esac
+  case "$tool_name" in uname|ps|ss|lsof) ;; *) return 2 ;; esac
   program=$(builtin whence -p -- "$tool_name" 2>/dev/null) || return 1
   [[ "$program" == /* && -f "$program" && -x "$program" ]] || return 1
   _sys_tool_program_safe "$program" || return 3
@@ -1246,19 +1363,30 @@ _sys_bootstrap_program() {
 # reply: the global npm packages of one nvm runtime, read from its
 # lib/node_modules directory without running Node, each a plain name or
 # @scope/name. The npm and corepack packages that ship with every runtime are
-# left out. Status 1 when the directory is a symbolic link or another
-# non-directory.
+# left out. A runtime without that directory has none. Status 1, with an empty
+# reply, when the directory is a symbolic link or another non-directory, or
+# when it or a scope below it cannot be listed.
 # Usage: _sys_nvm_global_packages <runtime-dir>
 _sys_nvm_global_packages() {
   emulate -L zsh
-  local modules="${1:-}/lib/node_modules" entry scoped
+  local runtime="${1:-}" modules="${1:-}/lib/node_modules" entry scoped
   reply=()
+  # A parent that cannot be searched hides the directory; it is not absent.
+  for entry in "$runtime" "$runtime/lib"; do
+    [[ -e "$entry" || -L "$entry" ]] || return 0
+    [[ -d "$entry" && -x "$entry" ]] || return 1
+  done
   [[ -e "$modules" || -L "$modules" ]] || return 0
-  [[ -d "$modules" && ! -L "$modules" ]] || return 1
+  [[ -d "$modules" && ! -L "$modules" && -r "$modules" && -x "$modules" ]] \
+    || return 1
   for entry in "$modules"/*(N); do
     case "${entry:t}" in
       npm|corepack) ;;
       @*)
+        [[ -d "$entry" && -r "$entry" && -x "$entry" ]] || {
+          reply=()
+          return 1
+        }
         for scoped in "$entry"/*(N); do
           reply+=("${entry:t}/${scoped:t}")
         done
@@ -1507,9 +1635,13 @@ _sys_brew_askpass_release() {
   command rmdir -- "$askpass_dir"
 }
 
+# REPLY: the canonical path of a program that only root can change, directories
+# included. A snap that links to the snapd binary keeps the path of its link,
+# because that binary is the client or the daemon depending on the name it gets.
 _sys_update_resolve_trusted_program() {
   local requested_program="${1:-dnf}"
-  [[ "$requested_program" == "apt-config" \
+  [[ "$requested_program" == "apk" \
+    || "$requested_program" == "apt-config" \
     || "$requested_program" == "curl" \
     || "$requested_program" == "dnf" \
     || "$requested_program" == "dpkg" \
@@ -1517,10 +1649,17 @@ _sys_update_resolve_trusted_program() {
     || "$requested_program" == "env" \
     || "$requested_program" == "gpg" \
     || "$requested_program" == "install" \
-    || "$requested_program" == "zsh" ]] || return 2
+    || "$requested_program" == "pacman" \
+    || "$requested_program" == "snap" \
+    || "$requested_program" == "softwareupdate" \
+    || "$requested_program" == "zsh" \
+    || "$requested_program" == "zypper" ]] || return 2
   local program
   program=$(whence -p "$requested_program" 2>/dev/null) || return 1
   [[ "$program" == /* && "$program" != *[[:cntrl:]]* ]] || return 1
+  # :A drops link/.. as text, which can lead to another directory.
+  [[ "$program" != */../* ]] || program="${program:h:P}/${program:t}"
+  local invocation="${program:h:A}/${program:t}"
   program="${program:A}"
   local -A program_state=()
   zmodload -F zsh/stat b:zstat 2>/dev/null \
@@ -1528,10 +1667,21 @@ _sys_update_resolve_trusted_program() {
     && zstat -H program_state "$program" 2>/dev/null || return 1
   (( program_state[uid] == 0 \
     && (program_state[mode] & 8#22) == 0 )) || return 1
+  if [[ "$requested_program" == snap && "${program:t}" != snap ]]; then
+    # One link straight to the file leaves no other directory to check.
+    local -a link=()
+    zstat -A link +link -- "$invocation" 2>/dev/null || return 1
+    [[ "${link[1]}" == /* ]] || link[1]="${invocation:h}/${link[1]}"
+    [[ "${link[1]:a}" == "$program" ]] || return 1
+  else
+    invocation="$program"
+  fi
   local -A directory_state=()
   local directory_cursor="" directory_component
-  for directory_component in "${(@s:/:)${program:h}}"; do
-    [[ -n "$directory_component" ]] || continue
+  for directory_component in "${(@s:/:)${program:h}}" \
+    "${(@s:/:)${invocation:h}}"; do
+    # Each path starts with an empty component.
+    [[ -n "$directory_component" ]] || { directory_cursor=""; continue; }
     directory_cursor+="/$directory_component"
     [[ -d "$directory_cursor" && ! -L "$directory_cursor" ]] \
       && zstat -H directory_state "$directory_cursor" 2>/dev/null \
@@ -1539,7 +1689,7 @@ _sys_update_resolve_trusted_program() {
     (( directory_state[uid] == 0 \
       && (directory_state[mode] & 8#22) == 0 )) || return 1
   done
-  REPLY="$program"
+  REPLY="$invocation"
 }
 
 # --- Privileged update session ------------------------------------------------
@@ -1721,7 +1871,9 @@ _sys_update_sudo_keepalive_worker() {
 # sends TERM only while the open pipe proves that the worker still runs, so
 # the PID cannot belong to another process, and then waits up to five
 # seconds for the acknowledgement and the end of the pipe, which confirms the
-# exit. REPLY: the last refresh state reported (ok, failed, or empty).
+# exit. It fails unless both arrive: a worker that ended on its own stopped
+# renewing the timestamp. REPLY: the acknowledged refresh state (ok, failed,
+# or empty).
 # Usage: _sys_update_sudo_keepalive_terminate <worker-pid> <status-fd>
 _sys_update_sudo_keepalive_terminate() {
   emulate -L zsh
@@ -1730,7 +1882,8 @@ _sys_update_sudo_keepalive_terminate() {
   [[ "$worker_pid" == <-> && "$status_fd" == <-> ]] || return 2
   zmodload zsh/zselect 2>/dev/null || return 1
   local record="" refresh_state=""
-  local -a record_fields=()
+  # zselect names the ready descriptors in reply, which belongs to the caller.
+  local -a record_fields=() reply=()
   local -i attempt=0 exited=0 signaled=0 read_rc=0
   while (( ++attempt <= 500 )); do
     if zselect -t 1 -r "$status_fd" 2>/dev/null; then
@@ -1743,7 +1896,7 @@ _sys_update_sudo_keepalive_terminate() {
       fi
       IFS=' ' read -rA record_fields <<< "$record"
       if (( ${#record_fields} == 3 )) \
-        && [[ "${record_fields[1]}" == zdx-sudo-keepalive-* \
+        && [[ "${record_fields[1]}" == zdx-sudo-keepalive-stopped \
           && "${record_fields[2]}" == "$worker_pid" \
           && ( "${record_fields[3]}" == ok \
             || "${record_fields[3]}" == failed ) ]]; then
@@ -1758,7 +1911,7 @@ _sys_update_sudo_keepalive_terminate() {
   done
   exec {status_fd}<&-
   REPLY="$refresh_state"
-  (( exited ))
+  (( exited )) && [[ -n "$refresh_state" ]]
 }
 
 # Starts the refresher for the consecutive privileged entries after the caller
@@ -1798,7 +1951,7 @@ _sys_update_start_sudo_keepalive() {
   # zsh reports the PID it started; the worker reports its own.
   local started_pid="${sysparams[procsubstpid]:-}"
   local record=""
-  local -a record_fields=()
+  local -a record_fields=() reply=()
   if ! zselect -t 1000 -r "$status_fd" 2>/dev/null; then
     # No ready record within ten seconds. Closing the pipe ends the worker at
     # its first write, which follows its first refresh.
@@ -1916,7 +2069,7 @@ _sys_menu_missing_requirements() {
     update-node)
       if ! builtin whence -p fnm &>/dev/null; then
         if [[ -d "${NVM_DIR:-$HOME/.nvm}" ]]; then
-          command -v nvm &>/dev/null || missing+=("loaded nvm")
+          (( ${+functions[nvm]} )) || missing+=("loaded nvm")
         else
           missing+=("fnm or nvm")
         fi
@@ -2015,12 +2168,53 @@ _sys_menu_entry() {
 
 # --- fzf preset for the sys suite -------------------------------------------
 
+# >>> zdx-primitive owner-only-write
+# Private: true when only its owner and root can write an object with this
+# owner, group and mode. Group write access passes only on an object of the
+# current user, and only for a group that lets no other account in:
+# - Linux: the current user is its only member. Debian, Ubuntu and Fedora give
+#   every user such a group and the umask 002, so new files are group-writable.
+#   /etc/passwd and /etc/group must name both, which excludes network accounts.
+# - macOS: admin (80), the group of Homebrew's directories. Its members can
+#   already become root.
+# Access control lists are not read. Usage: _sys_owner_only_write UID GID MODE
+_sys_owner_only_write() {
+  emulate -L zsh
+  setopt extended_glob
+  local uid="${1-}" gid="${2-}" mode="${3-}"
+  [[ "$uid" == <-> && "$gid" == <-> && "$mode" == <-> ]] || return 1
+  (( (mode & 8#22) != 0 )) || return 0
+  (( (mode & 8#22) == 8#20 && uid == EUID && EUID != 0 )) || return 1
+  case "${OSTYPE:-}" in
+    darwin*) (( gid == 80 )); return ;;
+    linux*) ;;
+    *) return 1 ;;
+  esac
+  [[ -r /etc/passwd && -r /etc/group ]] || return 1
+  local -a accounts=(${(f)"$(</etc/passwd)"}) entries=() names=() members=()
+  local -a malformed=()
+  names=(${(M)accounts:#[^:]#:[^:]#:${EUID}(|:*)})
+  members=(${(M)accounts:#[^:]#:[^:]#:[^:]#:${gid}(|:*)})
+  entries=(${(M)${(f)"$(</etc/group)"}:#[^:]#:[^:]#:${gid}(|:*)})
+  # A record that lacks its name or a field, or has one too many, proves nothing.
+  accounts=($names $members)
+  malformed=(${accounts:#[^:]##(:[^:]#)(#c6)} ${entries:#[^:]##(:[^:]#)(#c3)})
+  (( ${#names} && ${#entries} && ! ${#malformed} )) || return 1
+  # Its members are the accounts that have it as primary group and those listed.
+  names=(${names%%:*})
+  members=(${members%%:*} ${(s:,:)${(j:,:)entries##*:}})
+  (( ${#members} )) || return 1
+  members=(${members:|names})
+  (( ${#members} == 0 ))
+}
+# <<< zdx-primitive owner-only-write
+
 # REPLY is the canonical directory for an absolute, already-normalized path.
 # Every link met while resolving it, including the links that a target
 # reaches (at most 40), is accepted only as a root-owned system alias, such as
 # macOS /var and /tmp, or above the final directory when the current user owns
-# it inside a directory owned by root or the current user that group and other
-# users cannot write. This mirrors the core _zdx_resolve_trusted_dir so the
+# it inside a directory owned by root or the current user that no other user
+# can write. This mirrors the core _zdx_resolve_trusted_dir so the
 # suite stays sourceable on its own.
 _sys_resolve_trusted_dir() {
   emulate -L zsh
@@ -2057,7 +2251,8 @@ _sys_resolve_trusted_dir() {
       parent_state=()
       zstat -LH parent_state -- "${resolved:-/}" 2>/dev/null || return 1
       (( parent_state[uid] == root_state[uid] || parent_state[uid] == EUID )) \
-        && (( (parent_state[mode] & 8#22) == 0 )) || return 1
+        && _sys_owner_only_write "${parent_state[uid]}" \
+          "${parent_state[gid]}" "${parent_state[mode]}" || return 1
     fi
     link_text="${link_state[link]-}"
     [[ -n "$link_text" ]] || return 1
@@ -2065,9 +2260,15 @@ _sys_resolve_trusted_dir() {
     pending=("${(@s:/:)link_text}" "${pending[@]}")
   done
   [[ -n "$resolved" ]] || resolved=/
-  [[ "$resolved" == "${requested:A}" && -d "$resolved" && ! -L "$resolved" ]] \
-    || return 1
-  REPLY="$resolved"
+  local canonical="${requested:A}"
+  if [[ "$resolved" != "$canonical" ]]; then
+    # A volume that ignores letter case, such as APFS, reports its stored
+    # spelling. Accept only that difference, and only for the same directory.
+    () { local LC_ALL=C; [[ "${resolved:l}" == "${canonical:l}" ]] } \
+      && [[ "$resolved" -ef "$canonical" ]] || return 1
+  fi
+  [[ -d "$resolved" && ! -L "$resolved" ]] || return 1
+  REPLY="$canonical"
 }
 
 # REPLY is the canonical temporary root; the ownership and sticky checks
@@ -2089,8 +2290,9 @@ _sys_temp_parent_safe() {
   local -A root_state=() parent_state=()
   zstat -LH root_state -- / 2>/dev/null \
     && zstat -LH parent_state -- "$temp_parent" 2>/dev/null || return 1
-  if (( parent_state[uid] == EUID \
-    && (parent_state[mode] & 8#22) == 0 )); then
+  if (( parent_state[uid] == EUID )) \
+    && _sys_owner_only_write "${parent_state[uid]}" "${parent_state[gid]}" \
+      "${parent_state[mode]}"; then
     :
   elif (( parent_state[uid] == root_state[uid] \
     && (parent_state[mode] & 8#1000) != 0 \
@@ -2104,13 +2306,13 @@ _sys_temp_parent_safe() {
     parent_state=()
     [[ -d "$ancestor" && ! -L "$ancestor" ]] \
       && zstat -LH parent_state -- "$ancestor" 2>/dev/null || return 1
-    if (( (parent_state[uid] != root_state[uid] && parent_state[uid] != EUID) \
-      || ((parent_state[mode] & 8#22) != 0 \
-        && ! (parent_state[uid] == root_state[uid] \
-          && (parent_state[mode] & 8#1000) != 0 \
-          && (parent_state[mode] & 8#2) != 0)) )); then
-      return 1
-    fi
+    (( parent_state[uid] == root_state[uid] || parent_state[uid] == EUID )) \
+      || return 1
+    _sys_owner_only_write "${parent_state[uid]}" "${parent_state[gid]}" \
+      "${parent_state[mode]}" \
+      || (( parent_state[uid] == root_state[uid] \
+        && (parent_state[mode] & 8#1000) != 0 \
+        && (parent_state[mode] & 8#2) != 0 )) || return 1
     [[ "$ancestor" == / ]] && break
     ancestor="${ancestor:h}"
   done
@@ -2250,6 +2452,7 @@ _sys_picker_capture() {
 
   local zpc_capture_dir="" zpc_capture_file="" zpc_selection="" zpc_chunk=""
   local zpc_directory_identity="" zpc_file_identity=""
+  local zpc_read_options=nofollow,cloexec
   local -i zpc_write_fd=-1 zpc_read_fd=-1 zpc_picker_rc=125 zpc_operation_rc=125
   local -i zpc_read_rc=0 zpc_read_bytes=0 zpc_chunk_bytes=0 zpc_cleanup_failed=0
   local -A zpc_directory_state=() zpc_file_state=()
@@ -2325,7 +2528,10 @@ _sys_picker_capture() {
       "$zpc_error_function" "The $zpc_noun picker result changed or exceeded its limit."
       return 125
     fi
-    if ! sysopen -r -o nofollow,cloexec -u zpc_read_fd \
+    # Zsh before 5.9 cannot open without waiting. The picker inherits the write
+    # end above, which therefore keeps blocking mode.
+    [[ "$ZSH_VERSION" != (5.<9->*|<6->.*) ]] || zpc_read_options+=,nonblock
+    if ! sysopen -r -o "$zpc_read_options" -u zpc_read_fd \
       -- "$zpc_capture_file" 2>/dev/null; then
       "$zpc_error_function" "Could not read the $zpc_noun picker result safely."
       return 125

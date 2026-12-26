@@ -127,7 +127,8 @@ for name in DEMO_PRIVATE_TOKEN GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE \
 done
 [[ -z "${FZF_DEFAULT_OPTS:-}${FZF_DEFAULT_OPTS_FILE:-}${FZF_DEFAULT_COMMAND:-}" ]]
 [[ "$ZDX_TELEMETRY" == 0 && "$UV_NO_CONFIG" == 1 && "$UV_PYTHON_DOWNLOADS" == never ]]
-[[ "$PATH" == "$ZDX_DEMO_ROOT/bin:/usr/bin:/bin" ]]
+# macOS keeps sysctl, softwareupdate, pkgutil and lsof in /usr/sbin.
+[[ "$PATH" == "$ZDX_DEMO_ROOT/bin:/usr/bin:/bin:/usr/sbin:/sbin" ]]
 printf 'renderer-environment:ok\n' > "$fixture_dir/renderer.checks"
 
 # The session starts only for one of the two read-only System actions.
@@ -403,13 +404,16 @@ teardown() { cleanup_sandbox; }
   [ "$(file_links "$DEMO_REPO/.demo/demo.gif")" -eq 1 ]
 }
 
-@test "demo recording: an unknown tour or an extra argument is a usage error that records nothing" {
-  run zsh -f "$DEMO_REPO/.demo/record.zsh" inventory
+@test "demo recording: an unknown or empty tour or an extra argument is a usage error that records nothing" {
+  local tour
+  for tour in inventory ''; do
+    run zsh -f "$DEMO_REPO/.demo/record.zsh" "$tour"
 
-  [ "$status" -eq 2 ]
-  [[ "$output" == *'demo: unknown tour: inventory (expected summary or health)'* ]]
-  [ ! -e "$DEMO_CASE/root.path" ]
-  [ "$(cat "$DEMO_REPO/.demo/demo.gif")" = previous-gif ]
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"demo: unknown tour: $tour (expected summary or health)"* ]]
+    [ ! -e "$DEMO_CASE/root.path" ]
+    [ "$(cat "$DEMO_REPO/.demo/demo.gif")" = previous-gif ]
+  done
 
   run zsh -f "$DEMO_REPO/.demo/record.zsh" health extra
 

@@ -12,9 +12,7 @@ setup() {
   export TMPDIR="$TEST_TEMP_DIR/tmp"
   mkdir -m 700 -p "$TMPDIR"
   export NO_COLOR=1
-  # The suite reads TFLint's own configuration variable; start without it.
-  unset TFLINT_CONFIG_FILE TFLINT_ARGUMENTS
-  unset COVERAGE_RUN_STATUS COVERAGE_REPORT_STATUS COVERAGE_HTML_STATUS
+  unset TFLINT_ARGUMENTS COVERAGE_RUN_STATUS COVERAGE_REPORT_STATUS COVERAGE_HTML_STATUS
 }
 
 teardown() {
@@ -118,6 +116,43 @@ decline_tflint_init() {
   cmp "$TEST_TEMP_DIR/tflint.expected" "$TFLINT_LOG"
 }
 
+@test "dev checks: a caller with FORCE_FLOAT can still initialize TFLint" {
+  : > "$DEV_PROJECT/main.tf"
+  : > "$DEV_PROJECT/.tflint.hcl"
+  write_tflint_mock
+
+  run run_zsh '
+    cd "$DEV_PROJECT" || return 91
+    setopt force_float
+    dev-run-tflint --init --yes || return 92
+    [[ -o force_float ]]
+  '
+
+  [ "$status" -eq 0 ]
+  [ "$(sed -n 1p "$TFLINT_LOG")" = "<--init><--config><$DEV_PROJECT/.tflint.hcl>" ]
+}
+
+@test "dev checks: TFLint initialization and the lint run the program found before the prompt" {
+  : > "$DEV_PROJECT/main.tf"
+  write_tflint_mock
+  mkdir "$HOME/later-bin"
+  write_mock "$HOME/later-bin/tflint" <<'EOF'
+printf 'later %s\n' "$*" >> "$TFLINT_LOG"
+EOF
+
+  run run_zsh '
+    cd "$DEV_PROJECT" || return 91
+    tflint() { print -r -- "$*" >> "$HOME/function-calls"; }
+    # Another tflint reaches PATH while the prompt waits for an answer.
+    _dev_confirm_outcome() { path=("$HOME/later-bin" $path); REPLY=confirmed; }
+    dev-run-tflint --init
+  '
+
+  [ "$status" -eq 0 ]
+  [ ! -e "$HOME/function-calls" ]
+  [ "$(cat "$TFLINT_LOG")" = $'<--init>\n<--recursive>' ]
+}
+
 @test "dev checks: TFLint initialization honors every spelling of the configuration option" {
   : > "$DEV_PROJECT/main.tf"
   : > "$DEV_PROJECT/first.hcl"
@@ -174,6 +209,30 @@ decline_tflint_init() {
   '
 
   [ "$status" -eq 0 ]
+}
+
+@test "dev checks: Ruff takes option values and an empty terminator as no input" {
+  : > "$DEV_PROJECT/stubs.pyi"
+  write_mock "$TEST_MOCK_BIN/ruff" <<'EOF'
+printf '%s\n' "$*" >> "$HOME/ruff.log"
+EOF
+  run run_zsh '
+    cd "$DEV_PROJECT" || return 91
+    dev-run-ruff --output-format concise || return 1
+    dev-run-ruff --output-format=concise || return 1
+    dev-run-ruff --select E,F --ignore E501 --extend-unfixable F401 -- || return 1
+    dev-run-ruff-format --line-length 88 || return 1
+    dev-run-ruff-format --line-length=88 || return 1
+    [[ ! -e "$HOME/ruff.log" ]] || return 2
+    dev-run-ruff --output-format concise stubs.pyi || return 1
+    # A file name for standard input makes Ruff read it.
+    dev-run-ruff --stdin-filename stubs.pyi </dev/null || return 1
+    dev-run-ruff-format -- stubs.pyi
+  '
+  [ "$status" -eq 0 ]
+  [ "$(cat "$HOME/ruff.log")" = 'check --no-fix --no-fix-only --no-cache --output-format concise stubs.pyi
+check --no-fix --no-fix-only --no-cache --stdin-filename stubs.pyi
+format -- stubs.pyi' ]
 }
 
 @test "dev checks: TFLint initialization rejects a configuration option without a file" {
@@ -734,4 +793,31 @@ EOF
   [ "$(cat "$DEV_PROJECT/htmlcov/index.html")" = 'rewritten' ]
   [[ "$output" == *"HTML report: htmlcov/index.html"* ]]
   [[ "$output" == *"Tests failed (exit status: 1)."* ]]
+}
+
+@test "dev checks: an explicit coverage threshold of zero reaches both backends" {
+  write_coverage_project
+  local threshold expected
+  for threshold in '' '--fail-under=0' '--fail-under 00' '--fail-under=80'; do
+    case "$threshold" in
+      '') expected='' ;;
+      *80) expected='fail-under=80' ;;
+      *) expected='fail-under=0' ;;
+    esac
+    export COVERAGE_THRESHOLD="$threshold"
+
+    rm -f -- "$RUNNER_LOG"
+    run run_zsh 'cd "$DEV_PROJECT" && dev-run-coverage ${=COVERAGE_THRESHOLD}'
+    [ "$status" -eq 0 ]
+    [ "$(sed -n 2p "$RUNNER_LOG")" = "coverage report -m${expected:+ --$expected}" ]
+
+    rm -f -- "$RUNNER_LOG"
+    run run_zsh '
+      cd "$DEV_PROJECT" || return 91
+      _dev_pyproject_has_dep() { [[ "$1" == pytest-cov ]]; }
+      dev-run-coverage ${=COVERAGE_THRESHOLD}
+    '
+    [ "$status" -eq 0 ]
+    [ "$(cat "$RUNNER_LOG")" = "pytest --cov --cov-report=term-missing${expected:+ --cov-$expected}" ]
+  done
 }

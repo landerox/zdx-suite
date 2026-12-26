@@ -500,7 +500,8 @@ EOF
 
   [ "$status" -eq 143 ]
   grep -Fq 'demo>=2.0.0' "$DEV_PROJECT/pyproject.toml"
-  [[ "$output" == *"the environment may be partial"* ]]
+  [[ "$output" == *"Sync interrupted after "*"the environment may be partial"* ]]
+  [[ "$output" != *"Sync failed"* ]]
   [[ "$output" == *"DEPS_OUTCOME:locked"* ]]
   [[ "$output" != *"synchronized the environment"* ]]
 }

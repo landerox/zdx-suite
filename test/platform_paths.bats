@@ -211,6 +211,7 @@ _platform_labels=(zdx-core zdx-menu sys dev \
 }
 
 @test "platform paths: an owned alias inside a group-writable directory is refused" {
+  use_test_accounts shared
   mkdir -m 770 "$TEST_TEMP_DIR/shared"
   ln -s "$PLATFORM_PHYSICAL" "$TEST_TEMP_DIR/shared/alias"
   run run_zsh '
@@ -262,6 +263,7 @@ _platform_core_ancestor_case() {
 }
 
 @test "platform paths: core and launcher refuse a group-writable canonical ancestor" {
+  use_test_accounts shared
   _platform_core_ancestor_case 770
 }
 
@@ -270,6 +272,7 @@ _platform_core_ancestor_case() {
 }
 
 @test "platform paths: standalone launcher refuses writable canonical ancestors" {
+  use_test_accounts shared
   local ancestor_mode
   mkdir -m 700 "$TEST_TEMP_DIR/shared" "$TEST_TEMP_DIR/shared/private"
   export PLATFORM_UNSAFE_ROOT="$TEST_TEMP_DIR/shared/private"
@@ -291,6 +294,7 @@ _platform_core_ancestor_case() {
 }
 
 @test "platform paths: core and launcher clear REPLY after refusing an unsafe temporary leaf" {
+  use_test_accounts shared
   mkdir -m 770 "$TEST_TEMP_DIR/unsafe-leaf"
   export PLATFORM_UNSAFE_ROOT="$TEST_TEMP_DIR/unsafe-leaf"
   run run_zsh '
@@ -365,6 +369,7 @@ _platform_core_ancestor_case() {
 }
 
 @test "platform paths: a group-writable canonical root stays refused behind an alias" {
+  use_test_accounts shared
   mkdir -m 770 "$PLATFORM_PHYSICAL/group-tmp"
   run run_zsh '
     source "$PLATFORM_PROBE" || return 90
@@ -375,6 +380,31 @@ _platform_core_ancestor_case() {
   [ "$status" -eq 0 ]
   [ "$output" = "$(_platform_expect refused "${_platform_labels[@]}")" ]
   _platform_empty_dir "$PLATFORM_PHYSICAL/group-tmp"
+}
+
+@test "platform paths: a temporary root, its ancestor and an alias directory of a private group are accepted" {
+  use_test_accounts private
+  mkdir -p "$TEST_TEMP_DIR/group/root/tmp" "$TEST_TEMP_DIR/links"
+  chmod -- 770 "$TEST_TEMP_DIR/group" "$TEST_TEMP_DIR/group/root" \
+    "$TEST_TEMP_DIR/group/root/tmp" "$TEST_TEMP_DIR/links"
+  ln -s "$TEST_TEMP_DIR/group/root" "$TEST_TEMP_DIR/links/alias"
+  local canonical
+  canonical=$(cd -P "$TEST_TEMP_DIR/group/root/tmp" && pwd -P)
+  run run_zsh '
+    source "$PLATFORM_PROBE" || return 90
+    export TMPDIR="$TEST_TEMP_DIR/links/alias/tmp"
+    _platform_probe_all
+  '
+  [ "$status" -eq 0 ]
+  [ "$output" = "$(_platform_expect "$canonical" "${_platform_labels[@]}")" ]
+
+  run zsh -f -c '
+    emulate -R zsh
+    source "$1/functions/zdx-common.zsh" || exit 90
+    _zdx_temp_parent_safe "$2" && print -r -- "$REPLY"
+  ' _ "$TEST_SUITE_ROOT" "$TEST_TEMP_DIR/links/alias/tmp"
+  [ "$status" -eq 0 ]
+  [ "$output" = "$canonical" ]
 }
 
 @test "platform paths: a foreign-owned canonical root stays refused behind an alias" {
@@ -434,6 +464,44 @@ _platform_core_ancestor_case() {
   _platform_empty_dir "$PLATFORM_CANONICAL"
 }
 
+@test "platform paths: the resolver takes another letter case only for the same directory" {
+  mkdir -m 700 "$TEST_TEMP_DIR/Case" "$TEST_TEMP_DIR/other"
+  [[ ! -e "$TEST_TEMP_DIR/case" ]] \
+    || skip "this volume ignores letter case; the next test covers it"
+  mkdir -m 700 "$TEST_TEMP_DIR/OTHER"
+  ln -s Case "$TEST_TEMP_DIR/CASE"
+  ln -s Case "$TEST_TEMP_DIR/alias"
+  # A volume that ignores letter case, such as APFS, answers :A with its own
+  # spelling. A case-sensitive volume never does, so substitute that answer.
+  run run_zsh '
+    local STORED_SPELLING="" REPLY="" root="${TEST_TEMP_DIR:A}"
+    functions[_zdx_resolve_trusted_dir]="${functions[_zdx_resolve_trusted_dir]//\$\{requested:A\}/\$STORED_SPELLING}"
+    try() {
+      STORED_SPELLING="$root/$2"
+      _zdx_resolve_trusted_dir "$root/$1"
+      print -r -- "$1 as $2: $? ${${REPLY:t}:-refused}"
+    }
+    try Case CASE
+    try Case alias
+    try other OTHER
+  '
+  [ "$status" -eq 0 ]
+  [ "$output" = "Case as CASE: 0 CASE
+Case as alias: 1 refused
+other as OTHER: 1 refused" ]
+}
+
+@test "platform paths: the resolver accepts a letter-case variant on a volume that ignores case" {
+  mkdir -m 700 "$TEST_TEMP_DIR/Case"
+  [[ -d "$TEST_TEMP_DIR/case" ]] || skip "needs a volume that ignores letter case"
+  run run_zsh '
+    local REPLY=""
+    _zdx_resolve_trusted_dir "${TEST_TEMP_DIR:A}/case" || return 90
+    [[ "$REPLY" -ef "${TEST_TEMP_DIR:A}/Case" ]]
+  '
+  [ "$status" -eq 0 ]
+}
+
 @test "platform paths: every private resolver copy matches the core rule" {
   run zsh -f -c '
     emulate -R zsh
@@ -448,11 +516,38 @@ _platform_core_ancestor_case() {
     local core="${functions[_zdx_resolve_trusted_dir]}" name=""
     [[ -n "$core" ]] || return 90
     for name in _sys_resolve_trusted_dir _dev_resolve_trusted_dir; do
-      [[ "${functions[$name]}" == "$core" ]] || print -r -- "drift: $name"
+      # Each copy calls the write-access rule of its own suite.
+      [[ "${functions[$name]//_${${name#_}%%_*}_/_zdx_}" == "$core" ]] || print -r -- "drift: $name"
     done
     print -r -- "$core"
   '
   [ "$status" -eq 0 ]
   [[ "$output" != *"drift:"* ]]
   [ "$output" = "$standalone_fallback" ]
+}
+
+@test "platform paths: the Developer picker root refuses writable canonical ancestors" {
+  use_test_accounts shared
+  local ancestor_mode
+  mkdir -m 700 "$TEST_TEMP_DIR/shared" "$TEST_TEMP_DIR/shared/private"
+  export PLATFORM_UNSAFE_ROOT="$TEST_TEMP_DIR/shared/private"
+  export MOCK_FZF_MODE=response MOCK_FZF_RESPONSE=picked
+  for ancestor_mode in 770 777; do
+    chmod -- "$ancestor_mode" "$TEST_TEMP_DIR/shared"
+    run run_zsh '
+      export TMPDIR="$PLATFORM_UNSAFE_ROOT"
+      REPLY=stale
+      local -i check_rc=0
+      _dev_temp_parent_safe "$TMPDIR" 2>/dev/null || check_rc=$?
+      print -r -- "validator=$check_rc:$REPLY"
+      REPLY=stale
+      check_rc=0
+      _dev_fzf_capture </dev/null 2>/dev/null || check_rc=$?
+      print -r -- "picker=$check_rc:$REPLY"
+    '
+
+    [ "$status" -eq 0 ]
+    [ "$output" = $'validator=1:\npicker=125:' ]
+  done
+  _platform_empty_dir "$PLATFORM_UNSAFE_ROOT"
 }

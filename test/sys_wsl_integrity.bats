@@ -155,6 +155,18 @@ write_clean_fixture() {
     "$HOME/json"
 }
 
+@test "sys wsl integrity: a uname function in the calling shell never supplies the kernel release" {
+  require_jq
+  write_clean_fixture
+  run_wsl '
+    uname() { print -r -- 4.4.0-19041-Microsoft; }
+    sys-wsl --json >"$HOME/json" 2>"$HOME/json.err"
+  '
+  [ "$status" -eq 0 ]
+  jq -e '.host.kernel == "6.6.87.2-microsoft-standard-WSL2"
+    and .host.generation == "WSL2"' "$HOME/json"
+}
+
 @test "sys wsl integrity: a final boolean or count that does not parse leaves the setting unset" {
   require_jq
   printf '%s\n' \
@@ -207,6 +219,63 @@ write_clean_fixture() {
     and ([.windows.wslconfig.malformed_lines[].line] == [4, 6, 7])
     and ([.findings[].id] | index("systemd-not-running") == null)
     and ([.findings[].id] | index("systemd-disabled") != null)' "$HOME/json"
+}
+
+@test "sys wsl integrity: a final value with a control character leaves the setting unset" {
+  require_jq
+  printf 'init\n' > "$WSL_ROOT/proc/1/comm"
+  printf '[boot]\nsystemd = true\nsystemd = fal\tse\ncommand = one\ncommand = t\two\n[network]\ngenerateHosts = tr\tue\ngenerateHosts = false\n' \
+    > "$WSL_ROOT/etc/wsl.conf"
+  printf '[wsl2]\nprocessors = 4\nprocessors = 1\t2\nmemory = 8GB\nMemory = 4\tGB\n' \
+    > "$PROFILE_DIR/.wslconfig"
+
+  run_wsl_review
+
+  [ "$status" -eq 0 ]
+  local err="$HOME/err"
+  grep -Eq '^  \[boot\] systemd +not set +–$' "$err"
+  grep -Eq '^  \[boot\] command +not set +–$' "$err"
+  grep -Eq '^  \[network\] generateHosts +line 8 +false$' "$err"
+  grep -Eq '^  \[wsl2\] processors +not set +–$' "$err"
+  grep -Eq '^  \[wsl2\] memory +not set +–$' "$err"
+  grep -Fxq '  Line 3: malformed (control character in value)' "$err"
+  ! grep -Fq 'systemd = true, but PID 1' "$err" || false
+  jq -e '
+    .wsl_conf.settings.boot == {systemd: null, command: null}
+    and .wsl_conf.settings.network.generate_hosts == false
+    and .wsl_conf.malformed_lines == [
+      {line: 3, reason: "control character in value"},
+      {line: 5, reason: "control character in value"},
+      {line: 7, reason: "control character in value"}]
+    and .windows.wslconfig.settings.wsl2.processors == null
+    and .windows.wslconfig.settings.wsl2.memory == null
+    and ([.windows.wslconfig.malformed_lines[].line] == [3, 5])
+    and ([.findings[].id] | index("systemd-not-running") == null)
+    and ([.findings[].id] | index("no-memory-limit") != null)' "$HOME/json"
+}
+
+@test "sys wsl integrity: a list larger than one program argument still reaches the JSON document" {
+  require_jq
+  local section
+  section=$(printf 'section%.0s' {1..10})
+  # Both files stay below 64 KiB; each of their lists exceeds 128 KiB.
+  awk 'BEGIN { print "[bad"; for (i = 0; i < 3000; i++) print "a=" }' \
+    > "$WSL_ROOT/etc/wsl.conf"
+  awk -v section="$section" \
+    'BEGIN { print "[" section "]"; for (i = 0; i < 2000; i++) print "a=1" }' \
+    > "$PROFILE_DIR/.wslconfig"
+
+  run_wsl_review
+
+  [ "$status" -eq 0 ]
+  [ ! -s "$HOME/json.err" ]
+  jq -e --arg section "$section" '
+    (.wsl_conf.malformed_lines | length == 3001 and .[-1]
+      == {line: 3001, reason: "setting under an invalid section header"})
+    and .wsl_conf.other_keys == []
+    and (.windows.wslconfig.other_keys | length == 2000 and .[-1]
+      == {line: 2001, section: $section, key: "a", value: "1", withheld: false})
+    and .windows.wslconfig.malformed_lines == []' "$HOME/json"
 }
 
 @test "sys wsl integrity: a boot MTU pin is read only from an ip link set command in command position" {

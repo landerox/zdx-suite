@@ -31,16 +31,29 @@ _zs_tool=sync-primitives
 _zs_root="$root"
 zmodload -F zsh/stat b:zstat || exit 1
 
-# Each primitive: its canonical function and the suite files that keep a copy,
-# as file:prefix pairs; the copy is named <prefix><canonical without _zdx>.
-typeset -a primitives=(picker-capture confirm-prompt)
+# Each primitive: its canonical function and the files that keep a copy, as
+# file:prefix pairs; the copy is named <prefix><canonical without _zdx>. The
+# launcher keeps the canonical name, because it defines a copy only without the
+# core.
+typeset -a primitives=(
+  owner-only-write picker-capture confirm-prompt catch-interrupt pipe-producer
+  probe-resolve
+)
 typeset -A canonical_functions=(
+  owner-only-write _zdx_owner_only_write
   picker-capture _zdx_picker_capture
   confirm-prompt _zdx_confirm_prompt
+  catch-interrupt _zdx_catch_interrupt
+  pipe-producer _zdx_pipe_producer
+  probe-resolve _zdx_probe_resolve
 )
 typeset -A primitive_targets=(
+  owner-only-write "functions/sys-common.zsh:_sys functions/dev-common.zsh:_dev functions/zdx-common.zsh:_zdx agent-tools/hooks/checks.zsh:_zdx_agent"
   picker-capture "functions/sys-common.zsh:_sys functions/dev-common.zsh:_dev functions/zdx-common.zsh:_zdx_menu"
   confirm-prompt "functions/sys-common.zsh:_sys functions/dev-common.zsh:_dev"
+  catch-interrupt "functions/sys-common.zsh:_sys functions/dev-common.zsh:_dev"
+  pipe-producer "functions/sys-common.zsh:_sys functions/dev-common.zsh:_dev"
+  probe-resolve "functions/zdx-common.zsh:_zdx"
 )
 
 # REPLY: one complete, non-overlapping block including both markers.
@@ -67,7 +80,7 @@ _zdx_sync_extract() {
 
 typeset -a updates=()
 typeset primitive="" canonical="" target_file="" target_prefix=""
-typeset expected="" current="" target="" content="" name=""
+typeset expected="" current="" target="" content="" name="" copy=""
 _zdx_surface_original functions.zsh || exit 1
 for primitive in "${primitives[@]}"; do
   _zdx_sync_extract functions.zsh "$primitive" || {
@@ -89,7 +102,12 @@ for primitive in "${primitives[@]}"; do
       exit 1
     }
     current="$REPLY"
-    expected="${canonical//$name/${target_prefix}${name#_zdx}}"
+    copy="${target_prefix}${name#_zdx}"
+    if [[ "$current" != *$'\n'"${copy}() {"$'\n'* ]]; then
+      _zdx_surface_error "$target_file has no $copy definition in its $primitive block."
+      exit 1
+    fi
+    expected="${canonical//$name/$copy}"
     [[ "$current" == "$expected" ]] && continue
     # Two blocks can share one target. Plan both before replacing it once.
     content="${_ZS_NEW[$target_file]-${_ZS_ORIG[$target_file]}}"

@@ -6,7 +6,7 @@ Tests enforce the [engineering contract](development.md), the [menu specificatio
 
 Production commands run in Zsh. BATS supplies the harness, so test files and helpers are Bash, and every product path under test runs in a real Zsh process. A check that passes in Bash proves nothing about Zsh. The installer adds a minimal Bash 3.2 launcher and an isolated Python filesystem helper. Its tests run both entry points in a private home. The checkout integration test checks the preview, installation, repeat run, unchanged shell profile and lazy dispatch through the installed link. The loading tests run Zsh's `compinit` without writing a dump and check the bindings for all commands.
 
-The harness needs Bash 4.1 or newer and BATS 1.5 or newer. Older Bash does not apply `set -e` to a failing `[[ ]]` or `(( ))` that is not a test's last command, so most assertions would pass unchecked. `test/setup_suite.bash`, which BATS 1.7 or newer loads once per run, stops such a run, and `test/test_helper.bash` fails each test. On macOS, put a Homebrew `bash` ahead of `/bin/bash`.
+The harness needs Bash 4.1 or newer and BATS 1.8.0 or newer, which adds `BATS_TEST_TIMEOUT`. Older Bash does not apply `set -e` to a failing `[[ ]]` or `(( ))` that is not a test's last command, so most assertions would pass unchecked. `test/setup_suite.bash`, which BATS 1.7 or newer loads once per run, stops such a run, and `test/test_helper.bash` fails each test. On macOS, put a Homebrew `bash` ahead of `/bin/bash`.
 
 For the complete local suite, install Git, Zsh, Bash 4.1 or newer, BATS, Just, uv, `jq`, Perl and Python 3.11 or newer on `PATH`. Install fzf to exercise real filtering and GNU parallel for parallel execution. See [local setup](../.github/CONTRIBUTING.md#local-setup) for the locked contributor environment.
 
@@ -21,6 +21,7 @@ Tests live under `test/`. Add a case to the file that owns the behavior. Create 
 | Core loading | `lazy_loading.bats`, `core_loading_trust.bats`, `launcher_loading.bats`, `user_code_trust.bats` | Lazy and eager loading, rollback and retry, plugin registration, compiled companions, configuration and overrides |
 | Core probes | `core_execution_services.bats` and other `core_*.bats` | Bounded tool probes, log replay, the watchdog and shell-option boundaries |
 | Shared primitives and tooling | `primitive_sync.bats`, `primitive_drift.bats`, `scaffold.bats`, `tooling_safety.bats` | Primitive parity, malformed blocks, command coverage, timed dispatch and concurrent or partial generator writes on disposable copies |
+| Interruptions | `terminal_interruptions.bats` | Ctrl-C on a private terminal in an aggregate step, an APT phase, a dependency update, a cleanup and the publication of a report or backup |
 | Output, JSON and telemetry | `output.bats`, `json_contract.bats`, `telemetry.bats` | Shared output services, jq emitters and the persisted telemetry contract |
 | Menus | `menu_*.bats` | Shared layout, context blocks, availability marks, effective fzf options, themes, plain and `NO_COLOR` rendering, field templates and the start-row binding |
 | Platform portability | `platform_paths.bats`, `platform_tools.bats` | Trusted temporary roots behind aliases, the timeout service and its Zsh watchdog |
@@ -46,9 +47,9 @@ Shared helpers:
 
 Every test runs in a disposable sandbox. It neither reads nor changes the developer's environment. Load `test_helper` in `setup` and call `cleanup_sandbox` in `teardown`. A test that needs a cleared or pinned value, such as the C locale, `TERM=dumb`, `NO_COLOR` or a suite setting, exports it after setup. The helper provides:
 
-- A sandbox root, `TEST_TEMP_DIR`, created with `mktemp` and resolved to its physical path. `HOME` is `$TEST_TEMP_DIR/home` and `TMPDIR` is a private mode-`700` directory. A test of a symlinked or hostile temporary root sets `TMPDIR` itself.
+- A sandbox root, `TEST_TEMP_DIR`, created with `mktemp` and resolved to its physical path. `HOME` is `$TEST_TEMP_DIR/home` and `TMPDIR` is a private mode-`700` directory. A test of a symlinked or hostile temporary root sets `TMPDIR` itself. The umask is `022`, whatever the caller uses.
 - `TEST_MOCK_BIN` first on `PATH`, holding the default mocks listed under [Mocking rules](#mocking-rules).
-- A cleared caller environment: every `GIT_*`, `ZDX_*`, `UV_*`, `PYTHON*`, `LC_*` and `FZF_DEFAULT_*` variable, the XDG base directories, `ZDOTDIR`, `BASH_ENV`, `ENV`, the suite settings, editors, the pager, tool homes and color switches. It then exports `GIT_CONFIG_NOSYSTEM=1`, `ZDX_FZF_TEMPLATES=0` and `ZDX_FZF_START_ROW=0`, so a mocked `fzf` never sees a capability probe. A suite that starts reading a new environment setting adds it to the helper's list.
+- A cleared caller environment: every `GIT_*`, `ZDX_*`, `UV_*`, `PYTHON*`, `LC_*` and `FZF_DEFAULT_*` variable, the XDG base directories, `ZDOTDIR`, `BASH_ENV`, `ENV`, the suite settings, editors, the pager, the TFLint configuration, the Oh My Zsh directories, tool homes and color switches. It then exports `GIT_CONFIG_NOSYSTEM=1`, `ZDX_FZF_TEMPLATES=0` and `ZDX_FZF_START_ROW=0`, so a mocked `fzf` never sees a capability probe. A suite that starts reading a new environment setting adds it to the helper's list.
 - A pinned locale and terminal: `LANG` is the first UTF-8 locale that works on the host (`TEST_UTF8_LOCALE`) and `TERM` is `xterm-256color`. A host without a UTF-8 locale fails setup instead of testing under C.
 - Denied external actions: `sudo` fails with status `97` unless a test allows the command, `ssh` fails with `97` for anything but a local configuration query, `fzf` cancels and `pgrep` reports nothing.
 
@@ -73,6 +74,8 @@ Test code runs unchanged on GNU/Linux and on macOS. BSD userland has no `stat -c
 | `make_sized_file PATH BYTES` | Creates the file or sets its exact size, like `truncate -s` |
 | `has_util_linux_script` | Succeeds only for util-linux `script`, whose `-q -e -f -c` options the PTY tests use |
 | `host_is_darwin`, `skip_on_darwin REASON` | The host kernel recorded at load, so a `uname` mock cannot change it |
+| `use_test_accounts private\|shared` | Points `TEST_SUITE_ROOT` at a copy of the checkout whose write-access rule reads account files in the sandbox. The group of the sandbox files then has no other member, or has a second one, whatever the groups of the host |
+| `use_zsh_locale NAME [CHARMAP]` | Sets `TEST_ZSH_LOCALE`, Zsh code that switches a `run_zsh` body to a locale such as `tr_TR` or `en_US ISO-8859-1`. The character map is UTF-8 by default. It uses the host's locale or builds a private copy in the sandbox, and skips the test when it can do neither |
 | `normalized_function_body PREFIX BASE [NOUN...]` | A suite primitive's stored body with its prefix normalized, for drift comparisons |
 
 Use `_zdx_test_python` for standard-library assertions. It runs a real interpreter with `-B -I -S`. For a nested shell, resolve `_zdx_test_python_path` first and pass the path as data. Specify a required Python 3 minor version when needed, such as `_zdx_test_python_path 11` for `tomllib`. Both helpers skip mocks under `TEST_MOCK_BIN` and the macOS Command Line Tools placeholder, including symlinks to either.
@@ -212,7 +215,7 @@ The macOS job takes a current Bash, BATS, fzf, Just, GNU parallel and uv from Ho
 
 The other workflows gate no pull request. [Link Check](../.github/workflows/links.yml) runs Lychee over the Markdown files on Mondays at 07:00 UTC. [OpenSSF Scorecard](../.github/workflows/scorecard.yml) runs on Mondays at 09:30 UTC and on pushes to `main`, and is skipped while the repository is private. [Dependency Report](../.github/workflows/uv-upgrade.yml) runs `uv lock --check` on Tuesdays at 06:00 UTC and reports what `uv lock --upgrade --dry-run` would change, without changing anything. [Release](../.github/workflows/release.yml) verifies the signed tag and publishes the source archive with its checksum, as the [release procedure](release.md) describes. It runs no tests.
 
-CI runs isolated tests against mocked boundaries on one Linux and one macOS runner. It is not a matrix of Zsh or fzf versions. It does not prove native Terminal.app or iTerm2 rendering, WSL facilities, real privileged operations or live package-manager transactions. Those need the host acceptance listed under [Platform acceptance](roadmap.md#platform-acceptance). Do not claim wider platform coverage than a dedicated test, a CI job or a recorded manual verification provides.
+CI runs isolated tests against mocked boundaries on one Linux and one macOS runner. It is not a matrix of Zsh or fzf versions. Both runners have Zsh 5.9, and `core_execution_services.bats` simulates the open option that Zsh 5.8.1 lacks. After a change to how ZDX opens files or runs pipelines, run the suite under a real Zsh 5.8.1. A few interruption cases fail there because their mock replaces `command` with a function, which then ends a product pipeline. CI does not prove native Terminal.app or iTerm2 rendering, WSL facilities, real privileged operations or live package-manager transactions. Those need the host acceptance listed under [Platform acceptance](roadmap.md#platform-acceptance). Do not claim wider platform coverage than a dedicated test, a CI job or a recorded manual verification provides.
 
 ## Regression rule
 

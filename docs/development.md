@@ -50,11 +50,13 @@ Pressing Esc or declining a confirmation returns `0` without mutation. A command
 
 Preserve literal arguments, the caller's shell state and interruptions. Validate the complete argument vector before probes, prompts or mutation. A public override runs with the caller's options. Localize options for an owned module or private operation.
 
+In an interactive shell, Ctrl-C ends the running command and every function above it. Only `always` blocks and an `INT` trap still run. The prompt can then show the last status that a function recorded, such as `1`, instead of `130`. An aggregate calls each step through `_zdx_catch_interrupt` or its suite copy, which turns the signal into status `130`, so it can report the step and its summary. A transaction that must restore a file sets an `INT` trap. A mock that returns `130` proves neither: press Ctrl-C on a private terminal, as `test/terminal_interruptions.bats` does.
+
 ### Zsh options and match state
 
 Start owned parsing and validation with `emulate -L zsh`. Localize `MATCH`, `MBEGIN`, `MEND` and their lowercase arrays before matching a regular expression, because `emulate -L` does not isolate them. Completion functions retain the environment of the Zsh completion system.
 
-Run caller-supplied commands and user overrides in their documented execution context. Complete emulated preparation before invoking a current-shell override so its intended option and session changes persist. The timing, capture, watchdog and lazy-loading coordinators (`_timed`, `_zdx_delegate`, `_zdx_run_captured`, `_zdx_run_with_timeout` and `_zdx_lazy_dispatch`) preserve this boundary and take no wholesale emulated scope. Private service callbacks run under the options documented by their owning service.
+Run caller-supplied commands and user overrides in their documented execution context. Complete emulated preparation before invoking a current-shell override so its intended option and session changes persist. The timing, capture, watchdog and lazy-loading coordinators (`_timed`, `_zdx_delegate`, `_zdx_run_captured`, `_zdx_run_with_timeout` and `_zdx_lazy_dispatch`) preserve this boundary and take no wholesale emulated scope. Private service callbacks run under the options documented by their owning service. To save a caller's options, keep the listing of `set +o` and compare it with `[[ -o NAME ]]`: a wrapper that collects its arguments in a local array named `options` hides the parameter of that name.
 
 ### Argument routing
 
@@ -121,6 +123,9 @@ Support Linux, WSL and macOS with its BSD userland. Support is per command and c
 - On macOS, `/usr/bin/git` and `/usr/bin/python3` are Command Line Tools placeholders while `xcode-select -p` reports no developer directory. Detect them with `_zdx_probe_clt_placeholder`, report them as missing and never run them.
 - Do not depend on GNU-only commands or options such as `stat -c`, `find -printf`, `sed -i` without a suffix or `timeout`. Read metadata with `zstat` and bound commands with the core timeout service.
 - Use `chmod -- MODE path`. BSD `chmod` stops option parsing at the mode and treats a later `--` as a file.
+- Names, keywords and protocol text are ASCII. Match them and fold their case under `local LC_ALL=C`: in other locales a range such as `[a-z]` follows collation, and Turkish folds `I` to a dotless i. Check control characters and measure display widths in the caller's locale.
+- Open an existing file with `sysopen` and the options that its owner keeps in `_ZDX_OPEN_OPTIONS`, `_SYS_OPEN_OPTIONS` or `_DEV_OPEN_OPTIONS`. They follow no link and leave no descriptor to a child. They include `nonblock` only from Zsh 5.9 on, because Zsh 5.8.1 rejects it, so check that the path is a regular file before you open it.
+- Start a pipeline that ends in a shell function with `_zdx_pipe_producer` or its suite copy, and read status `194` as an interruption and `195` as `SIGQUIT`. A program that ends with one of these two numbers on its own reads the same way. Zsh 5.8.1 takes a first command that exits with `130` or `131` for one that a signal stopped, and abandons the caller before it reads `pipestatus`.
 - Load only `zstat` from `zsh/stat` (`zmodload -F zsh/stat b:zstat`). A full load adds a `stat` builtin that replaces the user's `stat` command for the rest of the session.
 - An unsupported capability returns a clear no-op or failure. It does not hang, ask for `sudo` or print a cascade of command-not-found messages.
 
@@ -160,9 +165,9 @@ An installed vendor updater may own a dynamic "latest" transaction when the comm
 
 ## Temporary resources and background processes
 
-Use a trusted canonical directory with the suite resolver (`_sys_resolve_trusted_dir`, `_dev_resolve_trusted_dir` or the core `_zdx_resolve_trusted_dir`). Resolve the configured `TMPDIR` before comparing paths. On macOS, `/var/folders` and `/tmp` can resolve through trusted system aliases. Create private stages with `mktemp`, register cleanup before the first fallible step, bind it to recorded object identities and publish without overwriting unrelated files.
+Use a trusted canonical directory with the suite resolver (`_sys_resolve_trusted_dir`, `_dev_resolve_trusted_dir` or the core `_zdx_resolve_trusted_dir`). Resolve the configured `TMPDIR` before comparing paths. On macOS, `/var/folders` and `/tmp` can resolve through trusted system aliases. On a volume that ignores letter case, the resolver also accepts another spelling of the same directory, after it has checked every symbolic link, and returns the canonical path. Create private stages with `mktemp`, register cleanup before the first fallible step, bind it to recorded object identities and publish without overwriting unrelated files.
 
-Use `_zdx_run_with_timeout <seconds> <command...>` for an operation with a deadline. An external command uses a suitable `timeout` or `gtimeout` when available. Shell callbacks and builtins always use the Zsh watchdog so they retain the caller's definitions. The watchdog also works on a stock Mac without either executable. Invalid arguments return `2` and a deadline of zero runs the command directly. Expiry normally returns `124`. An external backend that escalates to `KILL` after a two-second grace can return `137`.
+Use `_zdx_run_with_timeout <seconds> <command...>` for an operation with a deadline. An external command uses a suitable `timeout` or `gtimeout` when available. Shell callbacks and builtins always use the Zsh watchdog so they retain the caller's definitions. The watchdog also works on a stock Mac without either executable. A private marker file records whether the command or the deadline came first. If the marker becomes unusable, an expired command still returns `124` and a finished one keeps its status. Invalid arguments return `2` and a deadline of zero runs the command directly. A watchdog that cannot start returns `1`. Set `_zdx_timeout_start_failure` to `125` around a command that uses `1` as a result. Expiry normally returns `124`. An external backend that escalates to `KILL` after a two-second grace can return `137`.
 
 Owned observations use `_zdx_probe_resolve` and `_zdx_probe_tool` to select a native absolute executable, close stdin and hide stderr. A separate reader caps stdout at 1 MiB and stops at the command deadline plus two seconds, even if a descendant holds the pipe open. It rejects oversized or unreadable output with status `125`. Consume data only after success. A capability probe can have a lower limit.
 
@@ -176,6 +181,9 @@ A suite must work when its files are sourced without the core, so a few primitiv
 | --- | --- | --- |
 | Picker capture, `_zdx_picker_capture` | Canonical in `functions.zsh`; generated `_sys_picker_capture`, `_dev_picker_capture` and `_zdx_menu_picker_capture` | `just primitives-check`, `test/primitive_sync.bats` |
 | Confirmation prompt, `_zdx_confirm_prompt` | Canonical in `functions.zsh`; generated `_sys_confirm_prompt` and `_dev_confirm_prompt` | Same |
+| Interruptions, `_zdx_catch_interrupt` and `_zdx_pipe_producer` | Canonical in `functions.zsh`; generated `_sys_` and `_dev_` copies | `just primitives-check`, `test/terminal_interruptions.bats` |
+| Write access, `_zdx_owner_only_write` | Canonical in `functions.zsh`; generated `_sys_owner_only_write`, `_dev_owner_only_write`, `_zdx_agent_owner_only_write` and a guarded copy in `functions/zdx-common.zsh`; the same rule in Python in `scripts/install_fs.py` | `just primitives-check`, `test/user_code_trust.bats`, `test/installer.bats` |
+| Program lookup, `_zdx_probe_resolve` | Canonical in `functions.zsh`; a guarded copy in `functions/zdx-common.zsh` | `just primitives-check`, `test/launcher_loading.bats` |
 | Trusted-directory resolver | Core `_zdx_resolve_trusted_dir`, its standalone launcher fallback and copies in System, Developer and the contributor hooks | `test/primitive_drift.bats`, `test/platform_paths.bats`, `test/agent_checks.bats` |
 | `_zdx_ancestors_trusted` | Guarded standalone copy in `functions/zdx-common.zsh` | `test/platform_paths.bats` |
 | Counted nouns and duration labels | Identical `_sys_` and `_dev_` copies with core output parity | `test/primitive_drift.bats` |
@@ -187,11 +195,22 @@ Each primitive and target must have exactly one complete block with no overlap. 
 
 ## Configuration, secrets, and persisted state
 
-`config.zsh` and `overrides.zsh` under `~/.config/zdx/` are executable Zsh. The core sources them only through `_zdx_trusted_source_file`, which requires a regular file owned by the user or root, with one hard link and no group or other write permission, in directories that only the user or root can write. A new user-code entry point must use the same check.
+`config.zsh` and `overrides.zsh` under `~/.config/zdx/` are executable Zsh. The core sources them only through `_zdx_trusted_source_file`, which requires a regular file with one hard link that only the user or root can write, in directories that only the user or root can write. A new user-code entry point must use the same check.
 
 Keep secrets out of logs, telemetry, previews, fixtures and repository history. Persist only documented records in private directories. Revalidate state, bound its size and use identity-aware replacement and cleanup.
 
-Telemetry is opt-in. A record holds only the suite, the canonical command, the duration, the exit status and a UTC timestamp. Labels come from `_ZDX_LAZY_FILES`; an unregistered one becomes `unknown`. The writer uses owner-only files, bounded retention and a lock directory shared with `sys-telemetry --clear`. A failed write warns once per shell and never changes the timed command's status.
+Telemetry is opt-in. A record holds only the suite, the canonical command, the duration, the exit status and a UTC timestamp. Labels come from `_ZDX_LAZY_FILES`; an unregistered one becomes `unknown`. `sys-telemetry` is never recorded, so viewing, previewing or clearing the log adds nothing to it. The writer uses owner-only files, bounded retention and a lock directory shared with `sys-telemetry --clear`. A failed write warns once per shell and never changes the timed command's status.
+
+### Write access
+
+Before ZDX sources user code, publishes a file or runs a tool for the user, it checks that no other account can change that file or its directories. `_zdx_owner_only_write UID GID MODE` decides it from the owner, the group and the mode. Write access for everyone always fails. Write access for a group passes only on an object of the current user, in two cases:
+
+- **Linux:** the current user is the group's only member in `/etc/passwd` and `/etc/group`. Debian, Ubuntu and Fedora give each user such a group and the umask 002, which makes every new file group-writable, a Git clone included. Debian's OpenSSH applies the same rule to `~/.ssh`.
+- **macOS:** the group is `admin`, which Homebrew's installer gives to its directories and whose members can already use `sudo`.
+
+A group that the two files do not name, such as one from a network directory, is not private. Neither is one that they describe with a malformed record. The check does not read access control lists. A refusal of a configuration file, a completion directory, a checkout or a project directory names the path and the `chmod` command that restricts it. Any other refusal names the check that failed.
+
+Call this function, or its copy in the suite, for every object that the user may own. A program that runs as root and a file that root must own keep the strict rule: root as the owner and no write bit for group or others.
 
 ## Loading and shell-session safety
 
@@ -200,13 +219,13 @@ Runtime files load into a long-lived interactive shell. Preserve that session on
 - Sourcing defines state and functions only. It opens no picker, prompts for nothing, uses no network, mutates no file and runs no public workflow.
 - Every file is safe to source more than once and never calls `exit` on a runtime path.
 - Option changes stay inside functions. Temporary aliases, functions, variables and traps are cleaned up.
-- A loader failure names the affected module and returns non-zero without leaving a false sentinel. Load guards describe the current shell and must stay unexported, including under `ALL_EXPORT`.
+- A loader failure names the affected module and returns non-zero without leaving a false sentinel. A module has loaded only when each of its registered commands has a definition other than a stub. Load guards describe the current shell and must stay unexported, including under `ALL_EXPORT`.
 - Follow the plugin link to the checkout. Require each sourced runtime file and any adjacent `.zwc` to be canonical readable regular files with no symlinks below that root. Apply the configuration trust check to compiled companions of user code as well.
 - Register completion functions from the reviewed files directly after validating their directory, file metadata and `#compdef` declaration. An earlier `fpath` entry must not replace a checked function.
 
 `_ZDX_LAZY_FILES` is the single inventory for both loading modes. A lazy shell registers a stub for every public command; `ZDX_DIRECT_COMMANDS=0` limits the stubs to the menus and `zdx`. `ZDX_EAGER_LOAD=1` sources each entry point once at startup. Both modes expose the same commands and behavior, and sourcing one suite in a clean Zsh process does not depend on another suite.
 
-`overrides.zsh` loads after the stubs. The core records every function it defines or replaces and applies those definitions again after a suite loads, so an override wins in a lazy shell as in an eager one. A failing trusted `overrides.zsh` warns and startup continues. A failing trusted `config.zsh` aborts initialization with its status. A failed lazy load restores the previous public definitions of its entire suite, drops any new load guards and reapplies overrides. Retrying after repair must work in the same shell, including with direct stubs disabled.
+`overrides.zsh` loads after the stubs. The core keeps a copy of every function it defines or replaces and puts those copies back after a suite loads, so an override wins in a lazy shell as in an eager one. An override can call the command it replaces through its own copy of the original function, and `functions -c` can put one command on another: when the suite loads, a copy of a stub receives the suite's definition. A failing trusted `overrides.zsh` warns and startup continues. A failing trusted `config.zsh` aborts initialization with its status. A failed load drops the load guards it added in both modes. A lazy one also restores the previous public definitions of its entire suite and reapplies overrides. Retrying after repair must work in the same shell, including with direct stubs disabled.
 
 An interactive menu validates the selected row against the invocation's exact snapshot and never executes a displayed row as source. Follow the [menu specification](menu-spec.md) for the fzf contracts.
 
@@ -232,7 +251,7 @@ A public command is complete when its function, dispatcher arm, menu record, `--
 | `LAZY` | Stub in `_ZDX_LAZY_FILES` |
 | `DOC`, `GUIDE` | Mention in `docs/<suite>-menu.md` and in `docs/user-guide.md` |
 
-The fixtures have four tab-separated columns with a header. The first three are `command`, `module` and `risk`. The fourth is `current-capability` for System and `owner` for Developer. The check requires each command's own binding and lazy registration even if none remain in that suite. The second table checks each suite's entry point, menu binding, lazy stub, `zdx` router arm, launcher entry, `zdx` completion and frozen count in `test/<suite>_contract.bats`. The status is `0` when nothing required is missing, `1` otherwise and `2` for invalid arguments. A user-guide gap is a warning unless `--strict` is given. The BATS contract tests remain authoritative.
+The fixtures have four tab-separated columns with a header. The first three are `command`, `module` and `risk`. The fourth is `current-capability` for System and `owner` for Developer. The check requires each command's own binding and lazy registration even if none remain in that suite. The second table checks each suite's entry point, menu binding, lazy stub, `zdx` router arm, launcher entry, `zdx` completion and frozen count in `test/<suite>_contract.bats`. The status is `0` when nothing required is missing, `1` otherwise and `2` for invalid arguments. A user-guide gap is a warning unless `--strict` is given. An entry that is commented out counts as missing. The BATS contract tests remain authoritative.
 
 `just new-command` performs the mechanical edits:
 

@@ -28,35 +28,45 @@ Type to filter, press **Enter** to select, **Ctrl-/** to toggle details and **Es
 | [System](docs/sys-menu.md) · `sys-menu` | Inspect the host, manage services and review updates or cleanup. | `zdx sys sys-info --json` |
 | [Developer](docs/dev-menu.md) · `dev-menu` | Check a project, run tests and review dependency updates or cleanup. | `zdx dev dev-clean-all --dry-run` |
 
-Version **0.1.0** includes [25 System commands and 26 Developer commands](docs/suites.md). By default, `sys-info`, `sys-menu sys-info` and `zdx sys sys-info` call the same function.
+Version **0.1.1** includes [25 System commands and 26 Developer commands](docs/suites.md). By default, `sys-info`, `sys-menu sys-info` and `zdx sys sys-info` call the same function.
 
 ## Requirements
 
-- **Zsh** runs ZDX. The installer integrates a local checkout with [Oh My Zsh](https://ohmyz.sh/) and needs Python 3.8 or newer. For a [standalone setup](docs/installation.md#use-zdx-without-oh-my-zsh), source `functions.zsh` for commands alone or load the plugin after `compinit` to include completions.
+- **Zsh 5.8.1 or newer** runs ZDX. The installer integrates a local checkout with [Oh My Zsh](https://ohmyz.sh/), which must already be installed, and needs Python 3.8 or newer. For a [standalone setup](docs/installation.md#use-zdx-without-oh-my-zsh), source `functions.zsh` for commands alone or load the plugin after `compinit` to include completions.
 - **[fzf](https://github.com/junegunn/fzf)** powers interactive menus. Direct commands work without it. Install `jq` for JSON reports.
 - **Python 3.11 or newer** supplies `tomllib` for Developer commands that read project metadata. ZDX checks `python3`, versioned interpreters from `python3.15` through `python3.11`, uv-managed Python and the project's `.venv`. Each command reports any other tools it needs.
 
-On WSL, keep projects in the Linux filesystem so private files retain their permissions. On macOS, use a working Python installation for the installer. ZDX skips the Apple placeholder when the Command Line Tools are missing. See [platform coverage](docs/roadmap.md#platform-acceptance).
+On WSL, keep the checkout and private files in the Linux filesystem if a Windows drive lacks Unix metadata. On macOS, the installer needs a working Python; see [source review and prerequisites](docs/installation.md#source-review-and-prerequisites). ZDX skips the Apple placeholder when the Command Line Tools are missing. See [platform coverage](docs/roadmap.md#platform-acceptance).
 
 ## Install
 
-For the signed 0.1.0 release, first configure Git to trust the maintainer's signing identity using an independently verified key. Stop if verification fails. See [source review and prerequisites](docs/installation.md#source-review-and-prerequisites) or [verify a release archive](.github/SECURITY.md#verifying-release-artifacts).
+For the signed 0.1.1 release, clone the repository.
 
 ```sh
 git clone https://github.com/landerox/zdx-suite.git "$HOME/zdx-suite" &&
-  cd "$HOME/zdx-suite" &&
-  git verify-tag 0.1.0 &&
-  git switch --detach 'refs/tags/0.1.0^{commit}' &&
-  zsh -f scripts/install.zsh --dry-run
+  cd "$HOME/zdx-suite"
 ```
 
-Review the checkout and the proposed paths. From the verified checkout, run the installer and confirm the plan.
+[Trust the maintainer's signing keys](docs/installation.md#source-review-and-prerequisites) in that checkout, then verify the tag and switch to it. Stop if verification fails. To install from an archive, [verify the release archive](.github/SECURITY.md#verifying-release-artifacts) instead.
+
+```sh
+git verify-tag 0.1.1 &&
+  git switch --detach 'refs/tags/0.1.1^{commit}'
+```
+
+Review the checkout before you run any of its scripts. Then preview the plan. The dry run prints the proposed paths and writes no files, links or directories.
+
+```sh
+zsh -f scripts/install.zsh --dry-run
+```
+
+If the plan is correct, run the installer from the verified checkout.
 
 ```sh
 zsh -f scripts/install.zsh
 ```
 
-The installer creates the plugin link and offers an initial configuration. It downloads nothing and leaves `.zshrc` untouched. [Add `zdx-suite` to your existing plugin list](docs/installation.md#activate-manually) before Oh My Zsh loads, open a new shell and run `zdx --help`.
+The installer creates the plugin link and offers an initial configuration. It downloads nothing and leaves `.zshrc` untouched. [Add `zdx-suite` to your existing plugin list](docs/installation.md#activate-manually) before Oh My Zsh loads, run `exec zsh` or open a new terminal that starts Zsh, then run `zdx --help`.
 
 ## Use
 

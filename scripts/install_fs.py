@@ -30,6 +30,12 @@ _MODULES = (
 )
 
 
+# Publication only looks up and creates names, so it must not need to list a
+# directory: /home is often search-only on shared hosts. macOS has no O_PATH.
+_SEARCH_ONLY = getattr(os, "O_PATH", 0)
+_OPEN_DIRECTORY = (_SEARCH_ONLY or os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
 class InstallError(Exception):
     """A validated installation cannot proceed safely."""
 
@@ -38,6 +44,45 @@ def _zdx_install_identity(info):
     # Creating a child changes directory link counts, not the directory's identity.
     links = 0 if stat.S_ISDIR(info.st_mode) else info.st_nlink
     return [info.st_dev, info.st_ino, info.st_uid, info.st_mode, links]
+
+
+def _zdx_install_accounts(path):
+    # Account files are not required to be UTF-8, and only equality matters.
+    with open(path, encoding="utf-8", errors="surrogateescape", newline="\n") as stream:
+        return [line.rstrip("\n").split(":") for line in stream]
+
+
+def _zdx_install_owner_only_write(info):
+    """Same rule as _zdx_owner_only_write in functions.zsh, which explains it."""
+    if not info.st_mode & 0o022:
+        return True
+    return not info.st_mode & 0o002 and _zdx_install_private_group(info)
+
+
+def _zdx_install_private_group(info):
+    """True when the group of the current user's file lets no other account in."""
+    if info.st_uid != os.geteuid() or info.st_uid == 0:
+        return False
+    if sys.platform == "darwin":
+        return info.st_gid == 80
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        accounts = _zdx_install_accounts("/etc/passwd")
+        groups = _zdx_install_accounts("/etc/group")
+    except OSError:
+        return False
+    uid, gid = [str(info.st_uid)], [str(info.st_gid)]
+    own = [entry for entry in accounts if entry[2:3] == uid]
+    primary = [entry for entry in accounts if entry[3:4] == gid]
+    groups = [entry for entry in groups if entry[2:3] == gid]
+    if any(len(entry) != 7 or not entry[0] for entry in own + primary) \
+            or any(len(entry) != 4 or not entry[0] for entry in groups):
+        return False
+    names = {entry[0] for entry in own}
+    members = {entry[0] for entry in primary}
+    members.update(name for entry in groups for name in entry[3].split(",") if name)
+    return bool(names and groups and members) and members <= names
 
 
 def _zdx_install_path(value):
@@ -77,7 +122,7 @@ def _zdx_install_resolve_aliases(path, nodes=None, allow_leaf=False, home=None):
             raise InstallError("too many symbolic links in installation path: " + path)
         below_home = home and os.path.commonpath((home, candidate)) == home
         user_alias = (info.st_uid == os.geteuid() and (pending or allow_leaf)
-                      and not os.lstat(current).st_mode & 0o022)
+                      and _zdx_install_owner_only_write(os.lstat(current)))
         if below_home or (info.st_uid != 0 and not user_alias):
             raise InstallError("untrusted symbolic link in installation path: " + candidate)
         _zdx_install_inspect(current, nodes, directory=True)
@@ -99,16 +144,15 @@ def _zdx_install_safe(info, path, directory=False, private=False, own=False):
         if not stat.S_ISDIR(mode):
             raise InstallError("expected a real directory: " + path)
         sticky_root = not own and info.st_uid == 0 and mode & stat.S_ISVTX and mode & 0o002
-        if mode & 0o022 and not sticky_root:
-            raise InstallError("directory is writable by group or others: " + path)
+        if not sticky_root and not _zdx_install_owner_only_write(info):
+            raise InstallError("other users can write in " + path
+                               + "; restrict it with: chmod -- go-w " + shlex.quote(path))
     else:
         if not stat.S_ISREG(mode) or info.st_nlink != 1:
             raise InstallError("expected a regular file with one hard link: " + path)
-        if mode & 0o022:
-            if private:
-                raise InstallError("other users can modify " + path
-                                   + "; restrict it with: chmod -- 600 " + shlex.quote(path))
-            raise InstallError("unsafe file permissions: " + path)
+        if not _zdx_install_owner_only_write(info):
+            raise InstallError("other users can modify " + path + "; restrict it with: chmod -- "
+                               + ("600 " if private else "go-w ") + shlex.quote(path))
         if not mode & 0o444:
             raise InstallError("file is not readable: " + path)
 
@@ -148,20 +192,34 @@ def _zdx_install_read(path, nodes, private=False, own=False):
     return data
 
 
+def _zdx_install_check_access(path, needed, purpose):
+    effective = os.access in os.supports_effective_ids
+    if not effective and (os.geteuid() != os.getuid() or os.getegid() != os.getgid()):
+        raise InstallError("cannot check effective permissions: " + path)
+    if not os.access(path, needed, effective_ids=effective):
+        raise InstallError(purpose + " access to: " + path)
+
+
 def _zdx_install_check_creation(path, nodes):
     """Only a planned creation needs write access to an existing directory."""
     parent = os.path.dirname(path)
     while parent != "/" and nodes.get(parent) is None:
         parent = os.path.dirname(parent)
-    effective = os.access in os.supports_effective_ids
-    if not effective and (os.geteuid() != os.getuid() or os.getegid() != os.getgid()):
-        raise InstallError("cannot check effective permissions: " + parent)
-    if not os.access(parent, os.W_OK | os.X_OK, effective_ids=effective):
-        raise InstallError("creation needs write and search access to: " + parent)
+    _zdx_install_check_access(parent, os.W_OK | os.X_OK, "creation needs write and search")
+
+
+def _zdx_install_check_reading(path, nodes):
+    """Without search-only descriptors, publication opens every directory for reading."""
+    current = "/"
+    for part in path.strip("/").split("/"):
+        current = os.path.join(current, part)
+        if nodes.get(current) is None:
+            return
+        _zdx_install_check_access(current, os.R_OK | os.X_OK, "publication needs read and search")
 
 
 def _zdx_install_plan(inputs, announce=False):
-    source, original_home, omz, custom, _profile = [_zdx_install_path(value) for value in inputs]
+    source, original_home, omz, custom, profile = [_zdx_install_path(value) for value in inputs]
     nodes = {}
     hashes = {}
     home = _zdx_install_resolve_aliases(original_home, nodes, allow_leaf=True)
@@ -176,10 +234,13 @@ def _zdx_install_plan(inputs, announce=False):
     omz, custom = home_path(omz), home_path(custom)
     target = os.path.join(custom, "plugins", "zdx-suite")
 
-    def record(path, optional=False, own=False, private=False):
+    def reserve(path):
         # Even a currently absent file must not become a plugin directory.
         if target.startswith(path + "/"):
             raise InstallError("plugin directory would replace a file path: " + path)
+
+    def record(path, optional=False, own=False, private=False):
+        reserve(path)
         if optional and _zdx_install_inspect(path, nodes, optional=True, own=own, private=private) is None:
             nodes[path] = None
             return None
@@ -194,6 +255,11 @@ def _zdx_install_plan(inputs, announce=False):
         record(path + ".zwc", optional=True)
 
     _zdx_install_inspect(home, nodes, directory=True, own=True)
+    source_info = os.lstat(source)
+    if source_info.st_uid == os.geteuid() and not _zdx_install_owner_only_write(source_info):
+        # The files of such a checkout share the problem, so name one remedy.
+        raise InstallError("other users can write in the checkout; restrict it with: chmod -R -- go-w "
+                           + shlex.quote(source))
     source_info = _zdx_install_inspect(source, nodes, directory=True)
     _zdx_install_inspect(omz, nodes, directory=True)
     record_source(os.path.join(omz, "oh-my-zsh.sh"))
@@ -236,6 +302,11 @@ def _zdx_install_plan(inputs, announce=False):
         raise InstallError("plugin target already belongs to another path: " + target)
     config_dir = os.path.join(home, ".config", "zdx")
     config = os.path.join(config_dir, "config.zsh")
+    # The installer never opens these files, but the user creates them later.
+    for path in (os.path.join(config_dir, "overrides.zsh"),
+                 os.path.join(config_dir, "overrides.zsh.zwc"),
+                 os.path.join(os.path.realpath(profile), ".zshrc")):
+        reserve(path)
     _zdx_install_inspect(config_dir, nodes, optional=True, directory=True, own=True)
     config_data = record(config, optional=True, private=True, own=True)
     compiled = record(config + ".zwc", optional=True, own=True)
@@ -243,6 +314,9 @@ def _zdx_install_plan(inputs, announce=False):
         if compiled is not None:
             raise InstallError("compiled configuration without its source: " + config + ".zwc")
         _zdx_install_check_creation(config, nodes)
+    if not _SEARCH_ONLY:
+        for path in (parent, config_dir):
+            _zdx_install_check_reading(path, nodes)
     plan = {"inputs": inputs, "source": source, "target": target, "config": config,
             "link_needed": link_needed, "config_needed": config_data is None,
             "nodes": nodes, "hashes": hashes}
@@ -251,16 +325,18 @@ def _zdx_install_plan(inputs, announce=False):
         print("  Checkout: " + source, file=sys.stderr)
         print("  Plugin: " + ("create link " if link_needed else "preserve ") + target, file=sys.stderr)
         print("  Config: " + ("create private file " if config_data is None else "preserve ") + config, file=sys.stderr)
-        if config_data is not None and nodes[config][3] & 0o044:
-            print("  Warning: other users can read " + config + "; restrict it with: chmod -- 600 " + shlex.quote(config),
-                  file=sys.stderr)
+        if config_data is not None:
+            info = os.lstat(config)
+            if info.st_mode & 0o004 or info.st_mode & 0o040 and not _zdx_install_private_group(info):
+                print("  Warning: other users can read " + config + "; restrict it with: chmod -- 600 "
+                      + shlex.quote(config), file=sys.stderr)
         print("  Missing parent directories will be created with mode 700; shell profiles remain for manual activation.", file=sys.stderr)
     return plan
 
 
 def _zdx_install_open_dir(path, plan, created):
     """Pin validated directories; create missing components without replacing names."""
-    descriptor = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    descriptor = os.open("/", _OPEN_DIRECTORY)
     current = "/"
     try:
         for part in path.strip("/").split("/"):
@@ -270,14 +346,14 @@ def _zdx_install_open_dir(path, plan, created):
             expected = created.get(current, plan["nodes"].get(current))
             made = False
             try:
-                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=descriptor)
+                child = os.open(part, _OPEN_DIRECTORY, dir_fd=descriptor)
             except FileNotFoundError:
                 if expected is not None:
                     raise InstallError("directory disappeared before publication: " + current)
                 os.mkdir(part, 0o700, dir_fd=descriptor)
                 created[current] = None
                 made = True
-                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=descriptor)
+                child = os.open(part, _OPEN_DIRECTORY, dir_fd=descriptor)
             try:
                 info = os.fstat(child)
                 _zdx_install_safe(info, current, directory=True, own=made)

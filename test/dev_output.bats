@@ -200,3 +200,54 @@ EOF
   [[ "$output" == *"Terraform ownership — delegated: tfenv"* ]]
   [[ "$output" != *"does not install or select Terraform versions"* ]]
 }
+
+@test "dev output: the order of several locked versions of one package is not a change" {
+  printf '[project]\nname = "demo"\n' > "$DEV_PROJECT/pyproject.toml"
+  cat > "$DEV_PROJECT/uv.lock" <<'LOCK'
+version = 1
+
+[[package]]
+name = "urllib3"
+version = "1.26.20"
+
+[[package]]
+name = "urllib3"
+version = "2.2.3"
+LOCK
+  cat > "$TEST_MOCK_BIN/uv" <<'SH'
+#!/usr/bin/env sh
+# The refresh only reorders the two records.
+[ "$*" = "lock --upgrade" ] || exit 0
+printf 'version = 1\n\n[[package]]\nname = "urllib3"\nversion = "2.2.3"\n\n[[package]]\nname = "urllib3"\nversion = "1.26.20"\n' > uv.lock
+SH
+  chmod -- 755 "$TEST_MOCK_BIN/uv"
+
+  run run_zsh 'cd "$DEV_PROJECT" && dev-update-lock'
+
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"uv.lock is already current; the environment was synced."* ]]
+  [[ "$output" != *"Locked version changes"* ]]
+}
+
+@test "dev output: a Turkish locale reads hook types spelled with i" {
+  use_zsh_locale tr_TR
+  printf 'default_install_hook_types: [pre-commit, commit-msg]\nrepos: []\n' \
+    > "$DEV_PROJECT/flow.yaml"
+
+  run run_zsh "$TEST_ZSH_LOCALE"'
+    _dev_precommit_hook_types "$DEV_PROJECT/flow.yaml"; print -r -- "$REPLY"
+  '
+
+  [ "$status" -eq 0 ]
+  [ "$output" = "pre-commit, commit-msg" ]
+}
+
+@test "dev output: a Turkish locale saves a report named with a capital I" {
+  use_zsh_locale tr_TR
+  run run_zsh "$TEST_ZSH_LOCALE"'
+    cd "$DEV_PROJECT" || return 90
+    _dev_report_init "Title" && _dev_report_save "CI.md"
+  '
+  [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; false; }
+  [[ "$output" == *"Report saved:"*"_CI.md"* ]]
+}

@@ -23,9 +23,11 @@ Without those bindings, including when sourced standalone or with
 `ZDX_FZF_START_ROW=0`, the cursor starts on the first row and selecting a
 section closes the menu with status `0`. See
 [section rows](menu-spec.md#section-rows) in the menu specification.
-The telemetry action menu uses the same details toggle and retains its compact
-50% height. Process, listener and service browsers have their own fields and
-action keys. They omit the details binding.
+The telemetry action menu uses the same details toggle and start row and
+retains its compact 50% height. It reopens after an action that succeeds; a
+failed or interrupted action ends it with the action's status. Process,
+listener and service browsers have their own fields and action keys. They omit
+the details binding.
 
 ## Public command surface
 
@@ -103,10 +105,12 @@ Each command has one highest relevant risk:
 Public commands and the interactive picker isolate their own parsing with
 `emulate -L zsh`. The picker finishes before dispatch. The router and
 dispatcher call overrides with the caller's options, so intentional changes
-to those options and session state persist on either route. Internal
-regular-expression work localizes both scalar and array match parameters,
-including when the caller left them unset. Generic command-execution wrappers
-retain their documented inherited-option boundary. Update-lock release scopes
+to those options and session state persist on either route. `update-system`
+runs each step with the caller's options too, but an option that an override
+changes there lasts only until its step ends. Internal regular-expression
+work localizes both scalar and array match parameters, including when the
+caller left them unset. Generic command-execution wrappers retain their
+documented inherited-option boundary. Update-lock release scopes
 descriptor-close redirections so a failed unlock cannot silence later stderr.
 
 The loader and the capability layer provide:
@@ -166,9 +170,11 @@ functions.
 
 The registry is private implementation data. Detection occurs on first access
 through `_sys_capabilities_ensure`, or explicitly through
-`_sys_capabilities_refresh`. The interactive picker takes a snapshot for
+`_sys_capabilities_refresh`. The interactive picker takes one snapshot for
 its rows and header. Each dispatched workflow gets a fresh snapshot on its
-first capability request after parsing, then reuses it for that invocation.
+first capability request after parsing, then reuses it for that invocation,
+including the action of a row selected in a resource browser. A command called
+directly does not take a second one either.
 
 | Key | Values |
 | --- | --- |
@@ -277,6 +283,9 @@ Health ends with one counted verdict and retains the distinction between
 findings and operational failures.
 The startup benchmark retains integer milliseconds for its measurements and
 thresholds; its ordinary timing footer follows the shared duration format.
+It resolves the vetted `zsh` that `PATH` selects once, and every sample and the
+profile pass run that program. When there is none, or the suite refuses it, the
+command reports an error and returns `1` before it runs any startup file.
 It resolves the effective `.zshrc` once, by Zsh's own rule: `$ZDOTDIR/.zshrc`
 when `ZDOTDIR` is set in the calling shell, even to an empty value, and
 `~/.zshrc` otherwise; a relative `ZDOTDIR` is read from the working directory.
@@ -300,13 +309,15 @@ commands accept `--json`, and with it a command never opens fzf or prompts:
 - keys are snake_case; an unknown or unavailable value is `null`, never an
   empty string or `unknown`; booleans are JSON booleans; counts and sizes in
   bytes are numbers;
-- the document is built only by `jq -cMn` from `--arg` values; lists travel to
+- the document is built only by `jq -cMn` from `--arg` values, or `--rawfile`
+  for the `sys-wsl` lists that a configuration file can grow past the 128 KiB
+  that Linux allows for one argument; lists travel to
   jq as rows whose fields are proven free of control characters, never as
   concatenated JSON text;
 - every document is captured before publication, so a failed jq producer
   cannot publish partial stdout;
 - without a usable `jq`, the command names the missing capability on stderr
-  and returns `1` before any host probe;
+  and returns `1` after its capability snapshot, before it collects any fact;
 - the exit status equals the text mode's. A `sys-wsl` that does not apply
   prints `{"schema":"zdx.sys-wsl.v1","applicable":false,"reason":"not a WSL host"}`
   and returns `1`.
@@ -341,15 +352,17 @@ and the suite may run.
 | Zombie processes | procps fields | BSD `ps` fields |
 | Service health | systemd failed units when systemd is active | launchd jobs that are not running and last exited with a positive status; jobs ended by a signal are advisory; `com.apple.*` jobs are skipped unless `SYS_HEALTH_INCLUDE_APPLE_JOBS=1` |
 | Kernel OOM events | `dmesg`, when readable | Not applicable: macOS has no kernel OOM log |
-| Tool versions | The executable `PATH` selects; on WSL a program below `/mnt/<drive>/` (the appended Windows `PATH`) is skipped | The executable `PATH` selects; the `/usr/bin` `git`, `python3`, and `pip3` Command Line Tools placeholders are skipped unless `xcode-select -p` names an installed developer directory |
+| Tool versions | The executable `PATH` selects; on WSL a `.exe` program or one below `/mnt/<drive>/` (the appended Windows `PATH`) is skipped | The executable `PATH` selects; the `/usr/bin` `git`, `python3`, and `pip3` Command Line Tools placeholders, and links to them under any name, such as `pip`, are skipped unless `xcode-select -p` names an installed developer directory |
 | WSL metadata | WSL generation and Windows version when interop works (`WSLInterop` or `WSLInterop-late`, `cmd.exe` from `PATH` or `/mnt/c/Windows/System32`) | Not applicable |
 
 Missing optional data does not trigger a similarly named command from another
-platform. It produces an unavailable or not-applicable result, and the
-remaining checks continue. A world-writable tool executable is never probed or
-run on any platform. Darwin decision and parser behavior is protected with
-mocks, which the macOS workflow also runs on an Apple Silicon runner; the real
-Darwin collectors are not host-verified until a documented manual run exists.
+platform. It produces an unavailable or not-applicable result, and the remaining
+checks continue. A world-writable tool executable is never probed or run on any
+platform. For fzf that means that menus and browsers report it as missing and
+that a confirmation asks for a line. Darwin decision and parser behavior is
+protected with mocks, which the macOS workflow also runs on an Apple Silicon
+runner; the real Darwin collectors are not host-verified until a documented
+manual run exists.
 
 Optional numeric facts retain their own availability. A failed or malformed
 swap or logical-core observation does not become zero; known memory and CPU
@@ -359,16 +372,19 @@ swap is configured.
 
 On macOS the fallback `vm_stat` reading requires exactly one numeric count
 each for free, inactive and speculative pages. The swap and load probes run
-in the C locale. A failed Homebrew cask listing leaves its count unknown
-and preserves the independently observed formula count.
+in the C locale. A failed Homebrew cask or Snap listing leaves its count
+unknown and preserves the independently observed main count.
 
-Package counts consume complete successful inventories. Npm's rendered empty
-tree counts zero; a failed npm or pipx listing is unavailable in text and
-`null` in JSON, while an unusable manager retains its omitted row. APT counts
-records whose current dpkg state is exactly `installed`, independently of
-hold/removal selection or the separate error flag. Configuration-only and
-transitional current states do not contribute. A failed or malformed inventory
-never supplies a known zero, and the count is not a package-health verdict.
+Package counts consume complete successful inventories. The npm listing
+selects its own layout, so the user's npm configuration does not change the
+count, and its rendered empty tree counts zero. A failed npm, pipx, Homebrew
+cask or Snap listing is unavailable in text and `null` in JSON, while an
+unusable manager, such as a Snap client that the suite refuses, retains its
+omitted row. APT counts records whose current dpkg state is exactly
+`installed`, independently of hold/removal selection or the
+separate error flag. Configuration-only and transitional current states do not
+contribute. A failed or malformed inventory never supplies a known zero, and
+the count is not a package-health verdict.
 
 Disk and inode readers recognize the C-locale GNU and BSD layouts, including
 BSD's separate block and inode capacities. They preserve ordinary internal
@@ -428,7 +444,7 @@ values and removes one pair of surrounding double quotes. Keys match without
 letter case, and the last occurrence wins. A setting outside a section, under
 an invalid header, with an invalid key, without `=`, with a control character
 in its value, or with a boolean or count that does not parse is malformed and
-stays unset. An invalid final boolean or count clears any earlier value for
+stays unset. An invalid final value clears any earlier value for
 that key. Nothing is sourced, expanded, or executed: a value such as
 `$(touch x)` is shown as text. A value that contains a common credential
 indicator, such as `password=` in a mount command, is withheld from the report
@@ -482,12 +498,20 @@ section in snake_case with `null` for an unset value, `withheld_keys`,
 
 ### Bounded diagnostics and telemetry
 
-Diagnostic captures, standalone watchdog markers, APT key workspaces, private
-askpass programs, and picker files use the canonical trusted temporary root.
-The root and every ancestor must have a trusted owner and safe write mode;
-root-owned sticky shared directories remain allowed. An unsafe root fails
-before allocation or probe execution, including standalone loading. Trusted
-system aliases resolve to the physical directory before capture creation.
+Standalone watchdog markers, APT key workspaces, private askpass programs, and
+picker files use the canonical trusted temporary root. The root and every
+ancestor must have a trusted owner and safe write mode; root-owned sticky
+shared directories remain allowed. An unsafe root fails before allocation,
+including standalone loading. Trusted system aliases resolve to the physical
+directory first. `update-system` checks the root before host detection. Each
+tool or Git-owned step checks it before its first read and reports `blocked`. An
+unsafe root is therefore named, and never passes for a missing platform, an
+unknown owner or an unsafe checkout.
+
+Diagnostic output stays in memory and needs no temporary file. Each probe has
+its own byte limit and stops reading two seconds after its deadline, even if a
+descendant of the finished tool keeps the output open. A timeout or an
+interruption is reported before an oversized output.
 
 Optional version and package probes have short deadlines. GNU `timeout` or
 `gtimeout` is used with a TERM deadline and KILL grace period; GNU timeout's
@@ -496,10 +520,11 @@ timeout remains supported, and a Zsh-native watchdog signals the command and
 the descendants visible in one process listing, or the command alone when no
 listing completes within two seconds, and reaps its direct child when neither
 implementation exists. Startup
-samples use a 15-second deadline. The ten samples and isolated profile pass
-execute startup files in up to eleven subprocesses; an interruption ends the
-series and a missing or unreadable `.zshrc` skips the profile pass. Those files
-may still perform their usual external side effects.
+samples and the profile pass each use a 15-second deadline. The ten samples and
+isolated profile pass execute startup files in up to eleven subprocesses; an
+interruption ends the series and a missing or unreadable `.zshrc` skips the
+profile pass. Those files may still perform their usual external side effects.
+A daemon that they leave running does not delay the profile report.
 
 Diagnostic observations execute the vetted absolute external selected from
 `PATH`, including when the timeout fallback runs in Zsh; a same-named shell
@@ -524,8 +549,8 @@ from a timed-out mutation while descendants may still be changing state.
 Telemetry dashboard and browser paths:
 
 - accept only a readable, user-owned regular file, never a symbolic link;
-- refuse files larger than `SYS_TELEMETRY_MAX_READ_BYTES`, which defaults to
-  5 MiB;
+- refuse files larger than `SYS_TELEMETRY_MAX_READ_BYTES`, which accepts `1`
+  through `134217728` (128 MiB) and defaults to 5 MiB when unset or empty;
 - accept one complete, flat JSON object per line, with each of the five
   required fields present exactly once. The reader validates character sets
   and integer tokens without requiring jq. It ignores extra scalar members
@@ -598,18 +623,29 @@ run the `sudo` program on `PATH` and bypass shell functions and aliases.
 A port mutation requires exactly one visible PID. After confirmation, ZDX
 rescans the protocol, address, port and PID. It checks socket ownership again
 after authentication and revalidates the process fingerprint immediately
-before sending the signal. ZDX refuses
+before sending the signal. Each check takes one listener inventory, which must
+show both the selected socket and its single owner. ZDX refuses
 multiple owners, changed listeners and records with no visible PID. Linux
 prefers `ss`, which reports a hidden owner as `-` in the PID field. Non-root
 `lsof`, the only macOS backend and the Linux fallback, can omit other users'
 sockets entirely. ZDX can check only the listeners that the backend reports.
+A failed listing is an error and supplies no records. Each `lsof` listing has
+a 5-second deadline and a 1 MiB output bound, and a listing that exceeds either
+one failed. `lsof` also exits `1` when no socket matches, so status `1` without
+output is an empty inventory and status `1` with rows is a failure.
 
-Systemd identifiers and launchd labels have separate validators. A service
+Systemd identifiers and launchd labels have separate validators. A systemd
+identifier is the complete unit name with its `.service` suffix, as `--list`
+prints it, so a bare name such as `ssh` returns `2`. A service
 action captures its backend state, confirms the exact operation, and compares
-that state again before execution. Systemd crosses `sudo` only for the final
-`systemctl` action. Its privileged path uses the same
-revalidate/`sudo -v`/revalidate/`sudo -n` sequence and the same `sudo` program
-resolution. Launchd targets the job in
+that state again before execution. The state probes and an action without `sudo`
+run the vetted `systemctl` or `launchctl` executable that `PATH` selects, never a
+shell function of that name, and that operation line shows its absolute path.
+Systemd crosses `sudo` only for the final `systemctl` action. ZDX passes the
+name, so sudo selects the program by its own policy, normally `secure_path`, and
+a program that only the caller's `PATH` selects does not run as root. The
+privileged path uses the same revalidate/`sudo -v`/revalidate/`sudo -n` sequence
+and the same `sudo` program resolution. Launchd targets the job in
 the domain of the current user that holds it, `gui/<uid>` for the login
 session or else `user/<uid>`, without pretending to provide system-wide
 launchd control. The state record carries that domain, so revalidation also
@@ -619,7 +655,8 @@ runs `launchctl kickstart -k`, and `--stop` runs
 `--start` finds it again, and launchd restarts a job whose `KeepAlive` policy
 asks for it. ZDX never runs `launchctl bootout`, which would unload the job.
 BSD `ps` listings use `ps -axro`, sorted by current CPU usage like the procps
-`--sort=-pcpu` listing.
+`--sort=-pcpu` listing. Both listings and the fingerprint pass `-ww`, so a
+narrow terminal or an exported `COLUMNS` does not cut command names.
 
 Interactive resource browsers use `fzf --expect` only to return an action to
 Zsh. They never place `kill`, `sudo`, `systemctl`, or `launchctl` inside an
@@ -705,7 +742,8 @@ Planning validates the stable lock path `${HOME:A}/.zdx-update-system.lock` on
 every run. Only `--dry-run` or `--verbose` displays it. The trusted directory
 resolver must accept the literal HOME path, including a system alias such as macOS
 `/var`. The canonical home directory must be
-effective-user-owned, symlink-free, searchable, and not group/world writable;
+effective-user-owned, symlink-free, searchable, and [not writable by other
+users](development.md#write-access);
 runtime and cache directories are deliberately not alternate lock domains.
 After authorization and before pre-authentication or any update entry, a
 mutating run opens the persistent file as mode `0600`, validates its
@@ -733,6 +771,16 @@ steps. A Snap preview error or deadline is a visible failed step, never a
 successful "no pending updates" result. Direct update commands that do not
 advertise `--dry-run` retain their narrower command-specific interface; the
 aggregate flags must not be inferred to exist on every updater.
+
+`update-snap` resolves `snap` once, under the ownership rule of the
+[native package backends](#native-package-backends). Discovery, both revision
+checks and the refresh run that path, and a program that fails the rule is
+reported as `blocked` before discovery. Since snapd 2.77, `snap` can be a link
+to the `snapd` binary, which acts as the client or as the daemon depending on
+the name that runs it. ZDX then runs the link itself, which must lead straight
+to that file, and applies the rule to the directories of both. Parallel
+instances keep their full `<name>_<key>` in the plan, the comparison and the
+result.
 
 Snap refresh discovery keeps stdout separate from diagnostics. One native
 `snap refresh --list` observation has closed stdin, a 30-second deadline and
@@ -800,11 +848,11 @@ why the run stopped and omits the partial-failure marker and retry commands.
 ### Owner discovery
 
 Owner discovery follows the canonical active executable. fzf selects only the
-safe discovered Git checkout containing that executable; another inactive
-checkout cannot claim or block it. The launcher, target, file identity, write
-mode and SHA256 are frozen before review and revalidated before pulling. A
-post-pull version probe uses only the trusted active executable while it still
-belongs to that checkout.
+safe discovered Git checkout whose `bin/fzf`, the file that an update
+publishes, is that executable; another checkout cannot claim or block it. The
+launcher, target, file identity, write mode and SHA256 are frozen before
+review and revalidated before pulling. A post-pull version probe uses only
+the trusted active executable while it still belongs to that checkout.
 
 Homebrew owns active AWS CLI or Starship only when the executable is below
 the corresponding formula in its resolved prefix and its trusted native
@@ -813,8 +861,10 @@ executable matches the canonical `${CARGO_HOME:-$HOME/.cargo}/bin/starship`
 and trusted absolute Cargo reports Starship in a bounded inventory. Manager
 identity, permissions and content are checked before ownership probes. A
 refused manager cannot run a prefix or inventory command, and an interrupted
-Homebrew observation never falls through to Cargo. Direct updates execute
-the exact absolute owner and check active ownership again afterward.
+Homebrew observation never falls through to Cargo. Snap owns the active AWS
+CLI only when that `aws` is a link to the `snap` executable, as every Snap
+command is, and Snap lists `aws-cli`. Direct updates execute the exact
+absolute owner and check active ownership again afterward.
 An applicability probe interrupted with status `130` or `143` stops aggregate
 planning before authorization or any mutation; ordinary inapplicable steps
 remain omitted. An unowned AWS CLI receives manual guidance and only a trusted bounded version
@@ -840,11 +890,13 @@ probe. Formula presence alone never proves ownership.
   by a `Preview Summary` table. An interrupted preview returns its original
   status (130 or 143) and marks subsequent previews as `not-run`. Other
   preview failures allow independent steps to report their results.
-- Results follow the change-evidence rule. APT parses its transaction counts;
-  Homebrew compares installed package versions across the upgrade and Snap
-  compares active revisions across the refresh. Git-owned checkouts compare
-  HEAD before and after the pull. uv, Starship, Homebrew-owned AWS CLI, Rust
-  and Node.js compare versions. pipx compares its application inventory.
+- Results follow the change-evidence rule. APT parses the transaction
+  summaries of its upgrade and its autoremove and needs both. Reinstalled and
+  downgraded packages are changes too. Homebrew compares installed package
+  versions across the upgrade and Snap compares active revisions across the
+  refresh. Git-owned checkouts compare HEAD before and after the pull. uv,
+  Starship, Homebrew-owned AWS CLI, Rust and Node.js compare versions. pipx
+  compares its application inventory.
   A step without such evidence
   reports `done`, and an entry that hands work to another owner reports
   `delegated`.
@@ -854,12 +906,14 @@ probe. Formula presence alone never proves ownership.
   an old version alone provides no upgrade evidence. Equal inventories that
   cover all named candidates support `current`. Ambiguous or unavailable
   inventories give `done` after a successful transaction.
-- Rust compares only usable native `rustc` versions. pipx compares complete
-  `list --short` inventories from the same executable used for `upgrade-all`.
-  Each application name must appear exactly once in each inventory. A new
-  or missing name, malformed line or failed listing leaves a successful
-  upgrade at `done`. An interrupted observation in either phase stops the
-  step with `130` or `143`.
+- Rust compares only usable native `rustc` versions, with the commit and date
+  of a nightly or beta build. pipx compares complete `list --short`
+  inventories from the same executable used for `upgrade-all`. Each
+  application name must appear exactly once in each inventory. A new or
+  missing name, malformed line or failed listing leaves a successful upgrade
+  at `done`.
+- An interrupted version, inventory, owner or checkout read stops a tool or
+  Git-owned step with `130` or `143`, before or after its update.
 - Node.js reports `updated` only when known before/after versions differ;
   an unchanged active version or known default reports `current`, and missing comparison
   evidence reports `done`. A failed default-selection phase remains a failure.
@@ -945,7 +999,7 @@ ZDX does not signal `apt`, `apt-get`, `dpkg`, a manually launched updater, or
 any owner that fails the exact fingerprint. It does not stop or disable the
 systemd timers or delete a lock file. `SYS_APT_AUTOMATIC_TAKEOVER=0` disables
 the cooperative signal without enabling a wait; the default is `1`, and any
-other value fails closed before signaling.
+other value, also an empty one, fails closed with status `2` before APT runs.
 
 No independent aggregate entry runs between the optional yield request and the
 single APT mutation sequence. There is no package-lock polling, sleep,
@@ -986,8 +1040,8 @@ installed configuration. Normal output announces only the effective operation,
 such as `sudo -n apt-get full-upgrade -y`; during a non-dry-run execution,
 `update-apt --verbose` also renders the complete isolated `env -i` invocation
 and policy arguments. A verbose dry run remains target-oriented and does not
-render mutation commands that will not execute.
-`update-system --verbose` forwards that display choice only to its APT entry.
+render mutation commands that will not execute. Like `update-system --verbose`,
+the option sets `ZDX_VERBOSE=1` for that run only.
 APT's own transaction output remains visible in both modes. Observing a generic
 process owner cannot gate the
 attempt; if APT's native acquisition finds a lock after the one yield request,
@@ -1062,8 +1116,15 @@ and by a sudo mock; no run against real sudo is recorded.
 
 ### Native package backends
 
-System first parses a bounded DNF major-version record. The version probe, and
-the DNF5 main-configuration probe described below, run through a resolved
+The mutation runs the package manager as root, so System resolves it once
+through `PATH` to its canonical file, which must be root-owned and not group-
+or world-writable, in a directory chain with the same properties. Otherwise the
+step is `blocked` before any call. The announcement, the privileged command and
+the previews, including the macOS update list, use that one path. An interrupted
+preview stops the run with `130` or `143`.
+
+For DNF, System first parses a bounded major-version record. The version probe,
+and the DNF5 main-configuration probe described below, run through a resolved
 absolute `env` executable whose file and directory chain must be root-owned and
 not group- or world-writable. They use `env -i` with only
 `HOME=/nonexistent`, `XDG_CACHE_HOME=/nonexistent`,
@@ -1105,17 +1166,18 @@ is explicit:
   probe, freezes no `persistdir`, and invokes sanitized wrapper mode `0`. Its trusted
   `env -i` child runs `dnf --installroot=/ --assumeyes --refresh upgrade`, and
   the transaction lock remains non-blocking.
-- DNF5 5.2 and 5.3 use the bounded `--dump-main-config` probe, which must yield
-  exactly one `installroot=/` and one normalized absolute `persistdir`, with no
-  `skip_system_repo_lock` capability. Wrapper mode `0` uses the trusted
-  `env -i` child to run
+- DNF5 5.2 and newer use the bounded `--dump-main-config` probe, which must
+  yield exactly one `installroot=/`, one normalized absolute `persistdir`, and
+  at most one valid boolean `skip_system_repo_lock`. That last record, not the
+  version, selects the wrapper mode, so a build with a backported lock is
+  guarded too.
+- Without the record, wrapper mode `0` uses the trusted `env -i` child to run
   `dnf --installroot=/ --setopt=persistdir=<frozen-absolute-path> --assumeyes --refresh upgrade`.
-  These versions have no system-repository wait lock, and their transaction
-  lock remains non-blocking.
-- DNF5 5.4 or newer must additionally yield exactly one valid boolean
-  `skip_system_repo_lock` capability or the entry fails before mutation.
+  Released 5.2 and 5.3 versions have no system-repository wait lock, and their
+  transaction lock remains non-blocking.
+- DNF5 5.4 or newer must yield the record or the entry fails before mutation.
 
-For DNF5 5.4 or newer, the wrapper runs in mode `1`, revalidates the paths and
+With the record, the wrapper runs in mode `1`, revalidates the paths and
 absolute DNF5 program, then attempts the same whole-file `fcntl` write lock through
 `zsystem flock -t 0`. If another owner holds it, the step fails immediately
 before DNF5
@@ -1153,6 +1215,12 @@ Zypper's `--non-interactive` mode prevents prompts, but upstream hardcodes up
 to three soft-media retries with 30-second sleeps and exposes no supported
 override. ZDX reports that limitation at runtime. It does not place an
 already-started `zypper refresh` or `zypper update` mutation inside a watchdog.
+Zypper's statuses above `100` describe a finished run. After the update, `102`
+(reboot required) and `103` (Zypper updated itself, so patches remain) are
+`done` with a warning; `106` (a repository was skipped) and `107` (a package
+script failed) fail the step with their own message. A preview accepts `106`
+and warns that its list is incomplete. `105` follows SIGINT or SIGTERM and
+stops the run with `130`.
 The package-update no-wait/no-retry guarantee is limited to lock or acquisition
 waits and retries constructed by ZDX plus controls that upstream tools actually
 support; it is not universal over package-manager internals.
@@ -1168,18 +1236,19 @@ directly. Retry, analytics, Darwin askpass, and no-auto-update controls are
 local exported Zsh parameters rather than `env NAME=value ...` arguments; a
 caller-defined `env` function therefore cannot intercept the timeout fallback
 or discard them. The `_sys_brew` helper behind deep cleanup's
-`cleanup --prune=all` and the Homebrew uv upgrade instead runs the `brew` on
-`PATH` through `command env NAME=value ...`, which an `env` function cannot
-intercept either. `update-brew` locally shadows and unsets inherited
-`HOMEBREW_NO_AUTO_UPDATE` and `SUDO_ASKPASS` before the explicit metadata
-refresh. It then applies only its phase-owned no-auto-update and Darwin
-root-validated false-askpass values. Suite-owned probes and mutations set
+`cleanup --prune=all` and the Homebrew uv upgrade resolves `brew` to a trusted
+absolute executable and runs it through `command env NAME=value ...`, which an
+`env` function cannot intercept either. `update-brew` locally shadows and unsets
+inherited `HOMEBREW_NO_AUTO_UPDATE` and `SUDO_ASKPASS` before its first Homebrew
+call, review probes included. Its phases then apply only their own
+no-auto-update and Darwin root-validated false-askpass values. Suite-owned
+probes and mutations set
 `HOMEBREW_NO_ANALYTICS=1`, and `_sys_brew`, every `update-brew` phase, and the
 Homebrew uv upgrade set `HOMEBREW_NO_ENV_HINTS=1`, which removes only
 Homebrew's `Hide these hints with HOMEBREW_NO_ENV_HINTS=1` advice and its
 cleanup hint while Homebrew's normal output stays visible. Every `update-brew`
-phase also sets `HOMEBREW_CURL_RETRIES=0`, and the metadata refresh has a
-120-second deadline.
+probe and phase also sets `HOMEBREW_CURL_RETRIES=0`, and the metadata refresh
+has a 120-second deadline.
 
 `update-brew [--dry-run] [-y|--yes]` reviews the native Homebrew owner and
 canonical installation prefix and prints the fixed `update`,
@@ -1224,15 +1293,18 @@ the macOS askpass warning. On macOS the Homebrew entry is adjacent to the
 other privileged package entries and remains within their bounded sudo
 timestamp scope. The authorized mutation always uses
 `brew upgrade --no-ask`: current Homebrew defaults to ask mode and can otherwise
-skip an upgrade without a TTY while returning success. A real Homebrew failure
+skip an upgrade without a TTY while returning success. Homebrew 6.0.0
+introduced that option; an older version refuses it and changes no package.
+`update-brew` refreshes Homebrew first, while the Homebrew-owned AWS CLI,
+Starship and uv updates need 6.0.0 or newer. A real Homebrew failure
 is reported for that step while later independent updates continue.
 
 ### One updater per installation
 
 The aggregate assigns each installation to one updater. For fzf, the active
-executable decides: when the `fzf` found in `PATH` lies inside a discovered
-Git checkout, that checkout is updated even if an inactive APT or Homebrew
-package is also installed; otherwise an installed package owns it.
+executable decides: when the `fzf` found in `PATH` is the `bin/fzf` of a
+discovered Git checkout, that checkout is updated even if an inactive APT or
+Homebrew package is also installed; otherwise an installed package owns it.
 Homebrew-owned AWS CLI, Starship, fzf, uv, and Google Cloud SDK
 installations are covered by `update-brew` rather than repeated by a
 tool-specific step. The uv decision is bound to the active external
@@ -1245,7 +1317,15 @@ performs only `brew upgrade --no-ask uv`, using local retry, analytics,
 no-auto-update, and Darwin askpass controls with closed stdin. It resolves the
 launcher again after Homebrew may have replaced its Cellar target and requires
 a successful bounded version probe before reporting success. The self-managed
-path also requires that post-update probe. The Google Cloud SDK follows the
+path also requires that post-update probe. It runs `uv self update` only for
+the copy that uv's standalone installer recorded in `uv-receipt.json`, because
+uv refuses to update any other. A uv from pacman, DNF, pipx, Cargo or another
+installer has no receipt, or one that names another directory. It stays out of
+the aggregate, and a direct `update-uv-system` reports it as `skipped`. Like uv,
+System reads only the first receipt that exists in `$XDG_CONFIG_HOME/uv` and
+`~/.config/uv`. If that receipt is unreadable, incomplete, larger than 16 KiB
+or below a directory that you cannot search, the step is `blocked` and names the
+file. The Google Cloud SDK follows the
 same active-executable rule: Homebrew owns the active `gcloud` when it, or the
 file it resolves to, lies in the `gcloud-cli` or `google-cloud-sdk` cask
 under `Caskroom`, or in `share/google-cloud-sdk`, below the
@@ -1257,10 +1337,12 @@ when Homebrew is the primary package backend, so operating-system and formula
 updates can both run. Homebrew is ordered next to that privileged native step
 so cask installers remain inside the bounded sudo refresher window.
 
-Every tool step acts on the executable that the user's `PATH` selects. On WSL
-a program below `/mnt/<drive>/`, such as the Windows Cloud SDK's `gcloud`
-script on the appended Windows `PATH`, is not this host's tool: its step does
-not apply, and a direct command reports it as skipped. A world-writable tool
+Every tool step, Homebrew included, acts on the executable that the user's
+`PATH` selects; a shell function is not an installed tool. On WSL a program
+below `/mnt/<drive>/`, such as the Windows Cloud SDK's `gcloud` script on the
+appended Windows `PATH`, is not this host's tool, and neither is a `.exe` file,
+also behind a link with a native name: its step does not apply, and a direct
+command reports it as skipped. A world-writable tool
 executable is refused on every platform: its step stays in the plan and
 reports `blocked`. On macOS the `git`, `python3`, and `pip3` Command Line Tools
 placeholders in `/usr/bin` count as absent unless `xcode-select -p` names an
@@ -1286,14 +1368,14 @@ labels are installed, with
 `sudo -n softwareupdate --install --no-scan <label>...`; ZDX never uses
 `--all`, `--restart`, `--user`, or `--stdinpass`. With only restart labels
 pending, the step reports `skipped` and returns `0` without requesting
-privilege; after installing the other labels it reports `updated`, with the
-exact pre-listed labels as its change evidence and the pending restart labels
-in its detail. Real failures still fail the step: a list probe that fails,
-times out, or returns an unrecognized list; a label that is empty, overlong,
-contains a control character, or starts with `-` or whitespace, which is
-refused before anything is installed; and a failed installation. The
-aggregate's single pre-authentication still covers this step when its plan is
-frozen, because the list is read only at execution.
+privilege; after installing the other labels it reports `done`, because nothing
+reads the installed versions afterwards, and names the installed labels and the
+pending restart labels in its detail. Real failures still fail the step: a list
+probe that fails, times out, or returns an unrecognized list; a label that is
+empty, overlong, contains a control character, or starts with `-` or
+whitespace, which is refused before anything is installed; and a failed
+installation. The aggregate's single pre-authentication still covers this step
+when its plan is frozen, because the list is read only at execution.
 
 ### Git-owned updates
 
@@ -1313,7 +1395,7 @@ fetch URL if it differs. `git remote get-url origin` includes applicable Git
 configuration, such as the user's `url.<base>.insteadOf` rules. The step
 checks the repository identity, origin and fetch URL after authorization,
 immediately before the pull and again afterwards, allowing HEAD to move
-during the pull. An interrupted pull returns `130` or `143`. The plugin
+during the pull. An interrupted read or pull returns `130` or `143`. The plugin
 loop stops and names completed and unattempted checkouts.
 
 Mutation uses `git pull --ff-only origin`. Naming the displayed remote
@@ -1329,6 +1411,10 @@ record selects an exact official release. On Linux/WSL and macOS, x86-64 and
 ARM64 map to the corresponding upstream tarball. Other architectures require
 official manual installation. The plan discloses the fixed upstream publisher,
 checksum-first policy, checkout `bin/fzf`, and `$HOME/.fzf.zsh` publication.
+Every run downloads, verifies and publishes that release, even when the
+checkout is current, because an installed version number does not prove the
+binary's content. `curl`, `tar` and the checksum tool must pass the ownership
+and write checks of an installed update manager.
 
 ZDX obtains `fzf_<version>_checksums.txt` before requesting an executable
 archive and requires exactly one valid SHA-256 entry for the exact asset.
@@ -1381,8 +1467,8 @@ follows it.
 
 When `aws` is missing, the menu marks the dependency and `update-awscli`
 reports `skipped` without running an installer. It upgrades an existing
-Homebrew-owned installation and redirects a Snap installation to
-`update-snap`. For other installations it refuses automatic bundle
+Homebrew-owned installation and redirects to `update-snap` when the active
+`aws` belongs to Snap. For other installations it refuses automatic bundle
 installation and points to AWS's detached-signature procedure.
 `update-starship` updates only a Homebrew- or Cargo-owned installation and
 refuses an installation whose owner cannot be established. Neither command
@@ -1420,8 +1506,8 @@ installation-owner checks.
 
 ### Node.js
 
-`update-node` resolves an external fnm to one absolute path, or uses an
-already-loaded nvm installation. Installation, default selection, and activation
+`update-node` resolves an external fnm to one absolute path, or uses the `nvm`
+shell function when it is loaded. Installation, default selection, and activation
 are checked separately. A failed default or activation phase preserves the
 installed runtime, reports the remaining action, and returns `1`; independent
 default and activation phases still run. A success message requires fnm's
@@ -1492,8 +1578,9 @@ A source matches on its scheme, its exact host, and a whole path prefix; a URI
 with credentials, a port, or percent-encoding never matches. ZDX reads
 `/etc/apt/sources.list` and the `*.list` and `*.sources` files of
 `/etc/apt/sources.list.d` (one-line entries with `[signed-by=/path]` and deb822
-stanzas with `Signed-By: /path`; disabled stanzas are skipped) to find the
-keyring of the failing `<uri> <suite>`. Only a dedicated keyring is renewable:
+stanzas with `Signed-By: /path`; a stanza whose `Enabled` is `no`, `false`,
+`without`, `off`, `disable` or `0`, the words APT accepts, is skipped) to find
+the keyring of the failing `<uri> <suite>`. Only a dedicated keyring is renewable:
 one absolute `.gpg` or `.asc` path directly in `/etc/apt/keyrings` or
 `/usr/share/keyrings`, a regular, singly linked file that is not a link, owned
 by root and not group- or world-writable, in a root-owned directory that only
@@ -1552,11 +1639,14 @@ One renewal is one transaction for one keyring:
    file's device, inode and SHA-256 through one descriptor and records the
    identity only if the digest matches the staged key.
 6. APT refreshes its indexes once more. The key is kept only when that
-   refresh succeeds, or fetches every repository of the keyring without a
-   failure; ZDX then prints
-   `✔ Renewed the GitHub CLI signing key (7F38 BBB5 … 6231 3325)`. Otherwise
-   the previous keyring is reinstalled with the same argv and its previous
-   mode, and ZDX reports that APT still cannot verify the repository. An interruption also triggers rollback.
+   refresh succeeds, or when it fetches every repository of the keyring without
+   a failure and each error it reports names another repository, which can be
+   another suite at the same URI; ZDX then prints
+   `✔ Renewed the GitHub CLI signing key (7F38 BBB5 … 6231 3325)`. Otherwise,
+   also after an expired or changed Release file or an error that ZDX cannot
+   attribute to a repository, the previous keyring is reinstalled with the same
+   argv and its previous mode, and ZDX reports that APT still cannot verify the
+   repository. An interruption also triggers rollback.
 
 Rollback requires the installed keyring's recorded device, inode and digest.
 A replaced or modified keyring stays in place, including an identical copy
@@ -1586,8 +1676,8 @@ read local sources and keyrings only: it names the keys a run would renew,
 adds `1 signing key to renew` to its result, and downloads and installs
 nothing. Missing or replaced keys are known only after APT reports them, so a
 dry run cannot list those. `SYS_APT_KEY_RENEWAL=0` in `config.zsh` disables
-renewal and keeps the diagnosis; the default is `1`, and any other value
-fails closed with status `2` before APT runs.
+renewal and keeps the diagnosis; the default is `1`, and any other value,
+also an empty one, fails closed with status `2` before APT runs.
 
 When ZDX cannot fix a key problem — an unknown repository, an inline key,
 global trust, an unsafe keyring, renewal disabled, or a failed download or
@@ -1611,17 +1701,19 @@ contracts in [`development.md`](development.md).
 Direct Snap, journal, APT-cache and foreign-owner AWS cleanup announce their
 exact narrow operations before authenticating once. Each consumer rechecks
 its backend or resource after authentication, then uses only `sudo -n`.
-AWS binds the same root, current version and owner before discovering removal
-candidates. Aggregate cleanup makes one authentication attempt and keeps
-nested privilege nonprompting. Ordinary authentication failure may leave
+AWS discovers its removal candidates and then requires the same root, current
+version and owner before removing any. Aggregate cleanup makes one
+authentication attempt and keeps nested privilege nonprompting. Ordinary authentication failure may leave
 confirmed user-owned cleanup available; `130` or `143` stops later work.
 
 `clean-system` calculates and displays its applicable steps before
 execution. It accepts `--quick` or `--deep`, `--dry-run`, and `--yes`; without
-a mode, an interactive shell prompts for one. A non-interactive mutation
-requires an explicit mode and `--yes`; a dry run requires the mode but not
-confirmation. Focused `clean-journal` and `clean-snaps` expose the same
-dry-run and confirmation model for their exact targets.
+a mode, an interactive shell prompts for one, and an answer that cannot be
+read is an error, not a decline. A non-interactive mutation requires an
+explicit mode and `--yes`; a dry run requires the mode but not confirmation.
+Focused `clean-journal` and `clean-snaps` expose the same dry-run and
+confirmation model for their exact targets. `clean-journal` stops before its
+vacuum when the size query is interrupted.
 
 Generic cleanup is deliberately bounded to detected package and language
 caches, the hook repositories that `pre-commit gc` finds unused, the
@@ -1634,17 +1726,23 @@ and makes the aggregate return non-zero; that includes a cache entry that `rm`
 could not remove. A cache whose directory probe fails or times out, such as
 `pip cache dir` with the cache disabled or a tool that is only a lazy shell
 function, is omitted from the plan with a warning; nothing is removed for it.
-The pip cache belongs to the first usable `pip`, then `pip3`, which is all
-that Homebrew Python provides, then `python3 -m pip` when that module answers a
+An interrupted probe ends the plan with its status `130` or `143`, and no
+cleanup starts. The pip cache belongs to the first usable `pip`, then `pip3`,
+which is all that Homebrew Python provides, then `python3 -m pip` when that module answers a
 bounded `--version` probe; the purge uses the same command. A `python3` without
 pip is no pip cache and no warning. Every pip probe and the purge run from the
 root directory in a subshell, and the module form also runs with
 `PYTHONSAFEPATH=1`, which Python 3.11 and later honor, so a `pip.py` or `pip/`
 package in the working directory is never imported, not even by a dry run.
 The module form does not run with `-I`, because the user site may hold the
-only pip. The plan, mode prompt and confirmation name only
-targets that exist on the platform: old journal logs only with systemd,
-thumbnails only on Linux, and Homebrew cleanup only with Homebrew.
+only pip. Each cache probe has a 5-second deadline and a 64 KiB output bound,
+and like the diagnostic probes it stops reading two seconds after the deadline
+even if a descendant keeps the output open. The plan, mode prompt and
+confirmation name only targets that exist on the platform: old journal logs
+only with systemd,
+thumbnails only on Linux, and Homebrew cleanup only with Homebrew. Quick mode
+includes the Cargo registry cache; deep mode adds Homebrew cleanup, rustup
+downloads and the Go module cache.
 
 The npm, uv, and Go probes and cleans run from the root directory in the same
 way, so project configuration in the working directory, such as a `uv.toml`
@@ -1661,17 +1759,19 @@ that was checked, so a name swapped for a FIFO cannot block even a dry run.
 Any other directory is omitted from the plan with one warning that names it,
 and execution checks the signature again before the clean.
 
-uv and Go resolve to trusted native absolute executables for discovery and
-execution. Cargo and rustup pass the same trust gate before contributing
-cleanup targets or running a cleanup step. A refused tool is never executed,
-including during a dry run; neutral-directory and cache-boundary checks still
-apply.
+uv, Go and Homebrew resolve to trusted native absolute executables for
+discovery and execution. Cargo and rustup pass the same trust gate before
+contributing cleanup targets or running a cleanup step. A refused tool is
+never executed, including during a dry run; neutral-directory and
+cache-boundary checks still apply.
 
 A refused static thumbnails, temporary-cache, Cargo or rustup directory is
 omitted with a named warning while independent safe targets remain available.
 Each accepted static record includes its device and inode. The step verifies
 both before listing the entries to remove. A directory replaced after
-confirmation keeps its contents and the step fails. An unreadable identity
+confirmation keeps its contents and the step fails. An empty or absent
+directory reports `current`. One that cannot be listed, or that a closed parent
+directory or a broken link hides, fails its step. An unreadable identity
 omits the directory with a warning. A failed dynamic inventory still fails
 the plan.
 
@@ -1724,9 +1824,17 @@ preserves that status.
 Both modes remove versions that a newer installation has superseded, and plan
 such a step only when at least one exists. Its plan record carries the root
 and the exact names, which the plan table lists, such as
-`~/.local/share/claude/versions (superseded: 2.1.290, 2.1.293)`. Execution resolves candidates immediately before each removal. A planned
-name already pruned is skipped. A newly selected release stays and the step
-reports a failure. If the root changes or the release target can no longer
+`~/.local/share/claude/versions (superseded: 2.1.290, 2.1.293)`. Before each
+removal, execution lists the running programs and then resolves the
+candidates, because an updater can select a release while that listing runs.
+The alias, project pin and package checks of an nvm runtime can take seconds,
+so execution lists the running programs again after them and then reads every
+nvm alias once more. A runtime stays when a program started to use it in the
+meantime, or when the aliases are not the ones that its selection read. If they
+can no longer be read in full, the step stops. A planned name already pruned is
+skipped, but one that a closed directory hides fails the step. A newly selected
+release stays and the step reports a failure. If the root changes or the release
+target can no longer
 be resolved, the step stops and identifies the completed and unattempted
 names. Every root and store passes the user-path validation of the
 cache targets, so a symbolic link or another owner skips the target with a
@@ -1743,9 +1851,11 @@ warning.
   and the newest older entry as the previous release. A Claude version also
   stays while its native installer lock,
   `<state>/claude/locks/<version>.lock`, names a live process or no readable
-  PID. A store that no link selects is never pruned, with a warning when it
-  holds more than one entry.
-- **AWS CLI v2 bundles.** When the active `aws` resolves to
+  PID, and every Claude version stays when a lock directory cannot be listed or
+  a closed parent directory hides it.
+  A store that no link selects is never pruned, with a warning when it holds
+  more than one entry.
+- **AWS CLI v2 bundles.** When the `aws` that `PATH` runs resolves to
   `<install-dir>/v2/<version>/dist/aws` and `<install-dir>/v2/current` selects
   that same version, every other `2.x.y` directory is superseded. Root or the
   current user must own the `v2` directory and every bundle in it, and every
@@ -1759,22 +1869,31 @@ warning.
   superseded when it is older than the default on the default's major release
   line, no nvm alias other than the root `alias/default` selects it, no `.nvmrc`,
   `.node-version`, or `package.json` `"node"` entry of a repository directly
-  below `$WS_BASE_DIR/<platform>/<identity>/` pins it, this shell's `PATH` does
-  not use it, and the default runtime already holds all of its global npm
-  packages. `WS_BASE_DIR` is the root of checkouts laid out as
-  `<platform>/<identity>/<repository>` and defaults to `~/workspaces` when
+  below `$WS_BASE_DIR/<platform>/<identity>/` pins it, this shell's `PATH` and
+  active `node` do not use it, and the default runtime already holds all of its
+  global npm packages. A `PATH` entry counts by the directory that it really
+  leads to, where a `..` after a link leaves the target of that link. Global
+  packages that cannot be read keep the runtime. `WS_BASE_DIR` is
+  the root of checkouts laid out as `<platform>/<identity>/<repository>` and defaults to `~/workspaces` when
   unset; projects outside that layout are not inspected, and a base that is
-  not an existing absolute directory pins nothing. Every dotted number in a
+  relative, absent or not a directory pins nothing. Repository names that start
+  with a dot, such as `.github`, count. Every dotted number in a
   pin or alias counts as a version prefix,
   so a range keeps a runtime that the default might already satisfy. The
   scan includes multiline `node` values, including `engines`, `volta` and
   `devEngines` objects, and follows linked pin files. A nonregular,
   unreadable, binary or at least 1 MiB file keeps all older runtimes on that
   line. The same rule covers relevant JSON Unicode escapes or scan bounds
-  exceeded (256 entries or 8192 characters per entry). Verbose output names
-  the file. The default comes from an exact version in `alias/default`, or from the loaded
-  `nvm` function's own resolution of that alias; when neither answers, nothing
-  is planned. Other release lines and newer runtimes always stay. Removal
+  exceeded (256 entries or 8192 characters per entry). It also covers the base
+  or a platform, identity or repository directory of the current user that
+  cannot be read or searched, a base below a closed directory, and a broken link
+  in place of any of them. Another user's
+  closed directory, such as `lost+found`, holds no checkout. Verbose output
+  names the path. The default comes from an exact version in `alias/default`,
+  with or without its `v`, or from the loaded `nvm` function's own resolution of
+  that alias; when neither answers, or the default has no executable `bin/node`
+  of its own, as after an interrupted installation, nothing is planned. Other
+  release lines and newer runtimes always stay. Removal
   deletes the validated runtime directory and leaves nvm's download cache to
   `nvm cache clear`. With `ZDX_VERBOSE=1`, the plan names the reason that each
   candidate runtime stays.
@@ -1790,8 +1909,9 @@ and unattempted names, and preserves status `130` or `143`.
 A version that a running process uses always stays. On Linux the suite reads
 each `/proc/<pid>/exe` link of the user's processes; elsewhere it asks a
 15-second bounded `lsof -nP -w -a -u <uid> -d txt -F n` for their program
-files. Only a successful, nonempty `lsof` listing counts. An incomplete
-inventory keeps every older version and skips the target with a warning.
+files. Only a successful, nonempty `lsof` listing of at most 16 MiB counts. An
+incomplete inventory keeps every older version and skips the target with a
+warning.
 An interrupted listing stops planning or removal with its original status.
 Shells that still have a removed nvm runtime on their
 `PATH`, such as other open terminals, need `nvm use default` afterwards; the
@@ -1835,14 +1955,18 @@ clearer is active. No lock is removed based on its age or a PID guess.
 
 `sys-telemetry --clear [--dry-run] [-y|--yes]` shows the exact file and size
 in a numbered plan with an escaped, HOME-abbreviated path. An absent log is a
-one-line no-op. Both preview and execution require trusted ancestors and
-user-owned directories below HOME with no links or group or other write
-permission. A dry run preserves the original bytes and identity. Headless
+one-line no-op, but a directory on its path that cannot be searched is an error.
+Both preview and execution require trusted ancestors and
+user-owned directories below HOME, without links, that no other user can
+write. A dry run preserves the original bytes and identity. Headless
 execution requires `--yes`.
 
 After authorization, System takes the shared lock and checks the directory,
 lock, log and temporary file identities before atomically replacing the log.
-It checks that the mode-`0600` replacement is empty immediately before and
+The directory is identified by its device and inode, not by its mode, because a
+writer makes it private before it finds the lock held. Each check still requires
+that no other user can write to it. System also checks that the mode-`0600`
+replacement is empty immediately before and
 after publication. A changed stage cannot pass the final pre-publication
 check. If the published log fails verification, the command reports failure
 and leaves the current file in place. A user-owned regular log with other
@@ -1850,7 +1974,8 @@ hard links can be cleared because only its telemetry name is replaced.
 The other names keep the original contents. Cleanup removes only the stage
 and lock it still owns. A lock that cannot be released produces a warning
 and status `1` even after a successful replacement. Dashboard and browse
-remain read-only.
+remain read-only. The timer never records `sys-telemetry` itself, so no view,
+preview or clear adds a record to the log.
 
 ## Interface
 
@@ -1886,7 +2011,7 @@ dependency annotations are advisory; direct commands repeat authoritative
 capability and target checks.
 
 The Node update entry requires an external `fnm`, or both an existing NVM
-directory and a callable `nvm` already loaded in the shell. An unloaded NVM
+directory and the `nvm` function already loaded in the shell. An unloaded NVM
 installation is annotated as `missing: loaded nvm`; discovery never sources
 `nvm.sh` or executes either version manager.
 
@@ -2032,9 +2157,10 @@ tests remain separate acceptance requirements.
 - silent, idempotent re-sourcing.
 
 [Entry routing tests](../test/sys_entry_routing.bats) exercise invalid route
-names, untimed help, timed failure and overrides on both routes. They also
-cover linked source and compiled files, incomplete modules, inherited guards,
-`ALL_EXPORT`, conflicting constants and retry after repair.
+names, untimed help, timed failure and overrides on both routes and in the
+update aggregate. They also cover linked source and compiled files, incomplete
+modules, inherited guards, `ALL_EXPORT`, conflicting constants and retry after
+repair.
 
 [`test/sys_capabilities.bats`](../test/sys_capabilities.bats) verifies:
 
@@ -2049,6 +2175,7 @@ cover linked source and compiled files, incomplete modules, inherited guards,
   absent, never through a symbolic link;
 - predicate success, capability absence, and invalid-input statuses;
 - registry-backed compatibility helpers;
+- one snapshot for a first menu, cleanup or JSON report in a new shell;
 - stable, data-only registry output.
 
 [`test/sys_diagnostics.bats`](../test/sys_diagnostics.bats) verifies:
@@ -2077,12 +2204,15 @@ cover linked source and compiled files, incomplete modules, inherited guards,
   raw-JSON exclusion from fzf;
 - status `2` for invalid public options.
 
-[Adapter tests](../test/sys_adapter_integrity.bats) cover failed cask
-inventories, decimal parsing and incomplete `vm_stat` output. The
+[Adapter tests](../test/sys_adapter_integrity.bats) cover failed cask and
+Snap inventories, refused Snap clients, absent swap fields, links to Windows
+programs and to Command Line Tools placeholders, decimal parsing and incomplete
+`vm_stat` output. The
 [telemetry integrity tests](../test/sys_telemetry_integrity.bats) check
-flat records, explicit empty operands and both the core and standalone
-clear paths. They exercise writable ancestors, hard links, replaced stages
-and locks, in-place writes before and during publication, and a failed
+flat records, explicit empty operands, the status of a failed menu action and
+both the core and standalone clear paths. They exercise writable and closed
+ancestors, hard links, replaced directories, stages and locks, a writer that
+finds the lock held, in-place writes before and during publication, and a failed
 lock release.
 
 [`test/sys_wsl.bats`](../test/sys_wsl.bats) verifies `sys-wsl` against
@@ -2110,7 +2240,8 @@ fixture trees for `/etc`, `/proc`, and `/sys` and mocked `cmd.exe`, `wslvar`,
 
 [WSL integrity tests](../test/sys_wsl_integrity.bats) check generation-specific
 compaction steps, invalid final settings, MTU commands distinguished from
-quoted examples and profile discovery under a relocated automount root.
+quoted examples, profile discovery under a relocated automount root and lists
+larger than one program argument.
 
 [`test/sys_resources.bats`](../test/sys_resources.bats) verifies:
 
@@ -2143,7 +2274,12 @@ Homebrew behavior on that host.
   parsed under a caller's `IFS`;
 - the `sudo` program, never a same-named shell function, on the process, port
   and service privileged paths;
+- the `systemctl` or `launchctl` program, never a same-named shell function,
+  for service state and actions;
+- one capability snapshot per command, taken after its target is valid and
+  shared with the action of a selected row;
 - one listener-browser name in both `sys-ports` picker failures;
+- one vetted `zsh` for every startup sample and the profile;
 - the effective `.zshrc` with `ZDOTDIR` set, unset, empty or relative, that
   same file for the startup profile, hints and messages, and its escaped
   display;
@@ -2160,8 +2296,13 @@ Homebrew behavior on that host.
   privilege, restart and macOS updates left uninstalled as `skipped` with a
   warning that names them and points to System Settings, a failed installation
   as a failure,
-  exact `--install --no-scan <label>` arguments for the remaining labels, and
-  refusal of an unrecognized list or an unsafe label;
+  exact `--install --no-scan <label>` arguments for the remaining labels, one
+  validated program for the list and the installation, and refusal of an
+  unrecognized list or an unsafe label;
+- a native package manager or `snap` that root does not own reported as
+  `blocked`, `snap` run under its own name when it links to the `snapd` binary,
+  an interrupted native preview that stops the aggregate, and the outcome of
+  each Zypper status above `100`;
 - default inclusion of every applicable updater and explicit `--safe-only`
   exclusion of fzf, Oh My Zsh, and Zsh plugin mutable-code updates;
 - exact execution of the frozen authorized entry set, the prompt-free Git
@@ -2214,11 +2355,12 @@ Homebrew behavior on that host.
   ownership and Homebrew/self-managed coexistence for uv; active-path gcloud
   ownership for the `gcloud-cli` and `google-cloud-sdk` casks,
   `share/google-cloud-sdk`, the APT package, and an earlier self-managed SDK;
-  tool steps on WSL that never select a Windows program; a world-writable
-  tool executable reported as blocked; DNF's intentionally distinct DNF4 and
+  tool steps, Homebrew included, on WSL that never select a Windows program; a
+  world-writable tool executable reported as blocked; a `brew` shell function
+  that is not an installation; DNF's intentionally distinct DNF4 and
   DNF5 network-retry semantics; and pip's no-input policy;
-- Homebrew analytics and environment-hint suppression, inherited
-  auto-update/askpass rejection,
+- Homebrew analytics and environment-hint suppression and inherited
+  auto-update/askpass rejection, in the review probes too,
   false-lock rejection, and continued execution after a native Homebrew
   failure, with its internal download-queue
   retry and lock-wait behavior retained as an external residual, plus absolute
@@ -2242,26 +2384,33 @@ Homebrew behavior on that host.
 [`test/sys_apt_recovery.bats`](../test/sys_apt_recovery.bats) additionally
 verifies failed or timed-out advisory simulations, dry-run failure without
 mutation, preserved authorization and dpkg guards, strict index-refresh
-failure, interruptions before and during the transaction, the post-audit
-and continuation of independent aggregate entries after ordinary failures.
+failure, interruptions before and during the transaction, the post-audit,
+the outcome of each transaction count, summaries that are missing or leave the
+retained output, and continuation of independent aggregate entries after
+ordinary failures.
 [`test/sys_apt_keys.bats`](../test/sys_apt_keys.bats) verifies signing-key
 renewal with mocked APT, curl, gpg, sudo, and install and a sandboxed APT
 layout: reactive renewal of a `NO_PUBKEY` repository verified by one retry,
 proactive renewal of an expired keyring, refusal of a download without the
 requested key ID and of a failed download, rollback when APT still rejects
-the repository, plain guidance without a download for an unknown repository,
-an inline deb822 key, and global trust, refusal of a symlinked or
-group-writable keyring, `SYS_APT_KEY_RENEWAL=0` and an invalid value, a dry
-run that downloads and installs nothing, the plan disclosure and step summary
+the repository or its Release file, or names no repository at all, a key kept
+when only another repository or suite fails, plain guidance without a download
+for an unknown repository, an inline deb822 key, and global trust, disabled deb822
+sources, a source scan under a caller's `IFS`, refusal of a symlinked or
+group-writable keyring, `SYS_APT_KEY_RENEWAL=0` and an invalid or empty value, a
+dry run that downloads and installs nothing, the plan disclosure and step summary
 detail in `update-system`, the exact `install` argv and curl options, the
 registry's exact host and path matching, and sqv's `Missing key` report.
 [`test/sys_update_interface.bats`](../test/sys_update_interface.bats) covers
 Node readiness annotations for an external fnm, loaded or unloaded NVM, absent
-NVM directories, and shell functions that cannot substitute for fnm.
+NVM directories, and functions or programs that cannot substitute for fnm or
+the `nvm` function.
 [`test/sys_toolchain_recovery.bats`](../test/sys_toolchain_recovery.bats)
 verifies Node installation/default/activation failures and current-version
 postconditions, plus exact direct Homebrew uv upgrades, relocated Cellar
-targets, version-probe failures, and preserved aggregate deduplication.
+targets, version-probe failures, the installer receipt that a uv self-update
+needs, a blocked step after an unreadable or incomplete receipt, and preserved
+aggregate deduplication.
 
 [`test/sys_state.bats`](../test/sys_state.bats) verifies telemetry
 owner-only permissions, duration, record, final-byte, and partial final-line
@@ -2272,8 +2421,9 @@ unattended-upgrades service that never blocks a cleanup, a held APT lock that
 fails only the APT cache step, and the cleanup retry hints;
 [`test/sys_cleanup_versions.bats`](../test/sys_cleanup_versions.bats) covers the superseded tool-version targets.
 [Cleanup revalidation tests](../test/sys_cleanup_revalidation.bats) cover
-static cache identity, per-removal version checks, complete and interrupted
-`lsof` inventories, multiline or unreadable pins and Linux thumbnail scope.
+static cache identity, per-removal version checks, programs that start during
+them, hidden directories, complete and interrupted `lsof` inventories,
+multiline or unreadable pins and Linux thumbnail scope.
 
 [`test/sys_interface.bats`](../test/sys_interface.bats) verifies:
 
@@ -2290,15 +2440,16 @@ static cache identity, per-removal version checks, complete and interrupted
 - lazy and eager exposure of the same 25-command surface.
 
 [Git updater tests](../test/sys_update_git_origin.bats) exercise rewritten
-fetch URLs, redaction, changes after review or during pull, interruption of a
-plugin loop, native Git selection and aliases of HOME.
+fetch URLs, redaction, changes after review or during pull, interrupted reads
+and pulls, closed stdin, native Git selection and aliases of HOME.
 [Update settlement tests](../test/sys_update_settlement.bats) cover sudo
 interruption and rejection, installed-version and active-revision evidence,
+Snap instance names and the one reviewed Snap program,
 interrupted package probes, both APT renewal passes and guarded rollback,
 trusted lock paths, and DNF4 and Zypper retry warnings.
 [Tool outcome tests](../test/sys_update_tools_outcomes.bats) check the
 missing AWS CLI result, native Rust version evidence, comparable pipx
-inventories, interrupted probes and headings.
+inventories, interrupted probes, closed stdin and headings.
 
 [`test/sys_update_interruptions.bats`](../test/sys_update_interruptions.bats)
 verifies that an interrupted Node.js step stops later System updates and
