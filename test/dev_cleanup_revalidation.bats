@@ -147,7 +147,11 @@ SH
       _dev_confirm_outcome() { command ${=PARENT_CHANGE} || return 91; REPLY=confirmed; }
       dev-clean-terraform
     '
-    [ ! -d "$DEV_PROJECT/module" ] || chmod -- 700 "$DEV_PROJECT/module" "$DEV_PROJECT/module/deep"
+    # BSD chmod looks at every path before it changes the first one.
+    if [ -d "$DEV_PROJECT/module" ]; then
+      chmod -- 700 "$DEV_PROJECT/module"
+      chmod -- 700 "$DEV_PROJECT/module/deep"
+    fi
     [ ! -d "$DEV_PROJECT/renamed" ] || mv "$DEV_PROJECT/renamed" "$DEV_PROJECT/module"
     [ "$(cat "$DEV_PROJECT/module/deep/review.tfplan")" = plan ]
     [ "$status" -eq 1 ]

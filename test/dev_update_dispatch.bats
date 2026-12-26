@@ -13,16 +13,14 @@ teardown() {
 }
 
 @test "dev update dispatch: missing uv does not block Terraform inspection or cleanup" {
+  # Only a program on PATH counts, and the host may have none.
+  printf '#!/bin/sh\nexit 0\n' > "$TEST_MOCK_BIN/terraform"
+  chmod -- 755 "$TEST_MOCK_BIN/terraform"
   run run_zsh '
     source "$ZSH_CUSTOM/functions/dev-menu.zsh"
     cd "$DEV_PROJECT"
     command() {
-      if [[ "$1" == "-v" ]]; then
-        case "$2" in
-          uv|tflint) return 1 ;;
-          terraform) return 0 ;;
-        esac
-      fi
+      [[ "$1" == "-v" && "$2" == (uv|tflint) ]] && return 1
       builtin command "$@"
     }
     _dev_delegate_sys() {

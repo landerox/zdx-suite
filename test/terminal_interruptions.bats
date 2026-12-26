@@ -155,9 +155,14 @@ ZSH
     "$HOME/project/three/__pycache__"
   : >"$HOME/project/pyproject.toml"
   git -C "$HOME/project" init -q
-  # The second removal waits, as a large tree or a slow disk would.
+  # The second removal waits, as a large tree or a slow disk would. Where
+  # timeout is missing, ZDX also removes the marker file of each time limit.
   printf '#!%s\n' "$BASH" >"$TEST_MOCK_BIN/rm"
   cat >>"$TEST_MOCK_BIN/rm" <<'MOCK'
+case "$*" in
+  *__pycache__*) ;;
+  *) exec /bin/rm "$@" ;;
+esac
 printf '%s\n' "$*" >>"$HOME/removals"
 if [ "$(wc -l <"$HOME/removals")" -eq 2 ]; then
   : >"$INTERRUPT_STARTED"

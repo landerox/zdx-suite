@@ -296,6 +296,12 @@ EOF
 
 @test "dev update safety: full maintenance executes its advertised infrastructure set" {
   write_precommit_project
+  # Only programs on PATH count, and the host may have neither.
+  local tool
+  for tool in terraform tflint; do
+    printf '#!/bin/sh\nexit 0\n' > "$TEST_MOCK_BIN/$tool"
+    chmod -- 755 "$TEST_MOCK_BIN/$tool"
+  done
   printf 'version = 1\n' > "$DEV_PROJECT/uv.lock"
 
   run run_zsh '
