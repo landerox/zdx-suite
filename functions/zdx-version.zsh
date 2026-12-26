@@ -13,7 +13,7 @@ if [[ -n "${_ZDX_VERSION_SOURCED:-}" && -n "${_ZDX_RELEASE_VERSION:-}" ]] \
   return 0 2>/dev/null || exit 0
 fi
 
-typeset -g _ZDX_RELEASE_VERSION="0.1.0" # ZDX (Zsh Developer Experience)
+typeset -g _ZDX_RELEASE_VERSION="0.1.1" # ZDX (Zsh Developer Experience)
 
 # reply: the abbreviated commit of the ZDX checkout at ROOT and "modified"
 # when tracked files differ from it, or an empty second element. It applies

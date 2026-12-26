@@ -55,7 +55,7 @@ teardown() {
     emulate -R zsh
     source "$TEST_SUITE_ROOT/functions.zsh" || exit 1
     source "$AGENT_CHECKS" || exit 1
-    [[ "${functions[_zdx_agent_resolve_trusted_dir]}" == "${functions[_zdx_resolve_trusted_dir]}" ]]
+    [[ "${functions[_zdx_agent_resolve_trusted_dir]//_zdx_agent_/_zdx_}" == "${functions[_zdx_resolve_trusted_dir]}" ]]
   '
   [ "$status" -eq 0 ]
 }
@@ -196,6 +196,23 @@ teardown() {
   [ "$status" -eq 1 ]
 }
 
+@test "agent checks: a checkout that its group can write keeps evidence only when the group is private" {
+  chmod 775 "$AGENT_ROOT"
+  use_test_accounts private
+  export AGENT_CHECKS="$TEST_SUITE_ROOT/agent-tools/hooks/checks.zsh"
+  run -0 zsh -f -c '
+    emulate -R zsh
+    source "$AGENT_CHECKS" || exit 1
+    _zdx_agent_gate "$AGENT_ROOT" && _zdx_agent_gate_current "$AGENT_ROOT"
+  '
+  use_test_accounts shared
+  run -1 zsh -f -c '
+    emulate -R zsh
+    source "$AGENT_CHECKS" || exit 1
+    _zdx_agent_gate_current "$AGENT_ROOT"
+  '
+}
+
 @test "agent checks: quick validation catches new syntax errors without running the full gate" {
   printf 'if then\n' > "$AGENT_ROOT/new file.zsh"
   run zsh -f -c '
@@ -219,6 +236,27 @@ teardown() {
   '
   [ "$status" -eq 0 ]
   [ "$(cat "$AGENT_CALLS")" = $'primitives-check\nsurfaces sys' ]
+}
+
+@test "agent checks: a generated block in the hook checks selects the primitive check" {
+  local generated
+  # Every file that receives a generated block, as the sync script lists them.
+  while IFS= read -r generated; do
+    git -C "$AGENT_ROOT" clean -fdxq
+    git -C "$AGENT_ROOT" checkout -q -- .
+    : > "$AGENT_CALLS"
+    mkdir -p "$AGENT_ROOT/${generated%/*}"
+    printf '# changed\n' >> "$AGENT_ROOT/$generated"
+    run zsh -f -c '
+      emulate -R zsh
+      source "$AGENT_CHECKS" || exit 1
+      _zdx_agent_quick_check "$AGENT_ROOT"
+    '
+    [ "$status" -eq 0 ]
+    grep -Fxq primitives-check "$AGENT_CALLS" || { printf '%s\n' "$generated" >&2; false; }
+  done < <(sed -n '/^typeset -A primitive_targets=(/,/^)/p' "$TEST_SUITE_ROOT/scripts/sync-primitives.zsh" \
+    | grep -Eo '[a-z./-]+[.]zsh:' | tr -d : | sort -u)
+  [[ "$generated" == '' ]]
 }
 
 @test "agent checks: later edits invalidate successful gate evidence" {

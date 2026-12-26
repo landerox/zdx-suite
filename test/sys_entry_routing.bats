@@ -102,6 +102,71 @@ teardown() {
   [ "$(grep -c 'sys:sys-info failed after' "$HOME/err")" -eq 2 ]
 }
 
+@test "sys entry: the update aggregate runs overrides with the caller options and its cleanup with its own" {
+  local mode
+  for mode in preview run interrupted; do
+    export RUN_MODE="$mode"
+    run run_zsh '
+      sys-menu --help >/dev/null 2>&1
+      _sys_capabilities_refresh_for_command() { return 0; }
+      _sys_update_lock_path() { REPLY="$HOME/update.lock"; }
+      _sys_update_preauthenticate() { REPLY=0; }
+      _sys_step_applies() { [[ "$1" == update-starship || "$1" == update-pipx ]]; }
+      seen() {
+        print -r -- "$* ${options[shwordsplit]}/${options[ksharrays]}/${options[nullglob]}" \
+          >>"$HOME/$RUN_MODE"
+      }
+      functions[release_lock]="${functions[_sys_update_release_lock]}"
+      _sys_update_release_lock() { seen cleanup; release_lock "$@"; }
+      update-starship() { seen starship "$1"; setopt NULL_GLOB; }
+      update-pipx() {
+        seen pipx
+        [[ "$RUN_MODE" != interrupted ]] || kill -INT $$
+        return 17
+      }
+      # Unwinds as an interactive shell does after Ctrl-C.
+      TRAPINT() { return $(( 128 + $1 )); }
+      setopt SH_WORD_SPLIT KSH_ARRAYS
+      disable -p "^"
+      action=--yes
+      [[ "$RUN_MODE" != preview ]] || action=--dry-run
+      { update-system "$action" } always { seen "caller $(disable -p)"; }
+    '
+    printf '%s\n' "$output" >"$HOME/$mode.output"
+    case "$mode" in
+      preview) [ "$status" -eq 0 ] ;;
+      run) [ "$status" -eq 1 ] ;;
+      interrupted) [ "$status" -ne 0 ] ;;
+    esac
+  done
+  [ "$(cat "$HOME/preview")" = $'starship --dry-run on/on/off\ncaller \'^\' on/on/off' ]
+  [ "$(cat "$HOME/run")" = $'starship --yes on/on/off\npipx on/on/off\ncleanup off/off/off\ncaller \'^\' on/on/off' ]
+  [ "$(cat "$HOME/interrupted")" = "$(cat "$HOME/run")" ]
+  grep -q 'pipx.*failed.*status 17' "$HOME/run.output"
+}
+
+@test "sys entry: a caller's local named options does not reach the update aggregate" {
+  run run_zsh '
+    _sys_capabilities_refresh_for_command() { return 0; }
+    _sys_update_lock_path() { REPLY="$HOME/update.lock"; }
+    _sys_update_preauthenticate() { REPLY=0; }
+    _sys_step_applies() { [[ "$1" == update-starship ]]; }
+    update-starship() {
+      [[ -o shwordsplit && -o ksharrays && ! -o nullglob ]] || return 91
+      print -r -- "starship $1"
+    }
+    # Wrappers often collect their arguments under this name.
+    collect() { local -a options=("$@"); update-system "${options[@]}"; }
+    setopt SH_WORD_SPLIT KSH_ARRAYS
+    local argument=""
+    for argument in --help --dry-run --yes; do
+      collect "$argument" 2> "$HOME/err" || { cat "$HOME/err"; exit 92; }
+    done
+  '
+  [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; false; }
+  [ "$output" = $'starship --dry-run\nstarship --yes' ]
+}
+
 @test "sys entry: a linked module or compiled companion cannot leave the installation" {
   local copy="$TEST_TEMP_DIR/installation"
   mkdir -p "$copy"

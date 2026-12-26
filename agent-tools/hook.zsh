@@ -7,11 +7,13 @@
 # Never loads the ZDX runtime, user configuration, overrides, or plugins.
 #
 
-if [[ -n ${_ZDX_AGENT_HOOK_SOURCED:-} ]]; then
+if [[ -n ${_ZDX_AGENT_HOOK_SOURCED:-} ]] \
+  && (( ${+functions[_zdx_agent_hook_main]} )); then
+  typeset -g +x _ZDX_AGENT_HOOK_SOURCED
   return 0 2>/dev/null || exit 0
 fi
 
-typeset -g +x _ZDX_AGENT_HOOK_ROOT=${${(%):-%x}:A:h:h}
+typeset -g _ZDX_AGENT_HOOK_ROOT=${${(%):-%x}:A:h:h}
 
 _zdx_agent_hook_write() {
   emulate -L zsh
@@ -54,7 +56,8 @@ _zdx_agent_hook_main() {
   (( $+commands[jq] && $+commands[git] )) || return 2
   payload=$(head -c 1048577) || return 2
   (( ${#payload} <= 1048576 )) || return 2
-  print -r -- "$payload" | jq -e 'type == "object" and (.cwd | type == "string")' >/dev/null || return 2
+  print -r -- "$payload" | jq -es 'length == 1 and (.[0] | type == "object" and (.cwd | type == "string"))' \
+    >/dev/null || return 2
   cwd=$(print -r -- "$payload" | jq -r .cwd) || return 2
   [[ $cwd == /* ]] || return 2
   cwd=${cwd:A}
@@ -95,10 +98,11 @@ _zdx_agent_hook_main() {
         token=$(printf '%s\0%s' "$pending" "$token" | _zdx_agent_git "$_ZDX_AGENT_HOOK_ROOT" hash-object --stdin) || return 2
         _zdx_agent_state_dir "$_ZDX_AGENT_HOOK_ROOT" || return 2
         state_file=$REPLY/before-$token
-        _zdx_agent_hook_prune "$REPLY" || return 2
       fi
       if [[ $event == PreToolUse ]]; then
         if [[ -n $token ]]; then
+          # Only a new snapshot needs room. A completing call reads its own.
+          _zdx_agent_hook_prune "${state_file:h}" || return 2
           _zdx_agent_fingerprint "$_ZDX_AGENT_HOOK_ROOT" || return 2
           _zdx_agent_hook_write "$state_file" "$REPLY" || return 2
         fi
@@ -125,10 +129,10 @@ _zdx_agent_hook_main() {
         _zdx_agent_state_file_safe "$state_file" || return 2
         before=$(<"$state_file")
         command rm -f -- "$state_file" || return 2
-      elif [[ $tool == (Edit|Write|apply_patch) ]]; then
-        before=unknown
       else
-        before=$after
+        # A call without a usable ID has no snapshot, and later calls can evict
+        # one, so its absence proves nothing.
+        before=unknown
       fi
       if [[ $before != $after ]]; then
         _zdx_agent_state_dir "$_ZDX_AGENT_HOOK_ROOT" || return 2
@@ -157,7 +161,8 @@ _zdx_agent_hook_main() {
   esac
 }
 
-typeset -g +x _ZDX_AGENT_HOOK_SOURCED=1
+typeset -g _ZDX_AGENT_HOOK_SOURCED=1
+typeset -g +x _ZDX_AGENT_HOOK_SOURCED _ZDX_AGENT_HOOK_ROOT
 if [[ ${ZSH_EVAL_CONTEXT:-} != *:file ]]; then
   _zdx_agent_hook_main "$@"
   exit $?

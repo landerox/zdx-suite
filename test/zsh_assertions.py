@@ -21,6 +21,10 @@ class Word:
     quoted: bool = False
 
 
+# The escapes of $'...' that can separate or quote words. Others stay as written.
+ANSI_C = {r"\n": "\n", r"\t": "\t", r"\\": "\\", r"\'": "'", r'\"': '"'}
+
+
 def words(text, lines):
     """Read shell words, retaining literal quoted arguments and source lines."""
     index = 0
@@ -88,6 +92,17 @@ def words(text, lines):
             char = text[index]
             if quote is None and (char.isspace() or char in ";|&(){}<>"):
                 break
+            if quote is None and text.startswith("$'", index):
+                quoted = True
+                index += 2
+                while index < len(text) and text[index] != "'":
+                    raw = text[index:index + (2 if text[index] == "\\" else 1)]
+                    literal = ANSI_C.get(raw, raw)
+                    value.extend(literal)
+                    where.extend([lines[index]] * len(literal))
+                    index += len(raw)
+                index += 1
+                continue
             if char in "'\"" and (quote is None or quote == char):
                 quoted = True
                 quote = None if quote == char else char
@@ -152,6 +167,12 @@ def statements(program):
     while index < len(text):
         char = text[index]
         pair = text[index:index + 2]
+        if quote is None and pair == "$'":
+            quote = pair
+            buffer.extend(pair)
+            locations.extend(program.lines[index:index + 2])
+            index += 2
+            continue
         if char == "\\" and quote != "'" and index + 1 < len(text):
             if text[index + 1] == "\n":
                 index += 2
@@ -163,7 +184,7 @@ def statements(program):
         if char in "'\"":
             if quote is None:
                 quote = char
-            elif quote == char:
+            elif quote[-1] == char:
                 quote = None
         if quote is None:
             if char == "#" and (not buffer or buffer[-1].isspace()):
@@ -224,8 +245,19 @@ def top_level(program):
 # an assertion. Conditional lists already handle failure deliberately. Final
 # statements return their status to BATS and therefore need no extra exit.
 # No file/line exemptions: moving a test cannot silently grant an exception.
-CHECK = re.compile(r"^(?:!\s|\[\[\s|\[\s|test\s|\(\(|(?:command\s+)?grep\s+-[A-Za-z]*q)")
+CHECK = re.compile(r"^(?:!\s|\[\[\s|\[\s|test\s|\(\()")
+QUIET = re.compile(r"-[A-Za-z]*q[A-Za-z]*|--quiet|--silent")
 ARITHMETIC_UPDATE = re.compile(r"\+\+|--|(?<![=!<>])=(?!=)")
+
+
+def asserts(statement):
+    """Recognize a check, including grep with a quiet option in any position."""
+    if CHECK.match(statement):
+        return True
+    command = [word.value for word in words(statement, range(len(statement)))]
+    if command[:1] == ["command"]:
+        del command[0]
+    return command[:1] == ["grep"] and any(map(QUIET.fullmatch, command))
 
 
 def handles_status(statement):
@@ -241,9 +273,13 @@ def handles_status(statement):
             index += 2
             continue
         if quote is not None:
-            if char == quote:
+            if char == quote[-1]:
                 quote = None
             index += 1
+            continue
+        if pair == "$'":
+            quote = pair
+            index += 2
             continue
         if char in "'\"":
             quote = char
@@ -276,7 +312,7 @@ def findings(text):
     for program in programs(text, lines):
         commands = list(top_level(program))
         for line, statement in commands[:-1]:
-            if not CHECK.match(statement):
+            if not asserts(statement):
                 continue
             if statement.startswith("((") and ARITHMETIC_UPDATE.search(statement):
                 continue

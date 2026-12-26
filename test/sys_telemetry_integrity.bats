@@ -91,9 +91,10 @@ JSON
     printf '%s\n' '{"suite":"sys","command":"first","duration_ms":1,"exit_code":0,"timestamp":"2026-07-11T12:00:00Z"}'
     cat "$malformed"
     # Valid JSON, but a member holds a nested value: not a flat record.
+    printf '%s\n' '{"suite":"sys","command":"nested-object","duration_ms":1,"exit_code":0,"timestamp":"2026-07-11T12:00:13Z","meta":{"a":1}}'
     printf '%s\n' '{"suite":"sys","command":"nested-array","duration_ms":1,"exit_code":0,"timestamp":"2026-07-11T12:00:13Z","tags":["a"]}'
     printf '%s\n' '{"suite": "sys", "command": "writer-format", "duration_ms": 12, "exit_code": 0, "timestamp": "2026-07-11T12:00:14Z"}'
-    printf '%s\n' '{ "suite" : "sys" , "command" : "last" , "duration_ms" : 31536000000 , "exit_code" : 255 , "timestamp" : "2026-07-11T12:00:15Z" , "note" : "kept \"quoted\" é \\ text" , "flag" : true , "ratio" : -1.5e+3 , "none" : null }'
+    printf '%s\n' '{ "suite" : "sys" , "command" : "last" , "duration_ms" : 31536000000 , "exit_code" : 255 , "timestamp" : "2026-07-11T12:00:15Z" , "note" : "kept \"quoted\" {} é \\ text" , "{flag}" : true , "ratio" : -1.5e+3 , "none" : null }'
   } > "$TELEMETRY_LOG"
   chmod -- 600 "$TELEMETRY_LOG"
   cp "$TELEMETRY_LOG" "$TEST_TEMP_DIR/log.before"
@@ -183,6 +184,34 @@ MOCK
   grep -Fq -- '|--dashboard|' "$MOCK_FZF_INPUT_FILE"
 }
 
+@test "sys telemetry integrity: a failed or interrupted action keeps its status, also from the menu" {
+  local action_status command
+  telemetry_fixture_log
+  export MOCK_FZF_MODE=match
+  for action_status in 1 130 143; do
+    export READER_STATUS="$action_status"
+    for command in --dashboard --browse; do
+      export MOCK_FZF_MATCH="|$command|"
+      for TELEMETRY_COMMAND in "sys-telemetry $command" sys-telemetry; do
+        export TELEMETRY_COMMAND
+        run run_zsh '
+          _sys_telemetry_records() { return "$READER_STATUS"; }
+          ${=TELEMETRY_COMMAND} > "$HOME/menu.stdout"
+        '
+        [ "$status" -eq "$action_status" ]
+        [ ! -s "$HOME/menu.stdout" ]
+        [[ "$action_status" -ne 1 || "$output" == *"Unable to read the telemetry log."* ]]
+      done
+    done
+  done
+
+  export MOCK_FZF_MATCH='|--clear|'
+  run run_zsh 'sys-telemetry'
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"Non-interactive telemetry clearing requires --yes."* ]]
+  telemetry_log_preserved
+}
+
 # --- Clear state --------------------------------------------------------------
 
 telemetry_clear() {
@@ -208,6 +237,7 @@ telemetry_clear_refused() {
 }
 
 @test "sys telemetry integrity: clear refuses a state directory that group or other users can write" {
+  use_test_accounts shared
   local loader mode
   for loader in core standalone; do
     for mode in 770 707; do
@@ -217,7 +247,7 @@ telemetry_clear_refused() {
       telemetry_clear "$loader" --yes
       telemetry_clear_refused
       [ "$(file_mode "$TELEMETRY_DIR")" = "$mode" ]
-      grep -Fq 'that group and other users cannot write' "$HOME/clear.stderr"
+      grep -Fq 'that no other user can write' "$HOME/clear.stderr"
     done
   done
 
@@ -229,7 +259,25 @@ telemetry_clear_refused() {
   [ ! -e "$TELEMETRY_LOCK" ]
 }
 
+@test "sys telemetry integrity: state directories that a private group can write are used" {
+  local loader
+  use_test_accounts private
+  chmod -- 770 "$HOME" "$HOME/.config" "$TELEMETRY_DIR"
+  for loader in core standalone; do
+    telemetry_fixture_log
+    telemetry_clear "$loader" --yes
+    [ "$status" -eq 0 ]
+    [ ! -s "$TELEMETRY_LOG" ]
+    [ "$(file_mode "$TELEMETRY_DIR")" = 770 ]
+  done
+  run run_zsh '_log_telemetry "sys:sys-info" 0.001 0'
+  [ "$status" -eq 0 ]
+  [ "$(wc -l < "$TELEMETRY_LOG")" -eq 1 ]
+  [ "$(file_mode "$HOME/.config")" = 770 ]
+}
+
 @test "sys telemetry integrity: clear and its dry run refuse a writable ancestor without repairing it" {
+  use_test_accounts shared
   local loader arguments
   telemetry_fixture_log
   chmod -- 777 "$HOME/.config"
@@ -252,6 +300,7 @@ telemetry_clear_refused() {
 }
 
 @test "sys telemetry integrity: the standalone state rule agrees with the core writer's" {
+  use_test_accounts shared
   mkdir -p "$HOME/objects/private" "$HOME/objects/shared" "$HOME/objects/open"
   chmod -- 700 "$HOME/objects" "$HOME/objects/private"
   chmod -- 755 "$HOME/objects/shared"
@@ -425,6 +474,36 @@ telemetry_clear_refused() {
   done
 }
 
+@test "sys telemetry integrity: a log below a directory that cannot be searched is not reported empty" {
+  [ "$(id -u)" -ne 0 ] || skip "root searches every directory"
+  local loader closed arguments
+  telemetry_fixture_log
+  for loader in core standalone; do
+    for closed in "$HOME/.config" "$TELEMETRY_DIR"; do
+      for arguments in "--clear --yes" "--clear --dry-run" --dashboard; do
+        chmod -- 600 "$closed"
+        run run_loader "$loader" "sys-telemetry $arguments"
+        chmod -- 700 "$closed"
+        printf '%s %s %s: %s\n' "$loader" "${closed##*/}" "$arguments" "$status"
+        [ "$status" -eq 1 ]
+        [[ "$output" == *"elemetry log"* ]] || return 1
+        [[ "$output" != *"already empty"* ]] || return 2
+        [[ "$output" != *"No telemetry data"* ]] || return 3
+      done
+    done
+  done
+  telemetry_log_preserved
+
+  # Without a log, or without its directory, there is nothing to clear.
+  rm "$TELEMETRY_LOG"
+  telemetry_clear core --yes
+  [ "$status" -eq 0 ]
+  rmdir "$TELEMETRY_DIR"
+  telemetry_clear standalone --yes
+  [ "$status" -eq 0 ]
+  grep -Fq 'Telemetry log is already empty.' "$HOME/clear.stderr"
+}
+
 # Interpose where the clearer sets the stage mode: the stage and the lock both
 # exist, and publication has not been revalidated yet. Every operation and
 # pathname below belongs to this test's disposable HOME.
@@ -481,6 +560,24 @@ case "$CLEAR_RACE_MODE" in
       zstat -LH observed -- "$1" || exit 91
       print -r -- "$observed[device]:$observed[inode]"
     ' _ "$TELEMETRY_LOCK" > "$CLEAR_RACE_LOCK_ID" || fail_hook stat-lock
+    ;;
+  directory)
+    # Only the directory is new: the log, the lock and the stage move into it.
+    "$CLEAR_RACE_REAL_MV" -- "$TELEMETRY_DIR" "$HOME/directory.original" || fail_hook move-directory
+    "$CLEAR_RACE_REAL_MKDIR" -- "$TELEMETRY_DIR" || fail_hook replace-directory
+    "$CLEAR_RACE_REAL_CHMOD" -- 700 "$TELEMETRY_DIR" || fail_hook mode-directory
+    for name in telemetry.json .telemetry.lock "${target##*/}"; do
+      "$CLEAR_RACE_REAL_MV" -- "$HOME/directory.original/$name" "$TELEMETRY_DIR/$name" \
+        || fail_hook move-state
+    done
+    ;;
+  writer)
+    "$CLEAR_RACE_REAL_ZSH" -f -c '
+      emulate -R zsh
+      builtin source "$TEST_SUITE_ROOT/functions.zsh" || exit 90
+      _log_telemetry "sys:sys-info" 0.001 0
+    ' < /dev/null > /dev/null 2>&1
+    [[ $? -eq 1 ]] || fail_hook writer-status
     ;;
   *) fail_hook unknown-mode ;;
 esac
@@ -577,4 +674,45 @@ SH
 
 @test "sys telemetry integrity race: a replaced lock is preserved without the core" {
   telemetry_clear_race_lock standalone
+}
+
+@test "sys telemetry integrity race: a replaced state directory stops publication and is preserved" {
+  local loader
+  telemetry_clear_race_fixture directory
+  for loader in core standalone; do
+    rm -rf "$CLEAR_RACE_HOOK" "$HOME/directory.original" "$TELEMETRY_LOCK"
+    telemetry_clear "$loader" --yes
+    [ -f "$CLEAR_RACE_HOOK" ]
+    [ ! -e "$CLEAR_RACE_ERROR" ]
+    [ "$status" -eq 1 ]
+    telemetry_log_preserved
+    [ -d "$TELEMETRY_LOCK" ]
+    [ -f "$(cat "$CLEAR_RACE_STAGE")" ]
+    grep -Fq 'the log was not cleared' "$HOME/clear.stderr"
+    grep -Fq 'telemetry lock was left in place' "$HOME/clear.stderr"
+    if telemetry_clear_claimed; then return 1; fi
+  done
+}
+
+@test "sys telemetry integrity race: a writer that finds the lock held does not disturb the clear" {
+  local loader
+  use_test_accounts private
+  telemetry_clear_race_fixture writer
+  for loader in core standalone; do
+    rm -f "$CLEAR_RACE_HOOK"
+    telemetry_fixture_log
+    chmod -- 770 "$TELEMETRY_DIR"
+    telemetry_clear "$loader" --yes
+    [ -f "$CLEAR_RACE_HOOK" ]
+    [ ! -e "$CLEAR_RACE_ERROR" ]
+    # The writer makes the directory private before it asks for the lock.
+    [ "$(file_mode "$TELEMETRY_DIR")" = 700 ]
+    [ "$status" -eq 0 ]
+    [ ! -s "$TELEMETRY_LOG" ]
+    [ ! -e "$TELEMETRY_LOCK" ]
+    telemetry_no_stage
+  done
+  run run_zsh '_log_telemetry "sys:sys-info" 0.001 0'
+  [ "$status" -eq 0 ]
+  [ "$(wc -l < "$TELEMETRY_LOG")" -eq 1 ]
 }

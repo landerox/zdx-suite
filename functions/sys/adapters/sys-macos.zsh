@@ -152,7 +152,7 @@ _sys_macos_diag_memory_record() {
     LC_ALL=C _sys_run_native_probe 3 65536 sysctl -n vm.swapusage 2>/dev/null
   ) || swap_output=""
   if [[ -n "$swap_output" ]]; then
-    swap_record=$(print -r -- "$swap_output" | command awk '
+    swap_record=$(print -r -- "$swap_output" | LC_ALL=C command awk '
       function to_bytes(value, suffix, number) {
         if (value !~ /^[0-9]+([.][0-9]+)?[KMGT]?$/) return -1
         suffix = substr(value, length(value), 1)
@@ -323,7 +323,7 @@ _sys_macos_diag_package_records() {
 _sys_macos_diag_zombie_records() {
   setopt LOCAL_OPTIONS PIPE_FAIL
   _sys_run_native_probe 5 1048576 \
-    ps -axo pid=,state=,comm= 2>/dev/null | command awk '
+    ps -ww -axo pid=,state=,comm= 2>/dev/null | command awk '
     $2 ~ /^Z/ {
       pid = $1
       $1 = ""
@@ -403,19 +403,19 @@ _sys_macos_diag_root_volume() {
   fi
 }
 
-# True when <path> is an Apple Command Line Tools placeholder for <tool>: the
+# True when <path>, the program of <tool>, is an Apple Command Line Tools
+# placeholder or a link to one, such as a pip that links to pip3: the
 # /usr/bin/git, /usr/bin/python3, or /usr/bin/pip3 shim while xcode-select
 # reports no installed developer directory. Running a placeholder opens an
 # installation dialog, so callers treat the tool as absent instead.
 # Usage: _sys_macos_clt_placeholder <tool> <path>
 _sys_macos_clt_placeholder() {
   local tool_name="${1:-}" program="${2:-}" developer_dir="" REPLY
-  case "$tool_name" in
-    git|python3|pip3) ;;
-    *) return 1 ;;
-  esac
+  # The probe below resolves xcode-select through this function.
+  [[ "$tool_name" != xcode-select ]] || return 1
   _sys_macos_clt_stub_dir
-  [[ "$program" == "$REPLY/$tool_name" ]] || return 1
+  [[ "$program" == "$REPLY"/(git|python3|pip3) \
+    || "${program:P}" == "$REPLY"/(git|python3|pip3) ]] || return 1
   developer_dir=$(
     _sys_run_native_probe 3 4096 xcode-select -p </dev/null 2>/dev/null
   ) || return 0
@@ -431,12 +431,13 @@ _sys_macos_clt_placeholder() {
 # "* Label:" layout and the older "   * <label>" layout. Status 0: parsed, and
 # no record means that softwareupdate reported no new software; 1: the list
 # failed, or its output was unrecognized or held an unsafe label; 124: timeout.
+# Usage: _sys_macos_softwareupdate_records <softwareupdate-program>
 _sys_macos_softwareupdate_records() {
-  local list_output=""
+  local program="${1:-}" list_output=""
   local -i list_rc=0
   list_output=$(
-    LC_ALL=C _sys_run_native_probe --merge-stderr 120 262144 \
-      softwareupdate --list </dev/null
+    LC_ALL=C _sys_run_bounded_probe --merge-stderr 120 262144 \
+      "$program" --list </dev/null
   ) || list_rc=$?
   (( list_rc == 0 )) || return $list_rc
   _sys_macos_softwareupdate_parse "$list_output"

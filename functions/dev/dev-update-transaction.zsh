@@ -18,6 +18,16 @@ unset _DEV_UPDATE_TRANSACTION_SOURCED
 # The update applies it to its first read, before any private snapshot.
 typeset -gi _DEV_UPDATE_PYPROJECT_MAX_BYTES=2097152
 
+# A child can receive a signal that this shell does not. Records the first 130
+# or 143 in the caller's interrupted, so its checks stop and keep that status.
+# Usage: _dev_update_note_signal <status>
+# Status: 130 or 143 when <status> is one, and 1 otherwise.
+_dev_update_note_signal() {
+  (( $1 == 130 || $1 == 143 )) || return 1
+  [[ "${interrupted-}" == 0 ]] && interrupted=$1
+  return "$1"
+}
+
 # Fingerprints one regular, non-symlink file. Device and inode protect the
 # selected object while the digest protects its exact contents. The open never
 # blocks, so a FIFO or device at the path is refused instead of waited for.
@@ -35,7 +45,7 @@ _dev_update_file_fingerprint() {
 
   # The commands that publish fingerprinted files already require the
   # metadata interpreter, so this resolution is normally remembered.
-  _dev_python_toml_resolve || return $?
+  _dev_python_toml_resolve || _dev_update_note_signal $? || return
   local fingerprint_python="$REPLY"
   REPLY=""
 
@@ -111,7 +121,10 @@ finally:
 PY_FINGERPRINT
   ) || fingerprint_status=$?
   if (( fingerprint_status != 0 )); then
-    (( fingerprint_status == 130 || fingerprint_status == 143 )) && return "$fingerprint_status"
+    if (( fingerprint_status == 130 || fingerprint_status == 143 )); then
+      _dev_update_note_signal "$fingerprint_status"
+      return
+    fi
     [[ -n "$max_bytes" ]] && (( fingerprint_status == 4 )) && return 4
     return 1
   fi
@@ -235,14 +248,18 @@ _dev_update_workspace_create() {
   local workspace_dir
   workspace_dir=$(command mktemp -d \
     "${temp_root}/zdx-dev-update.XXXXXX" 2>/dev/null) || {
+    local -i create_status=$?
     _dev_error "Could not create a private update workspace."
-    return 1
+    _dev_update_note_signal $create_status
+    return
   }
 
   command chmod -- 700 "$workspace_dir" 2>/dev/null || {
+    local -i restrict_status=$?
     _dev_error "Could not restrict the update workspace."
     command rmdir -- "$workspace_dir" 2>/dev/null
-    return 1
+    _dev_update_note_signal $restrict_status
+    return
   }
 
   local current_root_identity
@@ -351,6 +368,8 @@ _dev_update_workspace_cleanup() {
 # With <max-bytes>, a source above that size is refused before it is copied.
 # Usage: _dev_update_copy_snapshot <source> <snapshot> <expected-fingerprint> \
 #          [max-bytes]
+# Status: 0 with the snapshot fingerprint in REPLY, 130 or 143 on
+#         interruption, and non-zero for any other refusal.
 _dev_update_copy_snapshot() {
   local source_file="$1"
   local snapshot_file="$2"
@@ -358,14 +377,15 @@ _dev_update_copy_snapshot() {
   local max_bytes="${4:-}"
   REPLY=""
 
-  _dev_update_file_fingerprint "$source_file" "$max_bytes" || return 1
+  _dev_update_file_fingerprint "$source_file" "$max_bytes" || return
   [[ "$REPLY" == "$expected_source_fingerprint" ]] || return 1
-  command cp -p -- "$source_file" "$snapshot_file" 2>/dev/null || return 1
-  _dev_update_file_fingerprint "$source_file" "$max_bytes" || return 1
+  command cp -p -- "$source_file" "$snapshot_file" 2>/dev/null \
+    || _dev_update_note_signal $? || return
+  _dev_update_file_fingerprint "$source_file" "$max_bytes" || return
   [[ "$REPLY" == "$expected_source_fingerprint" ]] || return 1
 
   local snapshot_fingerprint=""
-  _dev_update_file_fingerprint "$snapshot_file" || return 1
+  _dev_update_file_fingerprint "$snapshot_file" || return
   snapshot_fingerprint="$REPLY"
   _dev_update_fingerprint_mode "$expected_source_fingerprint"
   local expected_mode="$REPLY"
@@ -389,7 +409,9 @@ _dev_update_show_planned_diff() {
   local candidate="$3" expected_candidate="$4"
   local REPLY="" diff_text="" diff_line
   _dev_python_toml_resolve || return $?
-  diff_text=$(command "$REPLY" -I -S - \
+  # UTF-8 mode: the diff quotes pyproject.toml, which may hold characters that
+  # a Latin-1 locale cannot encode.
+  diff_text=$(command "$REPLY" -I -S -X utf8 - \
     "$original" "$expected_original" "$candidate" "$expected_candidate" \
     <<'PY_PLANNED_DIFF' 2>/dev/null
 import difflib
@@ -479,8 +501,10 @@ except (OSError, UnicodeError, ValueError):
     raise SystemExit(1)
 PY_PLANNED_DIFF
   ) || {
+    local -i diff_status=$?
     _dev_error "Could not read the exact private dependency diff."
-    return 1
+    _dev_update_note_signal $diff_status
+    return
   }
   [[ -n "$diff_text" ]] || return 0
   _dev_info "Planned changes to pyproject.toml:"
@@ -494,9 +518,12 @@ PY_PLANNED_DIFF
 # finished plan. The same-directory temporary keeps publication atomic.
 # Usage: _dev_update_publish_snapshot <source> <target> \
 #          <expected-target-fingerprint> <expected-source-fingerprint> \
-#          [target|source]
+#          [target|source] [forward]
+# With `forward`, a signal recorded before the rename publishes nothing. A
+# rollback omits it, so it completes after an interruption.
 # Status: 0  published and verified; REPLY is the published fingerprint.
 #         1  nothing was published.
+#         130 or 143  interrupted before the rename; nothing was published.
 #         3  the staged file was renamed into place but the destination could
 #            not be verified afterwards; REPLY is the staged fingerprint, the
 #            identity a rollback must still find before it restores.
@@ -508,17 +535,18 @@ _dev_update_publish_snapshot() {
   local expected_target_fingerprint="$3"
   local expected_source_fingerprint="$4"
   local metadata_policy="${5:-target}"
+  local direction="${6:-}"
   REPLY=""
 
   [[ "$metadata_policy" == "target" || "$metadata_policy" == "source" ]] \
     || return 1
 
-  _dev_update_file_fingerprint "$target_file" || return 1
+  _dev_update_file_fingerprint "$target_file" || return
   [[ "$REPLY" == "$expected_target_fingerprint" ]] || return 1
   _dev_owned_file_identity "$target_file" "snapshot destination" \
     >/dev/null || return 1
 
-  _dev_update_file_fingerprint "$source_file" || return 1
+  _dev_update_file_fingerprint "$source_file" || return
   [[ "$REPLY" == "$expected_source_fingerprint" ]] || return 1
   _dev_owned_file_identity "$source_file" "planned snapshot" \
     >/dev/null || return 1
@@ -533,7 +561,7 @@ _dev_update_publish_snapshot() {
   local publish_temp=""
   local publish_temp_identity=""
   publish_temp=$(command mktemp "${target_file}.zdx-publish.XXXXXX" 2>/dev/null) \
-    || return 1
+    || _dev_update_note_signal $? || return
 
   {
     publish_temp_identity=$(
@@ -544,19 +572,22 @@ _dev_update_publish_snapshot() {
     }
 
     if [[ "$metadata_policy" == "source" ]]; then
-      command cp -p -- "$source_file" "$publish_temp" 2>/dev/null || return 1
+      command cp -p -- "$source_file" "$publish_temp" 2>/dev/null \
+        || _dev_update_note_signal $? || return
     else
       # A planned file may be mode 600 inside the private workspace. Preserve
       # the live target's metadata and replace only the staged contents.
-      command cp -p -- "$target_file" "$publish_temp" 2>/dev/null || return 1
-      command cat -- "$source_file" > "$publish_temp" || return 1
+      command cp -p -- "$target_file" "$publish_temp" 2>/dev/null \
+        || _dev_update_note_signal $? || return
+      command cat -- "$source_file" > "$publish_temp" \
+        || _dev_update_note_signal $? || return
     fi
 
-    _dev_update_file_fingerprint "$source_file" || return 1
+    _dev_update_file_fingerprint "$source_file" || return
     [[ "$REPLY" == "$expected_source_fingerprint" ]] || return 1
 
     local staged_fingerprint=""
-    _dev_update_file_fingerprint "$publish_temp" || return 1
+    _dev_update_file_fingerprint "$publish_temp" || return
     staged_fingerprint="$REPLY"
     local expected_metadata_fingerprint="$expected_target_fingerprint"
     [[ "$metadata_policy" == "source" ]] \
@@ -570,7 +601,7 @@ _dev_update_publish_snapshot() {
       return 1
     fi
 
-    _dev_update_file_fingerprint "$target_file" || return 1
+    _dev_update_file_fingerprint "$target_file" || return
     [[ "$REPLY" == "$expected_target_fingerprint" ]] || return 1
     local current_directory_identity
     current_directory_identity=$(
@@ -584,6 +615,7 @@ _dev_update_publish_snapshot() {
       _dev_update_file_object_identity "$publish_temp" "publication temporary"
     ) || return 1
     [[ "$staged_identity" == "$publish_temp_identity" ]] || return 1
+    [[ "$direction" == forward ]] && (( interrupted )) && return $interrupted
 
     # The rename is the publication. A failed rename that leaves the staged
     # temporary in place published nothing. Once the temporary has left its
@@ -600,7 +632,8 @@ _dev_update_publish_snapshot() {
     fi
     if (( rename_status != 0 )) \
       && [[ -e "$publish_temp" || -L "$publish_temp" ]]; then
-      return 1
+      _dev_update_note_signal $rename_status
+      return
     fi
     publish_temp=""
     publish_temp_identity=""
@@ -658,8 +691,10 @@ _dev_update_verify_backup() {
 
   local backup_fingerprint=""
   _dev_update_file_fingerprint "$backup_file" || {
+    local -i verify_status=$?
     _dev_error "The invocation backup could not be verified."
-    return 1
+    _dev_update_note_signal $verify_status
+    return
   }
   backup_fingerprint="$REPLY"
   if [[ "${backup_fingerprint##*:}" != \
@@ -688,7 +723,7 @@ _dev_update_prepare_pyproject_backup() {
 
   _DEV_LAST_BACKUP_FILE=""
   _DEV_LAST_BACKUP_MODE=""
-  _dev_backup_pyproject || return 1
+  _dev_backup_pyproject || _dev_update_note_signal $? || return
   _dev_update_verify_backup "pyproject.toml" "$expected_fingerprint"
 }
 
@@ -703,7 +738,8 @@ _dev_update_prepare_file_backup() {
 
   _DEV_LAST_BACKUP_FILE=""
   _DEV_LAST_BACKUP_MODE=""
-  _dev_backup_project_file "$relative_path" || return 1
+  _dev_backup_project_file "$relative_path" \
+    || _dev_update_note_signal $? || return
   _dev_update_verify_backup "$relative_path" "$expected_fingerprint"
 }
 

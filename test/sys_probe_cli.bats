@@ -60,7 +60,7 @@ emit() {
     'helm:version --short') printf 'v3.18.0+fixture\n' ;;
     'starship:--version') printf 'starship 1.23.0\n' ;;
     'zsh:--version') printf 'zsh 5.9 (fixture)\n' ;;
-    'npm:list -g --depth=0') printf '/fixture\npackage@1.0.0\n' ;;
+    'npm:list -g --depth=0 --no-json --no-long --no-parseable') printf '/fixture\npackage@1.0.0\n' ;;
     'pipx:list --short') printf 'one 1.0\ntwo 2.0\n' ;;
     'uname:-s') printf 'Linux\n' ;;
     'uname:-m') printf 'x86_64\n' ;;
@@ -290,7 +290,7 @@ assert_sys_probe() {
   [ ! -s "$HOME/npm.err" ]
   [ ! -s "$HOME/pipx.err" ]
   [ ! -s "$SYS_PROBE_FUNCTION_CALLS" ]
-  assert_sys_probe npm list -g --depth=0
+  assert_sys_probe npm list -g --depth=0 --no-json --no-long --no-parseable
   assert_sys_probe pipx list --short
   [ ! -s "$SYS_PROBE_DENIED" ]
 }
@@ -581,7 +581,7 @@ EXPECTED
     assert_sys_probe git --version
     assert_sys_probe --seconds 3 git -C "$SYS_PROBE_OMZ" describe --tags
     assert_sys_probe --seconds 3 zsh --version
-    assert_sys_probe --seconds 5 npm list -g --depth=0
+    assert_sys_probe --seconds 5 npm list -g --depth=0 --no-json --no-long --no-parseable
     assert_sys_probe --seconds 5 pipx list --short
   done
   [ ! -s "$SYS_PROBE_FUNCTION_CALLS" ]
@@ -857,7 +857,8 @@ MOCK
     softwareupdate --list >/dev/null
     [[ "$(<"$SYS_PROBE_FUNCTION_CALLS")" == shadow ]] || exit 91
     : > "$SYS_PROBE_FUNCTION_CALLS"
-    _sys_macos_softwareupdate_records <<< "finite-input" > "$HOME/software.out" 2> "$HOME/software.err"
+    _sys_macos_softwareupdate_records "$SYS_PROBE_BIN/softwareupdate" \
+      <<< "finite-input" > "$HOME/software.out" 2> "$HOME/software.err"
   '
   [ "$status" -eq 0 ]
   grep -Fq $'Fixture-1.0\t' "$HOME/software.out"

@@ -31,7 +31,8 @@ standalone renderers. The launcher follows the same message format. It pairs
   [resource commands](sys-menu.md#resources) emit tab-separated records under
   `--list`. `dev-check-outdated` emits matching `uv pip list --outdated` rows
   for direct dependencies without a header. An empty or failed listing
-  produces no rows.
+  produces no rows. `dev-run-audit` and `dev-run-bandit` pass through the
+  report of `pip-audit` and Bandit in the tool's own format.
 
 ## Color and terminal behavior
 

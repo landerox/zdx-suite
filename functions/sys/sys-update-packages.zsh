@@ -20,19 +20,20 @@ update-brew() {
   local -a reply=()
   _sys_update_parse_plan_flags update-brew "$@" || return $?
   [[ "$REPLY" == "help" ]] && return 0
-  local -i dry_run="${reply[1]}" assume_yes="${reply[2]}" authorization_rc=0
+  local -i dry_run="${reply[1]}" assume_yes="${reply[2]}"
+  local -i program_rc=0 authorization_rc=0
 
-  if ! command -v brew &>/dev/null; then
-    _sys_report_result skipped "not installed" "Homebrew not installed, skipping."
-    return 0
-  fi
-
-  local brew_program brew_fingerprint brew_version brew_prefix
-  _sys_tool_program brew || {
-    _sys_error "Homebrew did not resolve to an executable path."
-    return 1
-  }
-  brew_program="$REPLY"
+  _sys_update_tool_program brew Homebrew || program_rc=$?
+  (( program_rc == 3 )) && return 0
+  (( program_rc == 0 )) || return 1
+  local brew_program="$REPLY" brew_fingerprint brew_version brew_prefix
+  local -x HOMEBREW_CURL_RETRIES=0
+  local -x HOMEBREW_NO_ANALYTICS=1
+  local -x HOMEBREW_NO_ENV_HINTS=1
+  # Do not let a runner or caller suppress the explicit metadata refresh or
+  # inject an askpass program. The mutation phases set their own fixed policy.
+  local HOMEBREW_NO_AUTO_UPDATE SUDO_ASKPASS
+  unset HOMEBREW_NO_AUTO_UPDATE SUDO_ASKPASS
   _sys_update_program_fingerprint "$brew_program" || {
     _sys_update_owner_failure "$?" "Homebrew executable failed identity and checksum validation."
     return $?
@@ -78,13 +79,6 @@ update-brew() {
     _sys_error "The reviewed Homebrew prefix changed; refusing delegation."
     return 1
   }
-  local -x HOMEBREW_CURL_RETRIES=0
-  local -x HOMEBREW_NO_ANALYTICS=1
-  local -x HOMEBREW_NO_ENV_HINTS=1
-  # Do not let a runner or caller suppress the explicit metadata refresh or
-  # inject an askpass program. The mutation phases set their own fixed policy.
-  local HOMEBREW_NO_AUTO_UPDATE SUDO_ASKPASS
-  unset HOMEBREW_NO_AUTO_UPDATE SUDO_ASKPASS
   local askpass_program=""
   if _sys_has_capability "os:darwin"; then
     _sys_brew_askpass_program || {
@@ -312,8 +306,12 @@ _sys_brew_installed_versions() {
   (( probe_rc == 0 )) || return "$probe_rc"
   for line in "${(@f)output}"; do
     [[ -n "$line" ]] || continue
-    [[ "$line" =~ '^([A-Za-z0-9][A-Za-z0-9@+._-]*) ([^[:cntrl:]]+)$' ]] \
-      || return 1
+    # The name is ASCII; the control characters of the version are checked in
+    # the caller's locale, which also knows the C1 range.
+    () {
+      local LC_ALL=C
+      [[ "$line" =~ '^([A-Za-z0-9][A-Za-z0-9@+._-]*) ([^[:cntrl:]]+)$' ]]
+    } && [[ "${match[2]}" != *[[:cntrl:]]* ]] || return 1
     # A formula and a cask may have the same name. Their listing order
     # cannot identify which package owns each version.
     (( ${+observed[${match[1]}]} )) && return 1
@@ -379,14 +377,15 @@ _sys_snap_refresh_capture() {
 }
 
 # Publish stdout only after the actual logged callback has succeeded.
+# Usage: _sys_snap_refresh_plan <snap>
 _sys_snap_refresh_plan() {
   emulate -L zsh
-  local REPLY="" parent="" capture="" identity="" head_program="" snap_program=""
+  local snap_program="${1:-}"
+  local REPLY="" parent="" capture="" identity="" head_program=""
   local -i operation_rc=1
   local -A state=()
   local -a identities=()
-  _sys_tool_program snap || return 1
-  snap_program="$REPLY"
+  [[ "$snap_program" == /* ]] || return 2
   _sys_tool_program head || return 1
   head_program="$REPLY"
   _sys_temp_parent_safe "${TMPDIR:-/tmp}" || return 1
@@ -441,7 +440,7 @@ update-snap() {
   _sys_update_parse_plan_flags update-snap "$@" || return $?
   [[ "$REPLY" == "help" ]] && return 0
   local -i dry_run="${reply[1]}" assume_yes="${reply[2]}"
-  if ! command -v snap &>/dev/null; then
+  if ! builtin whence -p -- snap &>/dev/null; then
     _sys_report_not_applicable update-snap "Snap is not installed"
     return
   fi
@@ -449,11 +448,19 @@ update-snap() {
     _sys_report_not_applicable update-snap "snapd is not running"
     return
   fi
+  # Review and refresh use this one path, and the refresh runs it as root.
+  _sys_update_resolve_trusted_program snap || {
+    _sys_error "The active snap executable is not a trusted root-owned program."
+    _sys_report_result blocked "untrusted snap executable"
+    return 1
+  }
+  local snap_program="$REPLY" snap_label=""
+  snap_label=$(_sys_display_escape "$snap_program")
   _sys_header "Snap Update Scope"
 
   local refresh_plan=""
   local -i refresh_plan_rc=0
-  refresh_plan=$(_sys_snap_refresh_plan) || refresh_plan_rc=$?
+  refresh_plan=$(_sys_snap_refresh_plan "$snap_program") || refresh_plan_rc=$?
   if (( refresh_plan_rc == 124 )); then
     _sys_error "Snap refresh discovery timed out after 30s."
     return 1
@@ -487,7 +494,8 @@ update-snap() {
       continue
     fi
     (( ${#fields} >= 6 )) \
-      && [[ "${fields[1]}" == [a-z0-9][a-z0-9-]# && "${fields[3]}" == <-> ]] || {
+      && [[ "${fields[1]}" == [a-z0-9][a-z0-9-]#(|_[a-z0-9](#c1,10)) \
+        && "${fields[3]}" == <-> ]] || {
       _sys_error "Snap returned an incomplete refresh-plan row."
       return 1
     }
@@ -526,7 +534,7 @@ update-snap() {
   fi
 
   local -a privilege_prefix=()
-  _sys_privilege_authorize "snap refresh" || return $?
+  _sys_privilege_authorize "$snap_label refresh" || return $?
   privilege_prefix=("${reply[@]}")
   _sys_snap_ready || {
     _sys_error "snapd changed during authentication; no refresh was started."
@@ -537,22 +545,20 @@ update-snap() {
     && privilege_label="${(j: :)privilege_prefix} "
   # A pending refresh is a plan, not a change: the active revisions are
   # compared across the refresh. Unreadable revisions leave a neutral result.
-  local snap_program="" revisions_before="" revisions_after=""
+  local revisions_before="" revisions_after=""
   local -i revisions_known=0 revisions_rc=0
-  if _sys_tool_program snap; then
-    snap_program="$REPLY"
-    revisions_before=$(_sys_snap_active_revisions "$snap_program") \
-      || revisions_rc=$?
-    if (( revisions_rc == 130 || revisions_rc == 143 )); then
-      _sys_error \
-        "Snap revision check interrupted (status $revisions_rc); no refresh was started."
-      return $revisions_rc
-    fi
-    (( revisions_rc == 0 )) && revisions_known=1
+  revisions_before=$(_sys_snap_active_revisions "$snap_program") \
+    || revisions_rc=$?
+  if (( revisions_rc == 130 || revisions_rc == 143 )); then
+    _sys_error \
+      "Snap revision check interrupted (status $revisions_rc); no refresh was started."
+    return $revisions_rc
   fi
-  _sys_info "Privileged operation: ${privilege_label}snap refresh"
+  (( revisions_rc == 0 )) && revisions_known=1
+  _sys_info "Privileged operation: ${privilege_label}$snap_label refresh"
   local -i refresh_rc=0
-  command "${privilege_prefix[@]}" snap refresh </dev/null >&2 || refresh_rc=$?
+  command "${privilege_prefix[@]}" "$snap_program" refresh </dev/null >&2 \
+    || refresh_rc=$?
   if (( refresh_rc != 0 )); then
     _sys_error "Snap refresh failed."
     (( refresh_rc == 130 || refresh_rc == 143 )) && return $refresh_rc
@@ -645,8 +651,8 @@ _sys_snap_active_revisions() {
     # Only the Notes column marks a revision as disabled, and a local revision
     # such as x1 is not a store revision.
     [[ ",${fields[-1]}," != *,disabled,* \
-      && "${fields[1]}" == [a-z0-9][a-z0-9-]# && "${fields[3]}" == <-> ]] \
-      || continue
+      && "${fields[1]}" == [a-z0-9][a-z0-9-]#(|_[a-z0-9](#c1,10)) \
+      && "${fields[3]}" == <-> ]] || continue
     (( ${+observed[${fields[1]}]} )) && return 1
     observed[${fields[1]}]=1
     print -r -- "${fields[1]}"$'\t'"${fields[3]}"
@@ -690,8 +696,8 @@ _sys_dnf_major_version() {
       "$env_program" "${clean_environment[@]}" \
       "$dnf_program" --version </dev/null 2>/dev/null
   ) || {
-    _sys_error "DNF did not return a bounded version record."
-    return 1
+    _sys_update_owner_failure "$?" "DNF did not return a bounded version record."
+    return $?
   }
   local first_line="${version_output%%$'\n'*}"
   local -a match=()
@@ -737,8 +743,8 @@ _sys_dnf5_persistdir() {
       "$env_program" "${clean_environment[@]}" \
       "$dnf_program" --dump-main-config </dev/null 2>/dev/null
   ) || {
-    _sys_error "DNF5 did not return a bounded main configuration."
-    return 1
+    _sys_update_owner_failure "$?" "DNF5 did not return a bounded main configuration."
+    return $?
   }
 
   local persistdir="" installroot="" skip_system_repo_lock="" config_line
@@ -993,21 +999,24 @@ _sys_update_render_platform_plan() {
 # never passes. A pending restart is a normal state of a Mac, not a failure,
 # so it is reported with a warning and a neutral outcome. Nothing listed is
 # current and requests no privilege.
-# Usage: _sys_update_softwareupdate <assume-yes> <dry-run>
+# Usage: _sys_update_softwareupdate <assume-yes> <dry-run> <program>
 _sys_update_softwareupdate() {
-  local assume_yes="${1:-0}" dry_run="${2:-0}"
+  local assume_yes="${1:-0}" dry_run="${2:-0}" program="${3:-}"
+  [[ "$program" == /* ]] || return 2
   local REPLY
   local -a reply=()
   _sys_info "Listing available macOS software updates..."
   local update_records=""
   local -i records_rc=0
-  update_records=$(_sys_macos_softwareupdate_records) || records_rc=$?
+  update_records=$(_sys_macos_softwareupdate_records "$program") \
+    || records_rc=$?
   if (( records_rc == 124 )); then
     _sys_error "softwareupdate --list timed out after 120s."
     return 124
   elif (( records_rc != 0 )); then
-    _sys_error "softwareupdate did not return a recognizable update list."
-    return 1
+    _sys_update_owner_failure "$records_rc" \
+      "softwareupdate did not return a recognizable update list."
+    return $?
   fi
 
   local record label kind title
@@ -1095,19 +1104,19 @@ _sys_update_softwareupdate() {
   (( ${#privilege_prefix[@]} > 0 )) \
     && privilege_label="${(j: :)privilege_prefix} "
   _sys_info \
-    "Privileged operation: ${privilege_label}softwareupdate --install --no-scan ${(j: :)${(@q-)install_labels}}"
+    "Privileged operation: ${privilege_label}$(_sys_display_escape "$program") --install --no-scan ${(j: :)${(@q-)install_labels}}"
   local -i install_rc=0
-  command "${privilege_prefix[@]}" softwareupdate --install --no-scan \
+  command "${privilege_prefix[@]}" "$program" --install --no-scan \
     "${install_labels[@]}" </dev/null >&2 || install_rc=$?
   if (( install_rc != 0 )); then
     _sys_error "softwareupdate could not install the listed updates."
     _sys_report_result failed "softwareupdate --install failed (status $install_rc)"
     return "$install_rc"
   fi
-  # The exact labels listed before the installation are the change evidence.
+  # Nothing reads the installed versions afterwards, so this is not "updated".
   local installed_preview="${(j:, :)install_labels[1,3]}"
   (( ${#install_labels} > 3 )) && installed_preview+=", …"
-  _sys_report_result updated \
+  _sys_report_result done \
     "$install_label installed ($installed_preview)${restart_detail:+; $restart_detail}" \
     "macOS software updates installed: $install_label ($installed_preview)."
 }
@@ -1127,15 +1136,26 @@ _sys_update_platform_packages() {
     dnf|pacman|zypper|apk|softwareupdate) ;;
     *) return 2 ;;
   esac
-  if ! command -v "$package_backend" &>/dev/null; then
+  if ! builtin whence -p -- "$package_backend" &>/dev/null; then
     _sys_error "The detected package backend is no longer available: $package_backend"
     return 1
   fi
 
   _sys_header "Native Package Update Scope"
   _sys_label "Backend:" "$package_backend"
+  # Preview and mutation use this one path, and the mutation runs it as root.
+  if [[ "$package_backend" == dnf ]]; then
+    _sys_dnf_resolve_trusted_program dnf
+  else
+    _sys_update_resolve_trusted_program "$package_backend"
+  fi || {
+    _sys_error "The active $package_backend executable is not a trusted root-owned program."
+    _sys_report_result blocked "untrusted $package_backend executable"
+    return 1
+  }
+  local backend_program="$REPLY"
   if [[ "$package_backend" == softwareupdate ]]; then
-    _sys_update_softwareupdate "$assume_yes" "$dry_run"
+    _sys_update_softwareupdate "$assume_yes" "$dry_run" "$backend_program"
     return
   fi
   _sys_warn "Any package records shown below are an advisory snapshot."
@@ -1143,27 +1163,22 @@ _sys_update_platform_packages() {
   local plan_output="" plan_rc=0
   local -i render_platform_plan=1
   local -i dnf5_minor=0 dnf5_lock_capable=0
-  local dnf_program="" dnf_major="" dnf5_persistdir=""
+  local dnf_major="" dnf5_persistdir=""
   case "$package_backend" in
     dnf)
-      _sys_dnf_resolve_trusted_program dnf || {
-        _sys_error "The active DNF executable is not a trusted root-owned program."
-        return 1
-      }
-      dnf_program="$REPLY"
-      _sys_dnf_major_version "$dnf_program" || return 1
+      _sys_dnf_major_version "$backend_program" || return $?
       dnf_major="$REPLY"
       if [[ "$dnf_major" == 4 ]]; then
         _sys_warn \
           "DNF4 cannot represent zero download retries; retries=1 is its minimum finite policy."
         plan_output=$(
-          _sys_run_with_timeout 60 \
-            "$dnf_program" --setopt=exit_on_lock=True \
-              --setopt=retries=1 -q check-update </dev/null 2>&1
+          _sys_run_bounded_probe --merge-stderr --any-status 60 4194304 \
+            "$backend_program" --setopt=exit_on_lock=True \
+              --setopt=retries=1 -q check-update </dev/null
         ) || plan_rc=$?
         (( plan_rc == 0 || plan_rc == 100 )) || {
-          _sys_error "DNF4 could not calculate an update plan."
-          return 1
+          _sys_update_owner_failure "$plan_rc" "DNF4 could not calculate an update plan."
+          return $?
         }
       else
         (( ${#reply[@]} == 4 )) \
@@ -1173,7 +1188,7 @@ _sys_update_platform_packages() {
         }
         dnf5_minor="${reply[2]}"
         if (( dnf5_minor >= 2 )); then
-          _sys_dnf5_persistdir "$dnf_program" || return 1
+          _sys_dnf5_persistdir "$backend_program" || return $?
           (( ${#reply[@]} == 2 )) \
             && [[ "${reply[1]}" == "$REPLY" \
               && ( "${reply[2]}" == 0 || "${reply[2]}" == 1 ) ]] || {
@@ -1206,32 +1221,44 @@ _sys_update_platform_packages() {
       fi
       ;;
     pacman)
-      plan_output=$(_sys_run_with_timeout 60 pacman -Qu </dev/null 2>&1) \
-        || plan_rc=$?
+      plan_output=$(
+        _sys_run_bounded_probe --merge-stderr --any-status 60 4194304 \
+          "$backend_program" -Qu </dev/null
+      ) || plan_rc=$?
       (( plan_rc == 0 || plan_rc == 1 )) || {
-        _sys_error "Pacman could not calculate an update plan."
-        return 1
+        _sys_update_owner_failure "$plan_rc" "Pacman could not calculate an update plan."
+        return $?
       }
       ;;
     zypper)
       _sys_warn \
         "Zypper has no supported zero-retry override for its internal soft media-error policy."
       plan_output=$(
-        _sys_run_with_timeout 60 \
-          zypper --non-interactive list-updates </dev/null 2>&1
+        _sys_run_bounded_probe --merge-stderr --any-status 60 4194304 \
+          "$backend_program" --non-interactive list-updates </dev/null
       ) || plan_rc=$?
-      (( plan_rc == 0 || plan_rc == 100 )) || {
-        _sys_error "Zypper could not calculate an update plan."
-        return 1
-      }
+      case "$plan_rc" in
+        0|100) ;;
+        106)
+          _sys_warn \
+            "Zypper skipped a repository that it could not read; the records below are incomplete."
+          ;;
+        *)
+          # Zypper exits with 105 after SIGINT or SIGTERM.
+          (( plan_rc == 105 )) && plan_rc=130
+          _sys_update_owner_failure "$plan_rc" "Zypper could not calculate an update plan."
+          return $?
+          ;;
+      esac
       ;;
     apk)
       plan_output=$(
-        _sys_run_with_timeout 60 apk version -l '<' </dev/null 2>&1
+        _sys_run_bounded_probe --merge-stderr 60 4194304 \
+          "$backend_program" version -l '<' </dev/null
       ) || plan_rc=$?
       (( plan_rc == 0 )) || {
-        _sys_error "APK could not calculate an update plan."
-        return 1
+        _sys_update_owner_failure "$plan_rc" "APK could not calculate an update plan."
+        return $?
       }
       ;;
   esac
@@ -1260,55 +1287,85 @@ _sys_update_platform_packages() {
   local -a privilege_prefix=()
   _sys_resolve_privilege_prefix || return 1
   privilege_prefix=("${reply[@]}")
-  local privilege_label=""
+  local privilege_label="" program_label=""
+  program_label=$(_sys_display_escape "$backend_program")
   (( ${#privilege_prefix[@]} > 0 )) \
     && privilege_label="${(j: :)privilege_prefix} "
   case "$package_backend" in
     dnf)
       if [[ "$dnf_major" == 4 ]]; then
         _sys_info \
-          "Privileged operation: ${privilege_label}$(_sys_display_escape "$dnf_program") --setopt=exit_on_lock=True --setopt=retries=1 -y upgrade --refresh"
-        command "${privilege_prefix[@]}" "$dnf_program" \
+          "Privileged operation: ${privilege_label}$program_label --setopt=exit_on_lock=True --setopt=retries=1 -y upgrade --refresh"
+        command "${privilege_prefix[@]}" "$backend_program" \
           --setopt=exit_on_lock=True --setopt=retries=1 \
           -y upgrade --refresh </dev/null >&2
       else
         if (( dnf5_lock_capable )); then
           _sys_dnf5_run_guarded \
-            "$privilege_label" "$dnf_program" "$dnf5_persistdir" \
+            "$privilege_label" "$backend_program" "$dnf5_persistdir" \
             "${privilege_prefix[@]}"
         else
           _sys_dnf5_run_without_system_lock \
-            "$privilege_label" "$dnf_program" "$dnf5_persistdir" \
+            "$privilege_label" "$backend_program" "$dnf5_persistdir" \
             "${privilege_prefix[@]}"
         fi
       fi
       ;;
     pacman)
       _sys_info \
-        "Privileged operation: ${privilege_label}pacman -Syu --noconfirm"
-      command "${privilege_prefix[@]}" pacman -Syu --noconfirm </dev/null >&2
+        "Privileged operation: ${privilege_label}$program_label -Syu --noconfirm"
+      command "${privilege_prefix[@]}" "$backend_program" -Syu --noconfirm \
+        </dev/null >&2
       ;;
     zypper)
       _sys_info \
-        "Privileged operation: ${privilege_label}zypper refresh, then update"
-      command "${privilege_prefix[@]}" zypper --non-interactive refresh \
+        "Privileged operation: ${privilege_label}$program_label refresh, then update"
+      command "${privilege_prefix[@]}" "$backend_program" --non-interactive refresh \
         </dev/null >&2 \
-        && command "${privilege_prefix[@]}" zypper --non-interactive update -y \
+        && command "${privilege_prefix[@]}" "$backend_program" --non-interactive update -y \
           </dev/null >&2
       ;;
     apk)
       _sys_info \
-        "Privileged operation: ${privilege_label}apk --wait 0 update, then apk --wait 0 upgrade"
-      command "${privilege_prefix[@]}" apk --wait 0 update </dev/null >&2 \
-        && command "${privilege_prefix[@]}" apk --wait 0 upgrade </dev/null >&2
+        "Privileged operation: ${privilege_label}$program_label --wait 0 update, then --wait 0 upgrade"
+      command "${privilege_prefix[@]}" "$backend_program" --wait 0 update \
+        </dev/null >&2 \
+        && command "${privilege_prefix[@]}" "$backend_program" --wait 0 upgrade \
+          </dev/null >&2
       ;;
   esac
-  local update_rc=$?
+  local -i update_rc=$?
+  local detail="$package_backend upgrade completed"
+  # Above 100 Zypper describes a run that ended, not an error.
+  case "$package_backend:$update_rc" in
+    zypper:102)
+      _sys_warn "A system reboot is required to finish applying package updates."
+      detail+=", reboot required"
+      update_rc=0
+      ;;
+    zypper:103)
+      _sys_warn \
+        "Zypper updated itself. Run this update again to install the remaining patches."
+      detail+=", patches remain"
+      update_rc=0
+      ;;
+    zypper:105) update_rc=130 ;;
+    zypper:106)
+      _sys_error \
+        "Zypper skipped a repository that it could not refresh, so this update is incomplete. Check it with: zypper refresh"
+      return "$update_rc"
+      ;;
+    zypper:107)
+      _sys_error \
+        "Zypper installed the updates, but a package script failed. See /var/log/zypp/history."
+      return "$update_rc"
+      ;;
+  esac
   (( update_rc == 0 )) || {
     _sys_error "The $package_backend package update failed."
     return "$update_rc"
   }
-  _sys_report_result done "$package_backend upgrade completed" \
+  _sys_report_result done "$detail" \
     "Native $package_backend package update completed."
 }
 
@@ -1320,9 +1377,9 @@ _sys_update_platform_applies() {
   local package_backend
   package_backend=$(_sys_capability_value package_manager) || return 1
   _sys_has_capability "os-updates:softwareupdate" \
-    && command -v softwareupdate &>/dev/null && return 0
+    && _sys_update_tool_applies softwareupdate && return 0
   [[ "$package_backend" == (dnf|pacman|zypper|apk|softwareupdate) ]] \
-    && command -v "$package_backend" &>/dev/null
+    && _sys_update_tool_applies "$package_backend"
 }
 
 _sys_update_snap_applies() {
@@ -1330,7 +1387,7 @@ _sys_update_snap_applies() {
 }
 
 _sys_update_brew_applies() {
-  command -v brew &>/dev/null
+  _sys_update_tool_applies brew
 }
 
 typeset -g _SYS_UPDATE_PACKAGES_SOURCED=1

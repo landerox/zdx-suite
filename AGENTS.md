@@ -1,6 +1,6 @@
 # Working on ZDX
 
-ZDX 0.1.0 has three fzf menus. The `zdx` launcher (`zdx-menu`) routes to System (`sys-menu`, 25 commands) and Developer (`dev-menu`, 26 commands). Work in Spanish with the owner. Write code, comments, documentation, commits and PRs in English.
+ZDX 0.1.1 has three fzf menus. The `zdx` launcher (`zdx-menu`) routes to System (`sys-menu`, 25 commands) and Developer (`dev-menu`, 26 commands). Work in Spanish with the owner. Write code, comments, documentation, commits and PRs in English.
 
 ## Contracts
 
@@ -20,9 +20,9 @@ Start with the [documentation index](docs/README.md). Read the contracts that go
 - Write Zsh-first. Use kebab-case for public commands and the owning private prefix (`_zdx_`, `_sys_` or `_dev_`). Keep the Bash 3.2 installer launcher minimal. The Zsh installer owns the workflow and the Python 3.8+ helper owns atomic filesystem publication.
 - Route UI and prompts to stderr. Reserve stdout for documented data. Use the shared output services through suite wrappers. An updated result requires before-and-after evidence.
 - Preview exact destructive targets and revalidate before execution. Broad and multi-target cleanup needs a dry run. Ask through the suite confirmation wrapper immediately before mutation. Headless mutation needs a documented explicit authorization.
-- Support Linux, WSL and macOS with BSD userland. Resolve private directories with the trusted resolver, use `chmod -- MODE path`, load only `zstat` from `zsh/stat` and bound external observations. Keep credentials outside the tree. Update the [security assessment](docs/security-assessment.md) when a trust boundary, threat or control changes.
+- Support Zsh 5.8.1 or newer on Linux, WSL and macOS with BSD userland, in any locale. Resolve private directories with the trusted resolver, use `chmod -- MODE path`, load only `zstat` from `zsh/stat` and bound external observations. Keep credentials outside the tree. Update the [security assessment](docs/security-assessment.md) when a trust boundary, threat or control changes.
 - Validate runtime sources and their compiled companions. Keep load guards local to the shell and leave failed loads retryable. Preserve the caller's options when invoking an override.
-- Update the dispatcher, menu, help, completion, lazy loader, fixture, tests and docs together. Edit canonical generated primitives in `functions.zsh` and run `just sync-primitives`.
+- Update the dispatcher, menu, help, completion, lazy loader, fixture, tests and docs together. Record each user-visible change under `[Unreleased]` in the [changelog](CHANGELOG.md). Edit canonical generated primitives in `functions.zsh` and run `just sync-primitives`.
 - Review the README demo after menu changes. Check the selected actions, the readable frames and the 1 MiB limit. Keep host identifiers, private paths and credentials out of published media.
 
 ## Validation

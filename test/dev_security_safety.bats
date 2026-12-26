@@ -108,16 +108,42 @@ EOF
     export AUDIT_PROBE_STATUS="$interruption"
     run run_zsh 'cd "$DEV_PROJECT" && dev-run-audit --fix --yes'
     [ "$status" -eq "$interruption" ]
-    [[ "$output" != *"Vulnerabilities detected"* ]]
+    [[ "$output" != *"found vulnerabilities"* ]]
     ! grep -q '^run' "$AUDIT_LOG" || false
 
     export AUDIT_PROBE_STATUS=0 AUDIT_EXIT_STATUS="$interruption"
     run run_zsh 'cd "$DEV_PROJECT" && dev-run-audit'
     [ "$status" -eq "$interruption" ]
-    [[ "$output" != *"Vulnerabilities detected"* && "$output" != *"attempt automatic remediation"* ]]
+    [[ "$output" != *"found vulnerabilities"* && "$output" != *"attempt automatic remediation"* ]]
     grep -q '^run <-I> <-m> <pip_audit>$' "$AUDIT_LOG"
     : > "$AUDIT_LOG"
   done
+}
+
+@test "dev security: a run that failed is not reported as findings" {
+  write_project_audit_backend
+  write_bandit_backend
+  : > "$DEV_PROJECT/app.py"
+
+  # pip-audit returns 1 for findings and also when it cannot finish.
+  export AUDIT_EXIT_STATUS=1 BANDIT_EXIT_STATUS=1
+  run run_zsh 'cd "$DEV_PROJECT" && dev-run-audit'
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"pip-audit found vulnerabilities or could not finish (exit status: 1)."* ]]
+  [[ "$output" == *"If its report lists vulnerable packages, run 'dev-run-audit --fix'"* ]]
+  run run_zsh 'cd "$DEV_PROJECT" && dev-run-bandit'
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"Bandit found issues (exit status: 1)."* ]]
+
+  export AUDIT_EXIT_STATUS=2 BANDIT_EXIT_STATUS=2
+  run run_zsh 'cd "$DEV_PROJECT" && dev-run-audit'
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"pip-audit failed (exit status: 2)."* ]]
+  [[ "$output" != *"found vulnerabilities"* && "$output" != *"--fix"* ]]
+  run run_zsh 'cd "$DEV_PROJECT" && dev-run-bandit'
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"Bandit failed (exit status: 2)."* ]]
+  [[ "$output" != *"found issues"* ]]
 }
 
 @test "dev security: declining audit remediation starts no mutating backend" {
@@ -159,6 +185,8 @@ EOF
 
   [ "$status" -eq 0 ]
   grep -q '^run <-I> <-m> <pip_audit> <--fix>$' "$AUDIT_LOG"
+  # Status 0 can also mean that pip-audit fixed everything it found.
+  [[ "$output" == *"No known vulnerabilities remain."* ]]
 }
 
 @test "dev security: --yes without --fix is invalid and performs no probe" {

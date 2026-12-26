@@ -158,12 +158,14 @@ make_cursor_store() {
   ln -sfn "$store/$selected/cursor-agent" "$HOME/.local/bin/cursor-agent"
 }
 
-# Creates nvm runtimes with npm and corepack.
+# Creates an nvm runtime with node, npm and corepack.
 # Usage: make_nvm_runtime <version>
 make_nvm_runtime() {
   local runtime="$HOME/.nvm/versions/node/$1"
   mkdir -p "$runtime/bin" "$runtime/lib/node_modules/npm" \
     "$runtime/lib/node_modules/corepack" "$HOME/.nvm/alias"
+  printf '#!/bin/sh\n' > "$runtime/bin/node"
+  chmod -- 755 "$runtime/bin/node"
 }
 
 # Creates an AWS CLI v2 bundled-installer layout with the given versions and
@@ -192,6 +194,11 @@ count=0
 [[ -f "$LSOF_COUNT_FILE" ]] && count=$(<"$LSOF_COUNT_FILE")
 count=$(( count + 1 ))
 printf '%s\n' "$count" > "$LSOF_COUNT_FILE"
+if [[ "${LSOF_HELD:-0}" == 1 ]]; then
+  # A child keeps the inherited stdout open after the listing.
+  sleep 20 2>/dev/null 3>&- &
+  printf '%s\n' "$!" > "$HOME/holder.pid"
+fi
 printf '%s\n' p4242 ftxt n/usr/bin/zsh
 (( count >= ${LSOF_FAIL_FROM:-1} )) || exit 0
 if [[ "${LSOF_REAL_TERM:-0}" == 1 ]]; then
@@ -300,6 +307,78 @@ make_static_fixture() {
   [[ "$output" == *"1.0.1 is no longer superseded; it was kept."* ]]
 }
 
+@test "sys cleanup revalidation: a version selected while running programs are listed is kept" {
+  make_codex_package cli 0.50.0 0.47.0 0.48.0 0.49.0 0.50.0
+  make_codex_package app 1.3.0 1.0.0 1.1.0 1.2.0 1.3.0
+  make_claude_store 2.1.303 2.1.290 2.1.293 2.1.300 2.1.303
+  make_nvm_runtime v22.0.0
+  make_nvm_runtime v22.1.0
+  printf '%s\n' v22.1.0 > "$HOME/.nvm/alias/default"
+  local codex="$HOME/.codex/packages" claude="$HOME/.local/share/claude/versions"
+  export SWITCH_ROOT="$HOME" SWITCH_FIRST=""
+
+  run run_revalidation_zsh '
+    source "$SWITCH_CONTEXT" || return 90
+    # Each listing takes long enough for another program to select a version.
+    _sys_clean_running_executables() {
+      reply=()
+      "$SELECT_DURING_LISTING"
+    }
+    select_codex() {
+      builtin command ln -sfn "$HOME/.codex/packages/app/releases/1.0.0" \
+        "$HOME/.codex/packages/app/current"
+    }
+    lock_claude() {
+      builtin command mkdir -p -- "$HOME/.local/state/claude/locks" \
+        && print -r -- "{\"pid\": $$}" \
+          > "$HOME/.local/state/claude/locks/2.1.290.lock"
+    }
+    select_nvm() { print -r -- v22.0.0 > "$HOME/.nvm/alias/work" }
+    local -a statuses=()
+    SELECT_DURING_LISTING=select_codex
+    _sys_clean_step_codex_releases \
+      "$HOME/.codex/packages|app/releases/1.0.0 cli/releases/0.47.0"
+    statuses+=($?)
+    SELECT_DURING_LISTING=lock_claude
+    _sys_clean_step_claude_versions "$HOME/.local/share/claude/versions|2.1.290"
+    statuses+=($?)
+    SELECT_DURING_LISTING=select_nvm
+    _sys_clean_step_nvm_runtimes "$HOME/.nvm/versions/node|v22.0.0"
+    statuses+=($?)
+    print -r -- "statuses=$statuses"
+  '
+
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"statuses=1 1 1"* ]]
+  [ -d "$codex/app/releases/1.0.0" ]
+  [ -f "$claude/2.1.290" ]
+  [ -d "$HOME/.nvm/versions/node/v22.0.0" ]
+  # Only the release that nothing selected was removed.
+  [ "$(cat "$REVALIDATION_LOG")" = "rm $codex/cli/releases/0.47.0" ]
+  [[ "$output" == *"app/releases/1.0.0 is no longer superseded; it was kept."* ]]
+  [[ "$output" == *"2.1.290 is no longer superseded; it was kept."* ]]
+  [[ "$output" == *"Node.js v22.0.0 is no longer superseded; it was kept."* ]]
+}
+
+@test "sys cleanup revalidation: an AWS CLI version selected while running programs are listed is kept" {
+  make_awscli 2.32.0 2.30.0 2.31.0 2.32.0
+  export AWS_V2="$TEST_TEMP_DIR/aws-cli/v2" CLEAN_SHOW_TOOLS=aws
+
+  run run_revalidation_zsh '
+    _sys_clean_trusted_directory_chain() { return 0; }
+    _sys_clean_running_executables() {
+      reply=()
+      builtin command ln -sfn "$AWS_V2/2.30.0" "$AWS_V2/current"
+    }
+    _sys_clean_step_awscli_bundles "$AWS_V2|2.30.0 2.31.0"
+  '
+
+  [ "$status" -eq 1 ]
+  [ -d "$AWS_V2/2.30.0" ]
+  [ -d "$AWS_V2/2.31.0" ]
+  [[ "$output" == *"The AWS CLI selection changed during revalidation; no bundle was removed."* ]]
+}
+
 @test "sys cleanup revalidation: every release removal follows its own resolution of the target" {
   make_claude_store 2.1.303 2.1.290 2.1.293 2.1.300 2.1.303
   local store="$HOME/.local/share/claude/versions"
@@ -374,6 +453,33 @@ make_static_fixture() {
   done
 }
 
+@test "sys cleanup revalidation: a planned version hidden by a closed directory fails its step" {
+  [ "$(id -u)" -ne 0 ] || skip "root reads every directory"
+  make_codex_package cli 0.50.0 0.47.0 0.48.0 0.49.0 0.50.0
+  make_nvm_runtime v22.0.0
+  make_nvm_runtime v22.1.0
+  printf '%s\n' v22.1.0 > "$HOME/.nvm/alias/default"
+  local closed step
+  for step in \
+    "$HOME/.codex/packages/cli|_sys_clean_step_codex_releases|$HOME/.codex/packages|cli/releases/0.47.0" \
+    "$HOME/.nvm|_sys_clean_step_nvm_runtimes|$HOME/.nvm/versions/node|v22.0.0"; do
+    closed="${step%%|*}"
+    export HIDDEN_STEP="${step#*|}"
+    chmod -- 600 "$closed"
+    run run_revalidation_zsh '"${HIDDEN_STEP%%|*}" "${HIDDEN_STEP#*|}"'
+    chmod -- 700 "$closed"
+    [ "$status" -eq 1 ]
+    [[ "$output" != *"remain to remove"* ]]
+  done
+  [ -d "$HOME/.codex/packages/cli/releases/0.47.0" ]
+  [ -d "$HOME/.nvm/versions/node/v22.0.0" ]
+
+  # A version that is really gone is no failure.
+  rm -r "$HOME/.nvm/versions/node/v22.0.0"
+  run -0 run_revalidation_zsh '"${HIDDEN_STEP%%|*}" "${HIDDEN_STEP#*|}"'
+  [[ "$output" == *"No planned Node.js runtimes remain to remove."* ]]
+}
+
 # --- Running-program listing -------------------------------------------------
 
 @test "sys cleanup revalidation: an interrupted process listing is an interruption, not an answer" {
@@ -428,6 +534,20 @@ make_static_fixture() {
   '
   [ "$status" -eq 0 ]
   [ "$output" = /usr/bin/zsh ]
+
+  export LSOF_HELD=1
+  run run_revalidation_zsh '
+    functions[_revalidation_read_bounded]="${functions[_sys_read_bounded]}"
+    _sys_read_bounded() { _revalidation_read_bounded 1 "$2"; }
+    local -a reply=()
+    local -i listing_rc=0
+    _sys_clean_running_executables || listing_rc=$?
+    # The child still runs, so the listing did not wait for it.
+    builtin kill -KILL "$(<"$HOME/holder.pid")" || exit 31
+    print -r -- "status=$listing_rc programs=${#reply}"
+  '
+  [ "$status" -eq 0 ]
+  [ "$output" = "status=1 programs=0" ]
 }
 
 @test "sys cleanup revalidation: an interrupted process listing stops release planning and the cleanup" {
@@ -542,27 +662,131 @@ make_static_fixture() {
   done
 }
 
-@test "sys cleanup revalidation: an interrupted listing keeps every planned nvm runtime" {
+@test "sys cleanup revalidation: a listing that fails or is interrupted keeps every planned nvm runtime" {
   make_lsof_mock
   export CLEAN_REAL_INVENTORY=1
   make_nvm_runtime v22.0.0
   make_nvm_runtime v22.0.5
   make_nvm_runtime v22.1.0
   printf '%s\n' v22.1.0 > "$HOME/.nvm/alias/default"
-  local root="$HOME/.nvm/versions/node" interrupt
-  for interrupt in 130 143; do
-    export LSOF_STATUS="$interrupt"
+  local root="$HOME/.nvm/versions/node" listing outcome
+  # Each removal lists the programs before and after its other checks.
+  for listing in 1 2; do
+    for outcome in 1 130 143; do
+      rm -f "$LSOF_COUNT_FILE"
+      export LSOF_FAIL_FROM="$listing" LSOF_STATUS="$outcome"
 
-    run run_revalidation_zsh '
-      _sys_clean_step_nvm_runtimes "$HOME/.nvm/versions/node|v22.0.0 v22.0.5"
-    '
+      run run_revalidation_zsh '
+        _sys_clean_step_nvm_runtimes "$HOME/.nvm/versions/node|v22.0.0 v22.0.5"
+      '
 
-    [ "$status" -eq "$interrupt" ]
-    [ -d "$root/v22.0.0" ]
-    [ -d "$root/v22.0.5" ]
-    [[ "$output" == *"Node.js runtime revalidation interrupted (status $interrupt)."* ]]
-    [[ "$output" == *"Not run:"*"v22.0.0, v22.0.5"* ]]
+      [ "$status" -eq "$outcome" ]
+      [ "$(cat "$LSOF_COUNT_FILE")" -eq "$listing" ]
+      [ -d "$root/v22.0.0" ]
+      [ -d "$root/v22.0.5" ]
+      if [ "$outcome" -eq 1 ]; then
+        [[ "$output" == *"The confirmed nvm runtime protection could not be revalidated."* ]]
+      else
+        [[ "$output" == *"Node.js runtime revalidation interrupted (status $outcome)."* ]]
+      fi
+      [[ "$output" == *"Not run:"*"v22.0.0, v22.0.5"* ]]
+    done
   done
+}
+
+@test "sys cleanup revalidation: an nvm runtime that starts to run while its pins are read is kept" {
+  make_nvm_runtime v22.0.0
+  make_nvm_runtime v22.0.5
+  make_nvm_runtime v22.1.0
+  printf '%s\n' v22.1.0 > "$HOME/.nvm/alias/default"
+  local root="$HOME/.nvm/versions/node"
+  export SWITCH_ROOT="$root" SWITCH_FIRST=""
+
+  run run_revalidation_zsh '
+    source "$SWITCH_CONTEXT" || return 90
+    local -a started=()
+    _sys_clean_running_executables() { reply=("${started[@]}"); }
+    functions[_revalidation_pinned]="${functions[_sys_nvm_pinned_by_project]}"
+    # Reading every project takes long enough for a program to start.
+    _sys_nvm_pinned_by_project() {
+      started=(/usr/bin/zsh "$SWITCH_ROOT/v22.0.0/bin/node")
+      _revalidation_pinned "$@"
+    }
+    _sys_clean_step_nvm_runtimes "$SWITCH_ROOT|v22.0.0 v22.0.5"
+  '
+
+  [ "$status" -eq 1 ]
+  [ -d "$root/v22.0.0" ]
+  # Only the runtime that no program uses was removed.
+  [ "$(cat "$REVALIDATION_LOG")" = "rm $root/v22.0.5" ]
+  [[ "$output" == *"Node.js v22.0.0 is no longer superseded; it was kept."* ]]
+  [[ "$output" == *"Removed: v22.0.5"* ]]
+}
+
+@test "sys cleanup revalidation: an nvm runtime that an alias selects during the last listing is kept" {
+  make_nvm_runtime v22.0.0
+  make_nvm_runtime v22.1.0
+  local root="$HOME/.nvm/versions/node"
+  export SWITCH_ROOT="$root" SWITCH_ALIAS SWITCH_LISTING
+  for SWITCH_ALIAS in default lts/new; do
+    for SWITCH_LISTING in 1 2; do
+      rm -rf "$HOME/.nvm/alias/lts"
+      mkdir -p "$HOME/.nvm/alias/lts"
+      printf '%s\n' v22.1.0 > "$HOME/.nvm/alias/default"
+      run run_revalidation_zsh '
+        local -i listings=0
+        _sys_clean_running_executables() {
+          (( ++listings != SWITCH_LISTING )) \
+            || print -r -- v22.0.0 > "$HOME/.nvm/alias/$SWITCH_ALIAS"
+          reply=(/usr/bin/zsh)
+        }
+        _sys_clean_step_nvm_runtimes "$SWITCH_ROOT|v22.0.0"
+      '
+      [ "$status" -eq 1 ]
+      [ -x "$root/v22.0.0/bin/node" ]
+      [[ "$output" == *"Node.js v22.0.0 is no longer superseded; it was kept."* ]]
+    done
+  done
+}
+
+@test "sys cleanup revalidation: an nvm alias that hides or comes back during the last listing keeps its runtime" {
+  make_nvm_runtime v22.0.0
+  make_nvm_runtime v22.1.0
+  local root="$HOME/.nvm/versions/node" change expected
+  export SWITCH_ROOT="$root" SWITCH_CHANGE
+  mkdir -p "$HOME/.nvm/alias/lts"
+  while IFS='|' read -r change expected; do
+    SWITCH_CHANGE="$change"
+    # Root lists every directory.
+    [[ "$change" != hides || "$(id -u)" -ne 0 ]] || continue
+    printf '%s\n' v22.1.0 > "$HOME/.nvm/alias/default"
+    run run_revalidation_zsh '
+      local -i listings=0
+      [[ "$SWITCH_CHANGE" != returns ]] \
+        || print -r -- v22.0.0 > "$HOME/.nvm/alias/default"
+      _sys_clean_running_executables() {
+        (( ++listings ))
+        case "$SWITCH_CHANGE:$listings" in
+          hides:2)
+            print -r -- v22.0.0 > "$HOME/.nvm/alias/lts/new"
+            command chmod -- 311 "$HOME/.nvm/alias/lts"
+            ;;
+          returns:1) print -r -- v22.1.0 > "$HOME/.nvm/alias/default" ;;
+          returns:2) print -r -- v22.0.0 > "$HOME/.nvm/alias/default" ;;
+        esac
+        reply=(/usr/bin/zsh)
+      }
+      _sys_clean_step_nvm_runtimes "$SWITCH_ROOT|v22.0.0"
+    '
+    chmod -- 755 "$HOME/.nvm/alias/lts"
+    rm -f "$HOME/.nvm/alias/lts/new"
+    [ "$status" -eq 1 ]
+    [ -x "$root/v22.0.0/bin/node" ]
+    [[ "$output" == *"$expected"* ]] || { printf '%s: %s\n' "$change" "$output"; false; }
+  done <<'CASES'
+hides|The confirmed nvm runtime protection could not be revalidated.
+returns|Node.js v22.0.0 is no longer superseded; it was kept.
+CASES
 }
 
 # --- Project pins of nvm runtimes --------------------------------------------
@@ -696,6 +920,99 @@ make_static_fixture() {
   [[ "$output" == *"Node.js v20.11.1 is no longer superseded; it was kept."* ]]
 }
 
+@test "sys cleanup revalidation: a repository whose name starts with a dot pins its runtime" {
+  make_pin_fixture
+  mkdir -p "$HOME/workspaces/github/me/.github"
+  printf '%s\n' 20.11.1 > "$HOME/workspaces/github/me/.github/.nvmrc"
+
+  run run_revalidation_zsh 'ZDX_VERBOSE=1 _sys_clean_plan quick'
+
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Keeping v20.11.1: pinned by ~/workspaces/github/me/.github/.nvmrc."* ]]
+  [[ "$output" != *"Node.js runtimes|"* ]]
+}
+
+@test "sys cleanup revalidation: a project directory that cannot be inspected keeps every older runtime" {
+  [ "$(id -u)" -ne 0 ] || skip "root reads every directory"
+  make_pin_fixture
+  printf '%s\n' 20.11.1 > "$PIN_PROJECT/.nvmrc"
+  local directory result
+  # Without search permission a checkout hides its pins, and without read
+  # permission each directory above it hides its checkouts.
+  local -a closed=(
+    "600 workspaces/github/me/app"
+    "300 workspaces/github/me"
+    "300 workspaces/github"
+    "300 workspaces"
+  )
+  for directory in "${closed[@]}"; do
+    chmod -- "${directory%% *}" "$HOME/${directory#* }"
+    result=0
+    assert_uninspected_pin_keeps_runtime "${directory#* }" || result=$?
+    chmod -- 755 "$HOME/${directory#* }"
+    [ "$result" -eq 0 ]
+  done
+
+  # A checkout link that leads nowhere, as with an unmounted volume.
+  rm "$PIN_PROJECT/.nvmrc"
+  ln -s "$HOME/unmounted/api" "$HOME/workspaces/github/me/api"
+  assert_uninspected_pin_keeps_runtime workspaces/github/me/api
+
+  # A pin that another project states is still the reported reason.
+  printf '%s\n' 20.11.1 > "$PIN_PROJECT/.nvmrc"
+  run run_revalidation_zsh 'ZDX_VERBOSE=1 _sys_clean_plan quick'
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Keeping v20.11.1: pinned by ~/workspaces/github/me/app/.nvmrc."* ]]
+}
+
+@test "sys cleanup revalidation: a checkout root that cannot be reached keeps every older runtime" {
+  [ "$(id -u)" -ne 0 ] || skip "root reads every directory"
+  make_pin_fixture
+  local shown result
+  mkdir -p "$HOME/closed/area/projects/github/me/app"
+  printf '%s\n' 20.11.1 > "$HOME/closed/area/projects/github/me/app/.nvmrc"
+  ln -s "$HOME/closed/area/projects" "$HOME/linked"
+  ln -s "$HOME/unmounted/projects" "$HOME/dangling"
+  for shown in closed/area/projects linked dangling; do
+    export WS_BASE_DIR="$HOME/$shown"
+    chmod -- 600 "$HOME/closed"
+    result=0
+    assert_uninspected_pin_keeps_runtime "$shown" || result=$?
+    run run_revalidation_zsh '
+      _sys_clean_step_nvm_runtimes "$HOME/.nvm/versions/node|v20.11.1"
+    '
+    chmod -- 700 "$HOME/closed"
+    [ "$result" -eq 0 ]
+    [ "$status" -eq 1 ]
+    [ -d "$HOME/.nvm/versions/node/v20.11.1" ]
+  done
+
+  # A root that is known not to be a directory pins nothing.
+  : > "$HOME/file"
+  for shown in "$HOME/closed/absent/projects" "$HOME/file" "$HOME/file/projects" \
+    relative/projects; do
+    export WS_BASE_DIR="$shown"
+    run -0 run_revalidation_zsh '_sys_clean_plan quick'
+    [ "$output" = "Node.js runtimes|$HOME/.nvm/versions/node|v20.11.1" ]
+  done
+}
+
+@test "sys cleanup revalidation: a closed directory of another user holds no project" {
+  [ "$(id -u)" -ne 0 ] || skip "root reads every directory"
+  local closed
+  for closed in /root /var/root ""; do
+    [[ -d "$closed" && ! -O "$closed" && ! -r "$closed" ]] && break
+  done
+  [ -n "$closed" ] || skip "no closed directory of another user"
+  make_pin_fixture
+  ln -s "$closed" "$HOME/workspaces/lost+found"
+
+  run run_revalidation_zsh '_sys_clean_plan quick'
+
+  [ "$status" -eq 0 ]
+  [ "$output" = "Node.js runtimes|$HOME/.nvm/versions/node|v20.11.1" ]
+}
+
 @test "sys cleanup revalidation: a linked pin file is read through its link" {
   make_pin_fixture
   mkdir -p "$HOME/workspaces/shared"
@@ -789,6 +1106,26 @@ make_static_fixture() {
   [[ "$output" == *"The confirmed Rust downloads directory was replaced; nothing was removed."* ]]
 }
 
+@test "sys cleanup revalidation: a Cargo cache replaced while it is measured keeps its new content" {
+  make_static_fixture
+  export CLEAN_SHOW_TOOLS=cargo
+  printf '#!%s\n' "$BASH" > "$TEST_MOCK_BIN/du"
+  cat >> "$TEST_MOCK_BIN/du" <<'MOCK'
+cache="${@: -1}"
+mv -- "$cache" "$cache.rotated" && mkdir -- "$cache" \
+  && printf 'fresh\n' > "$cache/fresh" || exit 91
+printf '8.0K\t%s\n' "$cache"
+MOCK
+  chmod -- 700 "$TEST_MOCK_BIN/du"
+
+  run run_revalidation_zsh 'clean-system --quick --yes'
+
+  [ "$status" -eq 1 ]
+  [ -f "$CARGO_HOME/registry/cache/fresh" ]
+  [ -f "$CARGO_HOME/registry/cache.rotated/old.crate" ]
+  [[ "$output" == *"The confirmed Cargo registry cache directory was replaced; nothing was removed."* ]]
+}
+
 @test "sys cleanup revalidation: a static step refuses a plan record without the directory identity" {
   make_static_fixture
   export CLEAN_SHOW_TOOLS=cargo,rustup
@@ -828,6 +1165,101 @@ make_static_fixture() {
     [ -d "$cache" ]
     [ -z "$(ls -A "$cache")" ]
   done
+}
+
+@test "sys cleanup revalidation: an empty static directory reports that nothing was cleaned" {
+  make_static_fixture
+  export CLEAN_SHOW_TOOLS=cargo,rustup
+  rm -r "$HOME/.cache/thumbnails/normal" "$HOME/.cache/tmp/old" \
+    "$CARGO_HOME/registry/cache/old.crate" "$RUSTUP_HOME/downloads/old.partial"
+
+  run run_revalidation_zsh 'clean-system --deep --yes'
+
+  [ "$status" -eq 0 ]
+  local label
+  for label in "Thumbnail cache" "Temporary files" "Cargo registry cache" \
+    "Rust downloads"; do
+    [[ "$output" == *"$label — current: nothing to clean"* ]]
+  done
+
+  # An empty directory that replaced the planned one is still a replacement.
+  run run_revalidation_zsh '_sys_clean_step_temp_files "$HOME/.cache/tmp|1:1"'
+
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"The confirmed Temporary files directory was replaced; nothing was removed."* ]]
+}
+
+@test "sys cleanup revalidation: a static directory that cannot be listed fails its step" {
+  [ "$(id -u)" -ne 0 ] || skip "root reads every directory"
+  make_static_fixture
+  export CLEAN_SHOW_TOOLS=cargo,rustup
+  local cache mode
+  local -a caches=("$HOME/.cache/thumbnails" "$HOME/.cache/tmp"
+    "$CARGO_HOME/registry/cache" "$RUSTUP_HOME/downloads")
+  # Without read permission, without search permission.
+  for mode in 300 600; do
+    chmod -- "$mode" "${caches[@]}"
+    run run_revalidation_zsh 'clean-system --deep --yes'
+    chmod -- 700 "${caches[@]}"
+
+    [ "$status" -eq 1 ]
+    for cache in "Thumbnail cache" "Temporary files" "Cargo registry cache" \
+      "Rust downloads"; do
+      [[ "$output" == *"The confirmed $cache directory could not be read; nothing was removed."* ]]
+    done
+    for cache in "${caches[@]}"; do
+      [ -n "$(ls -A "$cache")" ]
+    done
+  done
+}
+
+@test "sys cleanup revalidation: a static directory hidden or replaced by another object fails its step" {
+  [ "$(id -u)" -ne 0 ] || skip "root reads every directory"
+  make_static_fixture
+  export CLEAN_SHOW_TOOLS=cargo,rustup
+  local label
+
+  # Each parent loses its search permission after the plan was confirmed.
+  run run_revalidation_zsh '
+    functions[_revalidation_clean_run]="${functions[_sys_clean_run]}"
+    _sys_clean_run() {
+      builtin command chmod -- 600 "$HOME/.cache" "$CARGO_HOME/registry" \
+        "$RUSTUP_HOME" || return 91
+      _revalidation_clean_run "$@"
+    }
+    clean-system --deep --yes
+  '
+  chmod -- 700 "$HOME/.cache" "$CARGO_HOME/registry" "$RUSTUP_HOME"
+
+  [ "$status" -eq 1 ]
+  for label in "Thumbnail cache" "Temporary files" "Cargo registry cache" \
+    "Rust downloads"; do
+    [[ "$output" == *"The confirmed $label directory could not be read; nothing was removed."* ]]
+  done
+  [[ "$output" != *"nothing to clean"* ]]
+  [ -f "$HOME/.cache/thumbnails/normal/old.png" ]
+  [ -f "$HOME/.cache/tmp/old" ]
+  [ -f "$CARGO_HOME/registry/cache/old.crate" ]
+  [ -f "$RUSTUP_HOME/downloads/old.partial" ]
+
+  # A file or a link that leads nowhere is not an empty cache either.
+  mv "$HOME/.cache/tmp" "$HOME/.cache/tmp.rotated"
+  : > "$HOME/.cache/tmp"
+  run run_revalidation_zsh '_sys_clean_step_temp_files "$HOME/.cache/tmp|1:1"'
+  [ "$status" -eq 1 ]
+  [ -f "$HOME/.cache/tmp" ]
+  ln -sf "$HOME/absent" "$HOME/.cache/tmp"
+  run run_revalidation_zsh '_sys_clean_step_temp_files "$HOME/.cache/tmp|1:1"'
+  [ "$status" -eq 1 ]
+  [ -L "$HOME/.cache/tmp" ]
+
+  # A directory that is gone has nothing to clean.
+  rm "$HOME/.cache/tmp"
+  run -0 run_revalidation_zsh '
+    local -a reply=()
+    _sys_clean_static_target "Temporary files" "$HOME/.cache/tmp|1:1"
+    (( $? == 3 ))
+  '
 }
 
 @test "sys cleanup revalidation: the plan table shows a static directory without its identity" {

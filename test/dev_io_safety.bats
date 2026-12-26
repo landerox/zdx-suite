@@ -23,7 +23,8 @@ teardown() {
     _dev_state_file_fingerprint "$PWD/record" "$PWD" || return 92
     [[ "$IFS" == : && "$REPLY" == "$owned" && "$REPLY" == *:5 ]] || return 93
     _dev_run_with_timeout() {
-      [[ "$1" == 15 && "$2" == cksum ]] || return 94
+      [[ "$1" == 15 && "$2" == /*/cksum ]] || return 94
+      print -r -- injected >> "$HOME/injected"
       print -r -- "123 0"
     }
     _dev_owned_file_fingerprint "$PWD/record" && return 95
@@ -31,6 +32,9 @@ teardown() {
     [[ -z "$REPLY" && "$IFS" == : ]]
   '
   [ "$status" -eq 0 ]
+  # Both read the wrong count; a checksum that failed would print nothing.
+  [ "$(grep -c 'Could not fingerprint ' <<<"$output")" -eq 2 ]
+  [ "$(grep -c '^injected$' "$HOME/injected")" -eq 2 ]
 }
 
 @test "dev state: neither fingerprint follows a replacement between validation and open" {
@@ -822,9 +826,13 @@ EOF
 }
 
 @test "dev checks: read-only runners reject state-writing passthrough flags" {
-  run run_zsh 'cd "$DEV_PROJECT" && dev-run-ruff --fix'
-  [ "$status" -eq 2 ]
-  [[ "$output" == *"read-only"* ]]
+  local flag
+  for flag in --fix --fix-only --add-noqa --add-noqa=reason --add-ignore --add-ignore=reason; do
+    export RUFF_WRITING_FLAG="$flag"
+    run run_zsh 'cd "$DEV_PROJECT" && dev-run-ruff "$RUFF_WRITING_FLAG" -- app.py'
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"read-only; refusing mutating option: $flag"* ]]
+  done
 
   run run_zsh 'cd "$DEV_PROJECT" && dev-run-tflint --fix'
   [ "$status" -eq 2 ]
@@ -832,19 +840,23 @@ EOF
 }
 
 @test "dev checks: Ruff lint overrides a mutating project default" {
-  : > "$DEV_PROJECT/example.py"
+  printf 'source\n' > "$DEV_PROJECT/example.py"
   export RUFF_LOG="$TEST_TEMP_DIR/ruff.log"
 
+  # A project can enable fix and fix-only; each has its own disabling flag.
   cat > "$TEST_MOCK_BIN/ruff" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" > "$RUFF_LOG"
+[[ " $* " == *' --no-fix '* && " $* " == *' --no-fix-only '* ]] \
+  || printf 'rewritten\n' > example.py
 EOF
   chmod +x "$TEST_MOCK_BIN/ruff"
 
   run run_zsh 'cd "$DEV_PROJECT" && dev-run-ruff'
 
   [ "$status" -eq 0 ]
-  grep -qx 'check --no-fix --no-cache' "$RUFF_LOG"
+  [ "$(cat "$DEV_PROJECT/example.py")" = source ]
+  grep -qx 'check --no-fix --no-fix-only --no-cache' "$RUFF_LOG"
 }
 
 @test "dev checks: Ruff lint neutralizes an inherited output-file setting" {
@@ -1300,7 +1312,54 @@ MOCK
   run run_zsh 'cd "$DEV_PROJECT" && dev-run-ruff-format src/a.py && dev-run-ruff src/a.py'
 
   [ "$status" -eq 0 ]
-  [ "$(cat "$RUFF_LOG")" = $'format src/a.py\ncheck --no-fix --no-cache src/a.py' ]
+  [ "$(cat "$RUFF_LOG")" = $'format src/a.py\ncheck --no-fix --no-fix-only --no-cache src/a.py' ]
+}
+
+@test "dev checks: Ruff receives explicit inputs in a project without Python files" {
+  export RUFF_LOG="$TEST_TEMP_DIR/ruff.log"
+  cat > "$TEST_MOCK_BIN/ruff" <<'MOCK'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$RUFF_LOG"
+MOCK
+  chmod +x "$TEST_MOCK_BIN/ruff"
+
+  # The project-wide shortcut does not depend on an installed Ruff.
+  run -0 run_zsh '
+    cd "$DEV_PROJECT" || return 90
+    dev-run-ruff && dev-run-ruff --output-format=concise && dev-run-ruff-format --diff
+  '
+  [ "$(printf '%s\n' "$output" | grep -c 'No Python files found in this project')" -eq 3 ]
+  [ ! -e "$RUFF_LOG" ]
+
+  run -0 run_zsh '
+    cd "$DEV_PROJECT" || return 90
+    dev-run-ruff app.pyi && dev-run-ruff --quiet - && dev-run-ruff-format notes.ipynb \
+      && dev-run-ruff -- -script
+  '
+  [[ "$output" != *"No Python files found"* ]]
+  diff - "$RUFF_LOG" <<'LOG'
+check --no-fix --no-fix-only --no-cache app.pyi
+check --no-fix --no-fix-only --no-cache --quiet -
+format notes.ipynb
+check --no-fix --no-fix-only --no-cache -- -script
+LOG
+}
+
+@test "dev checks: Ruff treats words after the option terminator as file names" {
+  : > "$DEV_PROJECT/-foo.py"
+  export RUFF_LOG="$TEST_TEMP_DIR/ruff.log"
+  cat > "$TEST_MOCK_BIN/ruff" <<'MOCK'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$RUFF_LOG"
+MOCK
+  chmod +x "$TEST_MOCK_BIN/ruff"
+
+  run -0 run_zsh 'cd "$DEV_PROJECT" && dev-run-ruff --quiet -- -foo.py --fix'
+  [ "$(cat "$RUFF_LOG")" = 'check --no-fix --no-fix-only --no-cache --quiet -- -foo.py --fix' ]
+
+  run -2 run_zsh 'cd "$DEV_PROJECT" && dev-run-ruff --fix -- -foo.py'
+  [[ "$output" == *"refusing mutating option: --fix"* ]]
+  [ "$(wc -l < "$RUFF_LOG")" -eq 1 ]
 }
 
 @test "dev checks: clustered short flags are refused" {
@@ -1445,7 +1504,7 @@ assert_pypi_network_response_refused() {
   [ "$status" -eq 1 ]
   [[ "$output" == *"No update was applied: 1 package could not be queried or planned."* ]]
   [ "$(grep -c '^https://pypi.org/simple/$' "$DEV_NETWORK_LOG")" -eq 1 ]
-  [ "$(grep -c '^https://pypi.org/pypi/fixture-pkg/json$' "$DEV_NETWORK_LOG")" -eq 2 ]
+  [ "$(grep -c '^https://pypi.org/pypi/fixture-pkg/json$' "$DEV_NETWORK_LOG")" -eq 1 ]
   cmp "$TEST_TEMP_DIR/network-original.toml" "$DEV_PROJECT/pyproject.toml"
   [ ! -s "$HOME/network.stdout" ]
   [ ! -s "$DEV_NETWORK_UV_LOG" ]
@@ -1535,4 +1594,99 @@ assert_pypi_network_response_refused() {
   [ "$(grep -c '^https://pypi.org/pypi/fixture-pkg/json$' "$DEV_NETWORK_LOG")" -eq 1 ]
   [ ! -s "$HOME/network.stdout" ]
   [ ! -s "$MOCK_SUDO_LOG" ]
+}
+
+@test "dev PyPI: exactly 1,000 declared dependencies fit the inventory" {
+  local count
+  for count in 1000 1001; do
+    _zdx_test_python -c '
+import os, pathlib, sys
+names = ", ".join(f"\"pkg-{index}\"" for index in range(int(sys.argv[1])))
+path = pathlib.Path(os.environ["DEV_PROJECT"]) / "pyproject.toml"
+path.write_text(f"[project]\ndependencies = [{names}]\n")
+' "$count"
+    run run_zsh 'cd "$DEV_PROJECT" && _dev_pyproject_all_deps && print -r -- "count=${#reply}"'
+    if ((count == 1000)); then
+      [ "$status" -eq 0 ]
+      [[ "$output" == *"count=1000"* ]]
+    else
+      [ "$status" -eq 1 ]
+      [[ "$output" == *"larger than 1000 entries"* ]]
+    fi
+  done
+}
+
+@test "dev PyPI: a query inside a command substitution leaves no cache behind" {
+  run run_zsh '
+    _dev_pypi_download() { print -r -- "{\"info\":{\"version\":\"2.0.0\"}}" > "$2"; }
+    version=$(_dev_pypi_latest demo) || return 1
+    print -r -- "version=$version"
+  '
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"version=2.0.0"* ]]
+  [ -z "$(find "$TMPDIR" -name '*zdx-dev-pypi*')" ]
+}
+
+@test "dev PyPI: a failed prefetch is not queried a second time with retries disabled" {
+  export PYPI_CALLS="$TEST_TEMP_DIR/pypi-calls"
+  run run_zsh '
+    DEV_PYPI_RETRIES=0
+    _dev_pypi_download() { print -r -- "$1" >> "$PYPI_CALLS"; return 22; }
+    _dev_pypi_prefetch demo || return 1
+    _dev_pypi_latest demo >/dev/null && return 2
+    _dev_pypi_cache_cleanup
+  '
+  [ "$status" -eq 0 ]
+  [ "$(grep -c . "$PYPI_CALLS")" -eq 1 ]
+}
+
+@test "dev PyPI: matching a package or cache name leaves the caller's match variables" {
+  run run_zsh '
+    [[ keep-me =~ "^(keep)-(me)$" ]] || return 1
+    _dev_normalize_pkg_name pip_audit >/dev/null
+    _dev_pypi_cache_identity "$TMPDIR/zdx-dev-pypi.Abc123" "$TMPDIR" >/dev/null
+    print -r -- "$MATCH ${match[*]}"
+  '
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"keep-me keep me"* ]]
+}
+
+@test "dev PyPI: a failed cache creation stops the dependency update before any query" {
+  printf '[project]\nname = "demo"\ndependencies = ["demo>=1.0.0"]\n' \
+    > "$DEV_PROJECT/pyproject.toml"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$TEST_MOCK_BIN/uv"
+  cat > "$TEST_MOCK_BIN/mktemp" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$*" == *zdx-dev-pypi.XXXXXX && ! -e "$HOME/cache-failed" ]]; then
+  : > "$HOME/cache-failed"
+  exit 1
+fi
+exec /usr/bin/mktemp "$@"
+EOF
+  chmod +x "$TEST_MOCK_BIN/uv" "$TEST_MOCK_BIN/mktemp"
+
+  run run_zsh '
+    cd "$DEV_PROJECT" || return 90
+    _dev_pypi_check_connectivity() { return 0; }
+    _dev_pypi_download() {
+      print -r -- "$1" >> "$HOME/queries"
+      print -r -- "{\"info\":{\"version\":\"2.0.0\"}}" > "$2"
+    }
+    dev-update-deps --dry-run
+  '
+
+  [ "$status" -eq 1 ]
+  [ -e "$HOME/cache-failed" ]
+  [ ! -e "$HOME/queries" ]
+  [[ "$output" != *"specifier planned"* ]]
+  [ -z "$(find "$TMPDIR" -name '*zdx-dev-pypi*')" ]
+}
+
+@test "dev PyPI: a Turkish locale accepts an I in the random part of a cache name" {
+  use_zsh_locale tr_TR
+  mkdir -m 700 "$TMPDIR/zdx-dev-pypi.IiAbc1"
+  run run_zsh "$TEST_ZSH_LOCALE"'
+    _dev_pypi_cache_identity "$TMPDIR/zdx-dev-pypi.IiAbc1" "$TMPDIR" >/dev/null
+  '
+  [ "$status" -eq 0 ]
 }

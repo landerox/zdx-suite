@@ -182,6 +182,11 @@ _zdx_install_main() {
   local plan
   plan=$(command "$python_path" -I -S -B "$source_root/scripts/install_fs.py" plan \
     "$source_root" "$home_root" "$omz_root" "$custom_root" "$profile_root") || return $?
+  # Python runs an empty or truncated helper without an error.
+  [[ "$plan" == '{'*'}' ]] || {
+    print -u2 -r -- 'installer: scripts/install_fs.py returned no plan; restore the reviewed file.'
+    return 1
+  }
   [[ "${1-}" == --dry-run ]] && return 0
   if [[ "${1-}" != --yes ]]; then
     [[ -t 0 && -t 2 ]] || {
@@ -207,6 +212,11 @@ _zdx_install_main() {
 typeset -g _ZDX_INSTALL_SOURCED=1
 typeset -g +x _ZDX_INSTALL_SOURCED _ZDX_INSTALL_SOURCE_FILE
 if [[ "$ZSH_EVAL_CONTEXT" == toplevel ]]; then
+  # A script read from standard input also runs here, but names no file.
+  if [[ "${_ZDX_INSTALL_SOURCE_FILE:t}" != install.zsh || ! -f "$_ZDX_INSTALL_SOURCE_FILE" ]]; then
+    print -u2 -r -- 'installer: run the local scripts/install.zsh file; do not pipe it.'
+    exit 1
+  fi
   _zdx_install_main "$@"
   exit $?
 fi

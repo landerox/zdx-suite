@@ -233,10 +233,11 @@ assert_contract_matches() {
       }
 
       local update_system_specs update_apt_specs
+      local verbose_spec="--verbose[Stream tool output live and show additional detail for this run]"
       update_system_specs=$(capture_specs update-system "")
       update_apt_specs=$(capture_specs update-apt "")
-      [[ "$update_system_specs" == *"--verbose"* \
-        && "$update_apt_specs" == *"--verbose"* ]] || return 7
+      [[ "$update_system_specs" == *"$verbose_spec"* \
+        && "$update_apt_specs" == *"$verbose_spec"* ]] || return 7
 
       local owner_command owner_specs nested_owner_specs
       for owner_command in update-brew update-awscli update-starship; do

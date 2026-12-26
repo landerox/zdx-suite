@@ -1,6 +1,6 @@
 [project]
 name = "zdx-suite"
-version = "0.1.0"
+version = "0.1.1"
 description = "Interactive, fzf-powered system and project maintenance menus for Zsh — built as a drop-in for Oh My Zsh."
 readme = "README.md"
 requires-python = ">=3.14"
@@ -9,7 +9,7 @@ license-files = ["LICENSE"]
 
 [dependency-groups]
 dev = [
-    "commitizen>=4.20.1",
+    "commitizen>=4.21.1",
     "pip-audit>=2.10.1",
     "pre-commit>=4.7.0",
 ]
@@ -24,7 +24,7 @@ package = false
 
 [tool.commitizen]
 name = "cz_conventional_commits"
-version = "0.1.0"
+version = "0.1.1"
 tag_format = "$version"
 version_files = [
     "pyproject.toml:^version",

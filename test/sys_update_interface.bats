@@ -29,6 +29,23 @@ teardown() {
   [[ "$output" == *"nvm is installed but is not loaded in this shell."* ]]
 }
 
+@test "sys update interface: a program named nvm is not a loaded installation" {
+  printf '#!%s\nprintf "%%s\\n" "$*" >>"$HOME/nvm.executed"\n' "$BASH" >"$TEST_MOCK_BIN/nvm"
+  chmod -- 700 "$TEST_MOCK_BIN/nvm"
+  run run_zsh '
+    source "$ZSH_CUSTOM/functions/sys-menu.zsh"
+    path=("$TEST_MOCK_BIN")
+    _sys_step_applies update-node && return 90
+    _sys_menu_entry "Update Node.js" update-node "Install the latest LTS release."
+    sys-menu update-node
+  '
+
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"  ○ Update Node.js (missing: loaded nvm)|"* ]]
+  [[ "$output" == *"nvm is installed but is not loaded in this shell."* ]]
+  [ ! -e "$HOME/nvm.executed" ]
+}
+
 @test "sys update interface: nvm annotation changes when the existing installation is loaded" {
   run run_zsh '
     source "$ZSH_CUSTOM/functions/sys-menu.zsh"

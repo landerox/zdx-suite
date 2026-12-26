@@ -182,6 +182,108 @@ EOF
   [ -z "$output" ]
 }
 
+@test "sys: a bounded probe returns at its deadline while a descendant holds its output" {
+  _zdx_test_prepare_monotonic_clock
+  # The tool succeeds at once; its child keeps the inherited stdout open.
+  cat > "$TEST_MOCK_BIN/lingering-tool" <<'MOCK'
+#!/usr/bin/env bash
+sleep 40 2>/dev/null 3>&- &
+printf '%s\n' "$!" > "$HOME/lingering.pid"
+printf 'started\n'
+MOCK
+  chmod +x "$TEST_MOCK_BIN/lingering-tool"
+
+  run run_zsh '
+    source "$TEST_MONOTONIC_CLOCK_FILE" || exit 90
+    local started="" ended="" out=""
+    local -i rc=0
+    started=$(_zdx_test_monotonic_ns) || exit 91
+    out=$(_sys_run_bounded_probe 1 64 "$TEST_MOCK_BIN/lingering-tool" </dev/null) \
+      || rc=$?
+    ended=$(_zdx_test_monotonic_ns) || exit 92
+    builtin kill -KILL "$(<"$HOME/lingering.pid")" 2>/dev/null
+    print -r -- "rc=$rc out=$out returned-first=$(( ended - started < 20000000000 ))"
+  '
+  [ "$status" -eq 0 ]
+  [ "$output" = "rc=124 out= returned-first=1" ]
+}
+
+@test "sys: a bounded probe reports an interruption before an oversized output" {
+  run run_zsh '
+    local code="" out=""
+    local -i rc
+    for code in 130 143 3; do
+      rc=0
+      out=$(_sys_run_bounded_probe 5 8 zsh -fc \
+        "emulate -R zsh; print -r -- output-is-too-large; exit $code" </dev/null) \
+        || rc=$?
+      print -r -- "${code}=${rc}:${out}"
+    done
+  '
+  [ "$status" -eq 0 ]
+  [ "$output" = $'130=130:\n143=143:\n3=1:' ]
+}
+
+@test "sys: a bounded probe can keep the output of a status that reports a result" {
+  # shellcheck disable=SC2016  # Zsh expands this code, not Bash.
+  run run_zsh '
+    local code="" out=""
+    local -i rc
+    for code in 0 1 100 130 131 143; do
+      rc=0
+      out=$(_sys_run_bounded_probe --merge-stderr --any-status 5 64 zsh -fc \
+        "emulate -R zsh; print -u2 -r -- listed; exit $code" </dev/null) || rc=$?
+      print -r -- "${code}=${rc}:${out}"
+    done
+    # An oversized list must not read as the status that means no updates.
+    rc=0
+    out=$(_sys_run_bounded_probe --any-status 5 8 zsh -fc \
+      "emulate -R zsh; print -r -- output-is-too-large; exit 1" </dev/null) || rc=$?
+    print -r -- "large=${rc}:${out}"
+  '
+  [ "$status" -eq 0 ]
+  [ "$output" = $'0=0:listed\n1=1:listed\n100=100:listed\n130=130:\n131=131:listed\n143=143:\nlarge=125:' ]
+}
+
+@test "sys: a bounded probe that could not run never reads as a result of its program" {
+  run run_zsh '
+    zmodload() { [[ "$*" != *zsh/datetime* ]] && builtin zmodload "$@"; }
+    _sys_run_bounded_probe 5 64 print listed
+    print -r -- "plain=$?"
+    _sys_run_bounded_probe --any-status 5 64 print listed
+    print -r -- "any-status=$?"
+  '
+  [ "$status" -eq 0 ]
+  [ "$output" = $'plain=1\nany-status=125' ]
+
+  # A builtin runs under the Zsh watchdog, which needs a marker file.
+  printf '#!/bin/sh\nexit 1\n' > "$TEST_MOCK_BIN/mktemp"
+  chmod -- 755 "$TEST_MOCK_BIN/mktemp"
+  run run_zsh '
+    local layer
+    for layer in core standalone; do
+      [[ "$layer" == core ]] || unfunction _zdx_run_with_timeout || return 90
+      _sys_run_bounded_probe 5 64 print listed
+      print -r -- "$layer plain=$?"
+      _sys_run_bounded_probe --any-status 5 64 print listed
+      print -r -- "$layer any-status=$?"
+    done
+  '
+  [ "$status" -eq 0 ]
+  [ "$output" = $'core plain=1\ncore any-status=125\nstandalone plain=1\nstandalone any-status=125' ]
+}
+
+@test "sys: a bounded probe passes stdin through and forwards its output byte for byte" {
+  export PROBE_CAT
+  PROBE_CAT=$(type -P cat)
+  printf 'a\000b\n\n' > "$HOME/input"
+  run run_zsh '
+    _sys_run_bounded_probe 5 5 "$PROBE_CAT" < "$HOME/input" > "$HOME/output"
+  '
+  [ "$status" -eq 0 ]
+  cmp "$HOME/input" "$HOME/output"
+}
+
 @test "sys: _sys_run_bounded_probe can merge stderr within the same bound" {
   run run_zsh '
     _sys_run_bounded_probe --merge-stderr 2 64 \
@@ -240,6 +342,32 @@ EOF
 
   [ "$status" -eq 0 ]
   [ "$output" = $'zdx-usable:0:\nzdx-missing:1:\nzdx-open:3:world-writable executable\nzdx-windows:3:Windows executable\n../escape:2:\ngit:3:Command Line Tools placeholder\ndarwin-drive:0' ]
+}
+
+@test "sys: a tool behind a PATH entry that leaves a link with .. is usable" {
+  mkdir -p "$HOME/versions/current" "$HOME/versions/tools" "$HOME/opt"
+  ln -s "$HOME/versions/current" "$HOME/opt/app"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$HOME/versions/tools/zdx-dotted"
+  chmod 755 "$HOME/versions/tools/zdx-dotted"
+
+  # shellcheck disable=SC2016  # Zsh expands this code, not Bash.
+  run run_zsh '
+    # The text opt/app/../tools reads as opt/tools, which does not exist.
+    path=("$HOME/opt/app/../tools" $path)
+    _SYS_CAPABILITIES=(os linux environment native)
+    _SYS_CAPABILITIES_READY=1
+    local REPLY
+    local -a reply
+    _sys_tool_program zdx-dotted
+    print -r -- "$?:${reply[1]:-}"
+    # Later checks resolve links, so the path must keep its meaning for them.
+    [[ "$REPLY" -ef "$HOME/versions/tools/zdx-dotted" ]] || return 91
+    [[ "${REPLY:A}" -ef "$HOME/versions/tools/zdx-dotted" ]] || return 92
+    _sys_update_program_state "$REPLY"
+  '
+
+  [ "$status" -eq 0 ]
+  [ "$output" = "0:" ]
 }
 
 @test "sys: privilege resolver uses direct access or the sudo recorder" {
@@ -389,10 +517,9 @@ EOF
     timeout() { return 127; }
     gtimeout() { return 127; }
     path=(\${path:#*coreutils*})
-    command() {
-      [[ \"\$1\" == -v && ( \"\$2\" == timeout || \"\$2\" == gtimeout ) ]] \
-        && return 1
-      builtin command \"\$@\"
+    whence() {
+      [[ \"\$1\" == -p && \"\${@[-1]}\" == (timeout|gtimeout) ]] && return 1
+      builtin whence \"\$@\"
     }
     _sys_run_with_timeout 1 sleep 5
   "

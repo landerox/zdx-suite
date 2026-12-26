@@ -12,7 +12,7 @@ execution or changing the supported-platform claim.
 
 ## Select a bounded acceptance case
 
-Read **Real-host acceptance** in [roadmap](../../../docs/roadmap.md),
+Read **Platform acceptance** in [roadmap](../../../docs/roadmap.md),
 **Residual-risk priorities** in
 [security assessment](../../../docs/security-assessment.md), and the affected
 suite contract's platform and validation limits. Read the corresponding

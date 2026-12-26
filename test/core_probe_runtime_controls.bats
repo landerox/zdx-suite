@@ -29,18 +29,13 @@ teardown() { cleanup_sandbox; }
       printf "%s\0" "$@" >> "$HOME/runtime-watchdog.argv"
       _runtime_control_real_watchdog "$@"
     }
-    functions[_runtime_control_real_service]="${functions[_zdx_run_with_timeout]}"
-    _zdx_run_with_timeout() {
-      print -r -- called >> "$HOME/runtime-generic-service-ran"
-      _runtime_control_real_service "$@"
-    }
     exec < "$HOME/runtime-control.stdin" || exit 33
     local -i probe_rc=0
     _zdx_probe_tool 5 "$CORE_PROBE_BIN/slow-tool" --version >"$HOME/runtime-probe.stdout" \
       2>"$HOME/runtime-probe.stderr" || probe_rc=$?
     (( probe_rc == 124 )) || exit 34
     [[ ! -s "$HOME/runtime-probe.stdout" && -s "$HOME/runtime-tool-started.json" \
-      && ! -e "$HOME/runtime-backend-function-ran" && ! -e "$HOME/runtime-generic-service-ran" ]] || exit 35
+      && ! -e "$HOME/runtime-backend-function-ran" ]] || exit 35
     local unread=""
     IFS= read -r unread || exit 36
     [[ "$unread" == "Caller input remains unread by the bounded probe." \

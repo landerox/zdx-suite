@@ -6,9 +6,52 @@
 # Loaded by the development-only agent hook dispatcher and check wrapper.
 # Safe to re-source; defines private helpers only and never loads user config.
 #
-if [[ -n "${_ZDX_AGENT_CHECKS_SOURCED:-}" ]]; then
+if [[ -n "${_ZDX_AGENT_CHECKS_SOURCED:-}" ]] \
+  && (( ${+functions[_zdx_agent_gate_current]} )); then
+  typeset -g +x _ZDX_AGENT_CHECKS_SOURCED
   return 0 2>/dev/null || exit 0
 fi
+
+# >>> zdx-primitive owner-only-write
+# Private: true when only its owner and root can write an object with this
+# owner, group and mode. Group write access passes only on an object of the
+# current user, and only for a group that lets no other account in:
+# - Linux: the current user is its only member. Debian, Ubuntu and Fedora give
+#   every user such a group and the umask 002, so new files are group-writable.
+#   /etc/passwd and /etc/group must name both, which excludes network accounts.
+# - macOS: admin (80), the group of Homebrew's directories. Its members can
+#   already become root.
+# Access control lists are not read. Usage: _zdx_agent_owner_only_write UID GID MODE
+_zdx_agent_owner_only_write() {
+  emulate -L zsh
+  setopt extended_glob
+  local uid="${1-}" gid="${2-}" mode="${3-}"
+  [[ "$uid" == <-> && "$gid" == <-> && "$mode" == <-> ]] || return 1
+  (( (mode & 8#22) != 0 )) || return 0
+  (( (mode & 8#22) == 8#20 && uid == EUID && EUID != 0 )) || return 1
+  case "${OSTYPE:-}" in
+    darwin*) (( gid == 80 )); return ;;
+    linux*) ;;
+    *) return 1 ;;
+  esac
+  [[ -r /etc/passwd && -r /etc/group ]] || return 1
+  local -a accounts=(${(f)"$(</etc/passwd)"}) entries=() names=() members=()
+  local -a malformed=()
+  names=(${(M)accounts:#[^:]#:[^:]#:${EUID}(|:*)})
+  members=(${(M)accounts:#[^:]#:[^:]#:[^:]#:${gid}(|:*)})
+  entries=(${(M)${(f)"$(</etc/group)"}:#[^:]#:[^:]#:${gid}(|:*)})
+  # A record that lacks its name or a field, or has one too many, proves nothing.
+  accounts=($names $members)
+  malformed=(${accounts:#[^:]##(:[^:]#)(#c6)} ${entries:#[^:]##(:[^:]#)(#c3)})
+  (( ${#names} && ${#entries} && ! ${#malformed} )) || return 1
+  # Its members are the accounts that have it as primary group and those listed.
+  names=(${names%%:*})
+  members=(${members%%:*} ${(s:,:)${(j:,:)entries##*:}})
+  (( ${#members} )) || return 1
+  members=(${members:|names})
+  (( ${#members} == 0 ))
+}
+# <<< zdx-primitive owner-only-write
 
 # Same resolver as the core; kept local to avoid sourcing executable user config.
 _zdx_agent_resolve_trusted_dir() {
@@ -46,7 +89,8 @@ _zdx_agent_resolve_trusted_dir() {
       parent_state=()
       zstat -LH parent_state -- "${resolved:-/}" 2>/dev/null || return 1
       (( parent_state[uid] == root_state[uid] || parent_state[uid] == EUID )) \
-        && (( (parent_state[mode] & 8#22) == 0 )) || return 1
+        && _zdx_agent_owner_only_write "${parent_state[uid]}" \
+          "${parent_state[gid]}" "${parent_state[mode]}" || return 1
     fi
     link_text="${link_state[link]-}"
     [[ -n "$link_text" ]] || return 1
@@ -54,9 +98,15 @@ _zdx_agent_resolve_trusted_dir() {
     pending=("${(@s:/:)link_text}" "${pending[@]}")
   done
   [[ -n "$resolved" ]] || resolved=/
-  [[ "$resolved" == "${requested:A}" && -d "$resolved" && ! -L "$resolved" ]] \
-    || return 1
-  REPLY="$resolved"
+  local canonical="${requested:A}"
+  if [[ "$resolved" != "$canonical" ]]; then
+    # A volume that ignores letter case, such as APFS, reports its stored
+    # spelling. Accept only that difference, and only for the same directory.
+    () { local LC_ALL=C; [[ "${resolved:l}" == "${canonical:l}" ]] } \
+      && [[ "$resolved" -ef "$canonical" ]] || return 1
+  fi
+  [[ -d "$resolved" && ! -L "$resolved" ]] || return 1
+  REPLY="$canonical"
 }
 
 # Validate canonical directories through root, allowing a root-owned sticky /tmp.
@@ -72,10 +122,10 @@ _zdx_agent_directory_safe() {
     [[ -d "$directory" && ! -L "$directory" ]] \
       && zstat -LH metadata -- "$directory" 2>/dev/null || return 1
     (( metadata[uid] == EUID || metadata[uid] == root_metadata[uid] )) || return 1
-    if (( (metadata[mode] & 8#22) != 0 )); then
-      (( metadata[uid] == root_metadata[uid] \
+    _zdx_agent_owner_only_write "${metadata[uid]}" "${metadata[gid]}" \
+      "${metadata[mode]}" \
+      || (( metadata[uid] == root_metadata[uid] \
         && (metadata[mode] & 8#1002) == 8#1002 )) || return 1
-    fi
     [[ "$directory" == / ]] && break
     directory="${directory:h}"
   done
@@ -240,7 +290,7 @@ _zdx_agent_quick_check() {
       fi
     fi
     case "$file" in
-      functions.zsh|functions/*-common.zsh) primitives=1 ;;
+      functions.zsh|functions/*-common.zsh|agent-tools/hooks/checks.zsh) primitives=1 ;;
     esac
     case "$file" in
       functions.zsh|zdx-suite.plugin.zsh|functions/zdx-*.zsh|completions/_zdx*|scripts/command-surface.zsh)
@@ -374,4 +424,5 @@ _zdx_agent_gate_current() {
     "$state_dir/gate.json" >/dev/null 2>&1
 }
 
-typeset -g +x _ZDX_AGENT_CHECKS_SOURCED=1
+typeset -g _ZDX_AGENT_CHECKS_SOURCED=1
+typeset -g +x _ZDX_AGENT_CHECKS_SOURCED

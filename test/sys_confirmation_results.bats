@@ -1,5 +1,6 @@
 #!/usr/bin/env bats
-# Shared confirmation protocol and the seven non-update consumer mappings.
+# Shared confirmation protocol, the seven non-update consumer mappings and the
+# cleanup mode prompt.
 # Returned stops are finite models; picker 130 denotes Esc, not SIGINT.
 # shellcheck disable=SC2016,SC2030,SC2031
 
@@ -28,7 +29,7 @@ _sys_remove_disabled_snap_revisions() {
   reply=(1 0 0)
 }
 _sys_run_with_timeout() {
-  [[ "$*" == '5 journalctl --disk-usage' ]] || return 97
+  [[ "$*" == "5 $TEST_MOCK_BIN/journalctl --disk-usage" ]] || return 97
   print -r -- 'Archived and active journals take up 1.0M in the file system.'
 }
 _sys_privilege_authorize() { reply=(); return 0; }
@@ -40,7 +41,7 @@ _sys_processes_validate_signal_target() { [[ "$1" == 424242 ]]; }
 _sys_processes_fingerprint() { printf 'process\t424242\t%s\tfixture-start\tfixture-worker\n' "$EUID"; }
 _sys_processes_fingerprint_matches() { return 0; }
 _sys_processes_signal_validated() { print -r -- signal >> "$F506_CASE_DIR/mutation.actual"; }
-_sys_ports_record_is_current() { return 0; }
+_sys_ports_signal_target_matches() { return 0; }
 ZSH
   local tool
   for tool in snap journalctl sudo systemctl launchctl ps kill; do
@@ -268,6 +269,35 @@ MOCK
 @test "sys confirmation: ports consumer preserves decline errors and returned stops" {
   has_util_linux_script || skip 'util-linux script is required for the isolated terminal guard'
   f506_consumer_matrix ports
+}
+
+@test "sys confirmation: the cleanup mode prompt separates a decline from a failed read" {
+  has_util_linux_script || skip 'util-linux script is required for the isolated terminal guard'
+  local row name code answer expected
+  # The first read meets the terminal's real end of input. The others are modeled.
+  for row in 'eof|||1' 'decline|0|c|0' 'interrupt|130||130' 'terminate|143||143'; do
+    IFS='|' read -r name code answer expected <<< "$row"
+    f506_case "mode-$name"
+    export F506_READ_CODE="$code" F506_READ_ANSWER="$answer"
+    f506_pty_observe '
+      [[ -z "$F506_READ_CODE" ]] || read() {
+        [[ "$*" == "-r choice" ]] || { builtin read "$@"; return; }
+        choice="$F506_READ_ANSWER"
+        return "$F506_READ_CODE"
+      }
+      clean-system
+    '
+    f506_status "$expected"
+    [ ! -e "$F506_CASE_DIR/mutation.actual" ]
+    if [ "$name" = decline ]; then
+      grep -Fq 'Cancelled.' "$F506_CASE_DIR/stderr"
+    else
+      run grep -Fq 'Cancelled.' "$F506_CASE_DIR/stderr"
+      [ "$status" -eq 1 ]
+    fi
+  done
+  grep -Fq 'The cleanup mode could not be read; pass --quick or --deep.' \
+    "$F506_ROOT/mode-eof/stderr"
 }
 
 @test "sys confirmation: missing terminal fails closed before asking or mutation" {

@@ -1,6 +1,6 @@
 # ZDX documentation
 
-ZDX 0.1.0 has one launcher and two suites. Run `zdx` to open the launcher, `zdx sys --help` to list the [25 System commands](user-guide.md#system-suite-sys-menu) or `zdx dev --help` to list the [26 Developer commands](user-guide.md#developer-suite-dev-menu).
+ZDX 0.1.1 has one launcher and two suites. Run `zdx` to open the launcher, `zdx sys --help` to list the [25 System commands](user-guide.md#system-suite-sys-menu) or `zdx dev --help` to list the [26 Developer commands](user-guide.md#developer-suite-dev-menu).
 
 ## Using ZDX
 

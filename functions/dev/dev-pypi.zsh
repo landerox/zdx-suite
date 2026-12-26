@@ -3,7 +3,7 @@
 # Dev PyPI: PEP 503 normalization, pyproject parsing, and PyPI version queries
 # =============================================================================
 #
-# Loaded by dev-menu.zsh after dev-common.zsh.
+# Loaded by dev-menu.zsh after dev-common.zsh and dev-state.zsh.
 # Safe to re-source; defines functions only.
 #
 
@@ -21,9 +21,11 @@ unset _DEV_PYPI_SOURCED
 
 # stdout: the normalized name, or nothing when the input is unusable.
 _dev_normalize_pkg_name() {
-  # The `##` repetition operator below requires extended globbing, scoped to
-  # this function so the caller's options are untouched.
-  setopt LOCAL_OPTIONS EXTENDED_GLOB
+  # The `##` repetition operator below requires extended globbing.
+  emulate -L zsh
+  setopt EXTENDED_GLOB
+  local MATCH="" MBEGIN=0 MEND=0
+  local -a match=() mbegin=() mend=()
   # Regex ranges such as [A-Za-z] follow the locale's collation, and :l can
   # fold non-ASCII letters; PEP 508 names are ASCII only.
   local LC_ALL=C
@@ -251,22 +253,25 @@ _dev_pyproject_all_deps() {
   _dev_require_python_toml || return $?
 
   local main_output dev_output optional_output
+  # An empty section would split into one empty word and take a place in the
+  # inventory limit.
   main_output=$(_dev_pyproject_main_deps) || return $?
-  local -a candidates=("${(@f)main_output}")
+  local -a candidates=()
+  [[ -n "$main_output" ]] && candidates=("${(@f)main_output}")
   if (( ${#candidates[@]} > 1000 )); then
     _dev_error "Refusing a dependency inventory larger than 1000 entries."
     return 1
   fi
 
   dev_output=$(_dev_pyproject_dev_deps) || return $?
-  candidates+=("${(@f)dev_output}")
+  [[ -n "$dev_output" ]] && candidates+=("${(@f)dev_output}")
   if (( ${#candidates[@]} > 1000 )); then
     _dev_error "Refusing a dependency inventory larger than 1000 entries."
     return 1
   fi
 
   optional_output=$(_dev_pyproject_optional_deps) || return $?
-  candidates+=("${(@f)optional_output}")
+  [[ -n "$optional_output" ]] && candidates+=("${(@f)optional_output}")
   if (( ${#candidates[@]} > 1000 )); then
     _dev_error "Refusing a dependency inventory larger than 1000 entries."
     return 1
@@ -325,6 +330,10 @@ _dev_pypi_cache_identity() {
   local cache_dir="$1"
   local cache_root="$2"
   local literal="${cache_dir:a}"
+  local MATCH="" MBEGIN=0 MEND=0
+  local -a match=() mbegin=() mend=()
+  # mktemp names the random part in ASCII, which may hold I or i.
+  local LC_ALL=C
 
   if [[ "$literal" != "${cache_dir:A}" || "${literal:h}" != "${cache_root:A}" \
     || ! -d "$literal" || -L "$literal" \
@@ -412,16 +421,22 @@ _dev_pypi_cache_init() {
   local root_identity
   root_identity=$(_dev_pypi_temp_root_identity "$cache_root") || return 1
 
+  # A stopped step keeps its status, so no caller takes it for a failed query.
   local cache_dir
+  local -i init_rc=0
   cache_dir=$(command mktemp -d \
     "${cache_root}/zdx-dev-pypi.XXXXXX" 2>/dev/null) || {
+    init_rc=$?
     _dev_error "Could not create a temporary PyPI cache directory."
+    (( init_rc == 130 || init_rc == 143 )) && return "$init_rc"
     return 1
   }
 
   command chmod -- 700 "$cache_dir" 2>/dev/null || {
+    init_rc=$?
     _dev_error "Could not make the temporary PyPI cache private."
     command rmdir -- "$cache_dir" 2>/dev/null
+    (( init_rc == 130 || init_rc == 143 )) && return "$init_rc"
     return 1
   }
 
@@ -648,11 +663,22 @@ _dev_pypi_download() {
     if [[ "$limit_blocks" != <-> ]] || (( limit_blocks > 40960 )); then
       builtin ulimit -HS -f 40960 2>/dev/null || exit 125
     fi
-    command curl -q --proto '=https' --proto-redir '=https' \
+    # exec keeps the transfer a direct child of the calling shell, which an
+    # interrupted prefetch stops with it.
+    exec command curl -q --proto '=https' --proto-redir '=https' \
       -sSL --fail --max-time "$DEV_PYPI_TIMEOUT" \
       --max-filesize 20971520 \
       -o "$body_file" -- "$url"
   ) 2>/dev/null
+}
+
+# Ends a query step that stopped with <status>. An interruption keeps it; any
+# other failure marks the package, so this run does not query it again.
+# Usage: _dev_pypi_query_failed <cache-file> <status>
+_dev_pypi_query_failed() {
+  (( $2 == 130 || $2 == 143 )) && return "$2"
+  _dev_pypi_cache_validate && : >| "${1}.failed" 2>/dev/null
+  return 1
 }
 
 # stdout: the latest published version string for a package.
@@ -666,9 +692,22 @@ _dev_pypi_latest() {
   pkg=$(_dev_normalize_pkg_name "$raw_name") || return 1
   _dev_debug "PyPI query: raw='$raw_name' normalized='$pkg'"
 
-  _dev_pypi_cache_init || return 1
+  # A cache first created inside a command substitution or a worker is known
+  # only there, so that call removes it before it returns.
+  if [[ -z "$_DEV_PYPI_CACHE_DIR" ]] && (( ZSH_SUBSHELL )); then
+    _dev_pypi_cache_init || return $?
+    {
+      _dev_pypi_latest "$raw_name"
+    } always {
+      _dev_pypi_cache_cleanup
+    }
+    return
+  fi
+  _dev_pypi_cache_init || return $?
 
   local cache_file="${_DEV_PYPI_CACHE_DIR}/${pkg}"
+  # One failed query per invocation spends the configured retries once.
+  [[ -e "${cache_file}.failed" ]] && return 1
   if [[ -e "$cache_file" || -L "$cache_file" ]]; then
     if ! _dev_pypi_cache_file_identity "$cache_file" >/dev/null; then
       _dev_error "Refusing an unsafe PyPI cache entry for $pkg."
@@ -681,14 +720,17 @@ _dev_pypi_latest() {
 
   local body_file body_identity
   body_file=$(command mktemp "${_DEV_PYPI_CACHE_DIR}/body.XXXXXX" 2>/dev/null) \
-    || return 1
+    || { _dev_pypi_query_failed "$cache_file" $?; return }
   command chmod -- 600 "$body_file" 2>/dev/null || {
+    local -i mode_rc=$?
     command rm -f -- "$body_file" 2>/dev/null
-    return 1
+    _dev_pypi_query_failed "$cache_file" "$mode_rc"
+    return
   }
   body_identity=$(_dev_pypi_cache_file_identity "$body_file") || {
     command rm -f -- "$body_file" 2>/dev/null
-    return 1
+    _dev_pypi_query_failed "$cache_file" 1
+    return
   }
 
   # The JSON reply is read by the run's metadata interpreter, which the
@@ -801,24 +843,25 @@ print(version)
           _dev_pypi_cache_validate || return 1
 
           local version_file
+          local -i publish_rc=0
           version_file=$(command mktemp \
             "${_DEV_PYPI_CACHE_DIR}/.version.XXXXXX" 2>/dev/null) \
-            || return 1
-          command chmod -- 600 "$version_file" 2>/dev/null || {
-            command rm -f -- "$version_file" 2>/dev/null
-            return 1
-          }
-          print -r -- "$version" > "$version_file" || {
-            command rm -f -- "$version_file" 2>/dev/null
-            return 1
-          }
-
-          # Linking is an atomic no-clobber publication. A concurrent worker
-          # that won the same package key simply supplies the cache entry.
-          command ln -- "$version_file" "$cache_file" 2>/dev/null
-          command rm -f -- "$version_file" 2>/dev/null
+            || publish_rc=$?
+          if (( ! publish_rc )); then
+            # Linking is an atomic no-clobber publication. A concurrent worker
+            # that won the same package key simply supplies the cache entry.
+            command chmod -- 600 "$version_file" 2>/dev/null \
+              && print -r -- "$version" > "$version_file" \
+              && command ln -- "$version_file" "$cache_file" 2>/dev/null
+            publish_rc=$?
+            local -i finish_rc=0
+            _dev_state_link_finish "$version_file" 2>/dev/null || finish_rc=$?
+            (( finish_rc == 130 || finish_rc == 143 )) && publish_rc=$finish_rc
+          fi
+          (( publish_rc == 130 || publish_rc == 143 )) && return "$publish_rc"
           if ! _dev_pypi_cache_file_identity "$cache_file" >/dev/null; then
-            return 1
+            _dev_pypi_query_failed "$cache_file" "$publish_rc"
+            return
           fi
           command cat -- "$cache_file"
           return $?
@@ -834,7 +877,8 @@ print(version)
     done
 
     _dev_debug "All retries exhausted for $pkg"
-    return 1
+    _dev_pypi_query_failed "$cache_file" 1
+    return
   } always {
     local current_body_identity=""
     current_body_identity=$(
@@ -856,7 +900,7 @@ _dev_pypi_prefetch() {
   local -a packages=("$@")
   local -i max_jobs=DEV_PYPI_JOBS
 
-  _dev_pypi_cache_init || return 1
+  _dev_pypi_cache_init || return $?
 
   local -a pids=()
   local package pid
@@ -871,7 +915,8 @@ _dev_pypi_prefetch() {
       if (( ${#pids[@]} >= max_jobs )); then
         wait "${pids[1]}" 2>/dev/null
         worker_rc=$?
-        pids=("${pids[@]:1}")
+        # A trapped signal ends `wait` early; a running worker stays tracked.
+        builtin kill -0 "${pids[1]}" 2>/dev/null || pids=("${pids[@]:1}")
         (( worker_rc == 130 || worker_rc == 143 )) && return "$worker_rc"
       fi
     done
@@ -879,12 +924,17 @@ _dev_pypi_prefetch() {
     while (( ${#pids[@]} )); do
       wait "${pids[1]}" 2>/dev/null
       worker_rc=$?
-      pids=("${pids[@]:1}")
+      builtin kill -0 "${pids[1]}" 2>/dev/null || pids=("${pids[@]:1}")
       (( worker_rc == 130 || worker_rc == 143 )) && return "$worker_rc"
     done
   } always {
+    # A shell does not forward TERM to its foreground child, and the transfer
+    # is one: hold the worker so it starts no other, then stop both.
     for pid in "${pids[@]}"; do
-      builtin kill "$pid" 2>/dev/null
+      builtin kill -STOP "$pid" 2>/dev/null
+      command pkill -TERM -P "$pid" 2>/dev/null
+      builtin kill -TERM "$pid" 2>/dev/null
+      builtin kill -CONT "$pid" 2>/dev/null
     done
     for pid in "${pids[@]}"; do
       wait "$pid" 2>/dev/null

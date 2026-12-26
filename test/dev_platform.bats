@@ -448,15 +448,22 @@ EOF
 @test "dev platform: Windows launchers on the WSL PATH count as missing tools" {
   : > "$DEV_PROJECT/README.md"
 
-  # zsh `hash` stands in for the appended Windows PATH, so nothing is created
-  # under a real /mnt drive.
+  # A sandbox directory stands in for the Windows drive, so nothing is created
+  # under a real /mnt.
+  export WINDOWS_BIN="$TEST_TEMP_DIR/windows/Program Files"
+  mkdir -p "$WINDOWS_BIN"
+  local tool
+  for tool in markdownlint npx; do
+    printf '#!/usr/bin/env bash\nexit 97\n' > "$WINDOWS_BIN/$tool"
+    chmod +x "$WINDOWS_BIN/$tool"
+  done
   run run_zsh '
     cd "$DEV_PROJECT"
     OSTYPE=linux-gnu
     DEV_ALLOW_EPHEMERAL=1
     _dev_host_wsl_version() { REPLY=wsl2; return 0; }
-    hash markdownlint=/mnt/c/Users/demo/AppData/Roaming/npm/markdownlint
-    hash npx="/mnt/c/Program Files/nodejs/npx"
+    _dev_path_on_windows_drive() { [[ "$1" == "$WINDOWS_BIN"/* ]]; }
+    path=("$WINDOWS_BIN" $path)
 
     _dev_have_command markdownlint && return 11
     _dev_have_command npx && return 12
@@ -471,7 +478,7 @@ EOF
   [ "$status" -eq 0 ]
   [[ "$output" == *"  ○ Lint Markdown (missing: markdownlint)|dev-run-markdownlint|Check Markdown style."* ]]
   [[ "$output" == *"require_status=1"* ]]
-  [[ "$output" == *"markdownlint on PATH is a Windows program: /mnt/c/Users/demo/AppData/Roaming/npm/markdownlint"* ]]
+  [[ "$output" == *"markdownlint on PATH is a Windows program: $WINDOWS_BIN/markdownlint"* ]]
   [[ "$output" == *"Install a Linux markdownlint inside WSL."* ]]
   [[ "$output" == *"run_status=1"* ]]
 
@@ -483,10 +490,171 @@ EOF
     _dev_host_wsl_version() { REPLY=wsl2; return 0; }
     _dev_have_command markdownlint || return 1
     _dev_host_wsl_version() { REPLY=""; return 1; }
-    hash npx="/mnt/c/Program Files/nodejs/npx"
+    _dev_path_on_windows_drive() { [[ "$1" == "$WINDOWS_BIN"/* ]]; }
+    path=("$WINDOWS_BIN" $path)
     _dev_have_command npx
   '
   [ "$status" -eq 0 ]
+}
+
+@test "dev platform: WSL rejects a Windows program on any drive letter and by .exe name" {
+  mkdir -p "$TEST_TEMP_DIR/win" "$TEST_TEMP_DIR/links"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$TEST_TEMP_DIR/win/tool"
+  cp "$TEST_TEMP_DIR/win/tool" "$TEST_TEMP_DIR/win/az.EXE"
+  chmod +x "$TEST_TEMP_DIR/win/tool" "$TEST_TEMP_DIR/win/az.EXE"
+  # A link whose own name ends in .exe, and one that leads to such a file.
+  ln -s "$TEST_TEMP_DIR/win/tool" "$TEST_TEMP_DIR/links/docker.exe"
+  ln -s "$TEST_TEMP_DIR/win/az.EXE" "$TEST_TEMP_DIR/links/az"
+  # opt/app/../links reads as opt/links, but the link leads elsewhere.
+  mkdir -p "$TEST_TEMP_DIR/app" "$TEST_TEMP_DIR/opt"
+  ln -s "$TEST_TEMP_DIR/app" "$TEST_TEMP_DIR/opt/app"
+  ln -s "$TEST_TEMP_DIR/win/az.EXE" "$TEST_TEMP_DIR/links/bq"
+  run run_zsh '
+    OSTYPE=linux-gnu
+    _dev_host_wsl_version() { REPLY=wsl2; return 0; }
+    local REPLY candidate
+    for candidate in /mnt/C/Tools/gcloud /mnt/D/nodejs/npx \
+      "$TEST_TEMP_DIR/links/docker.exe" "$TEST_TEMP_DIR/links/az" \
+      "$TEST_TEMP_DIR/opt/app/../links/bq"; do
+      _dev_command_unusable gcloud "$candidate"
+      print -r -- "${candidate:t} $? $REPLY"
+    done
+    _dev_command_unusable gcloud "$TEST_TEMP_DIR/win/tool"
+    print -r -- "native $?"
+  '
+  [ "$status" -eq 0 ]
+  [ "$output" = "gcloud 0 windows
+npx 0 windows
+docker.exe 0 windows
+az 0 windows
+bq 0 windows
+native 1" ]
+}
+
+@test "dev platform: a program installed or moved after Zsh listed its commands is found" {
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$HOME/later"
+  chmod -- 755 "$HOME/later"
+  run run_zsh '
+    [[ -z "${commands[late-tool]-}" ]] || return 90
+    command cp "$HOME/later" "$TEST_MOCK_BIN/late-tool" || return 91
+    [[ -z "${commands[late-tool]-}" ]] || return 92
+    local REPLY=kept
+    _dev_have_command late-tool || return 93
+    [[ "$REPLY" == kept ]] || return 94
+    _dev_require_command late-tool || return 95
+    _dev_external_command late-tool || return 96
+    print -r -- "$REPLY"
+
+    # The table can still name the place that a program left.
+    command cp "$HOME/later" "$TEST_MOCK_BIN/fzf" || return 97
+    hash fzf="$HOME/removed/fzf"
+    _dev_have_command fzf || return 98
+    path=("$HOME")
+    hash fzf="$HOME/removed/fzf"
+    _dev_have_command fzf && return 99
+    fzf() { return 0; }
+    _dev_have_command fzf
+  '
+  [ "$status" -eq 0 ]
+  [ "$output" = "$TEST_MOCK_BIN/late-tool" ]
+}
+
+@test "dev platform: a directory named like a tool does not hide the program after it on PATH" {
+  mkdir -p "$HOME/tools/ruff" "$HOME/later"
+  printf '#!/usr/bin/env bash\nprintf "program %%s\\n" "$*"\n' > "$HOME/later/ruff"
+  chmod -- 755 "$HOME/later/ruff"
+  run run_zsh '
+    path=("$HOME/tools" "$HOME/later" $path)
+    # The table of commands names the directory, which is executable too.
+    [[ "${commands[ruff]}" == "$HOME/tools/ruff" ]] || return 90
+    _dev_external_command ruff || return 91
+    print -r -- "$REPLY"
+    _dev_run_with_timeout 5 ruff --version || return 92
+    path=("$HOME/tools")
+    _dev_have_command ruff
+  '
+  [ "$status" -eq 1 ]
+  [ "$output" = "$HOME/later/ruff
+program --version" ]
+}
+
+@test "dev platform: a tool below a relative PATH entry runs, and is the program that ZDX checks" {
+  mkdir -p "$DEV_PROJECT/node_modules/tools" "$DEV_PROJECT/bin" "$HOME/later"
+  printf '#!/usr/bin/env bash\nprintf "project %%s\\n" "$*"\n' \
+    > "$DEV_PROJECT/node_modules/tools/ruff"
+  printf '#!/usr/bin/env bash\nexit 97\n' > "$HOME/later/ruff"
+  printf '#!/usr/bin/env bash\nexit 130\n' > "$DEV_PROJECT/bin/fzf"
+  printf 'x = 1\n' > "$DEV_PROJECT/example.py"
+  chmod -- 755 "$DEV_PROJECT/node_modules/tools/ruff" "$HOME/later/ruff"
+  run run_zsh '
+    cd "$DEV_PROJECT" || return 90
+    # Zsh leaves a relative entry out of its commands table, so the table names
+    # the later program although PATH selects the first one.
+    path=(./node_modules/tools "$HOME/later" $path)
+    [[ "${commands[ruff]}" == "$HOME/later/ruff" ]] || return 91
+    _dev_external_command ruff || return 92
+    print -r -- "${REPLY#$PWD/}"
+    dev-run-ruff example.py 2>&1
+    _dev_run_with_timeout 5 ruff --version
+
+    path=(bin $path)
+    local mode=""
+    for mode in 755 777; do
+      chmod -- "$mode" bin/fzf || return 93
+      dev-menu > "$HOME/menu.out" 2>&1
+      print -r -- "$mode menu=$?"
+      command grep -F "Any user can write" "$HOME/menu.out"
+    done
+    true
+  '
+  [ "$status" -eq 0 ]
+  local -a expected=(
+    'node_modules/tools/ruff'
+    'project check --no-fix --no-fix-only --no-cache example.py'
+    'project --version'
+    '755 menu=0'
+    '777 menu=1'
+  )
+  local line
+  for line in "${expected[@]}"; do
+    printf '%s\n' "$output" | grep -Fxq -- "$line" || { echo "missing: $line"; return 1; }
+  done
+  [[ "$output" == *"Any user can write "*"/project/bin/fzf, so ZDX does not run it."* ]]
+}
+
+@test "dev platform: tool ownership follows a PATH entry that leaves a link with .." {
+  mkdir -p "$TEST_TEMP_DIR/tfenv/current" "$TEST_TEMP_DIR/tfenv/bin" "$TEST_TEMP_DIR/opt"
+  ln -s "$TEST_TEMP_DIR/tfenv/current" "$TEST_TEMP_DIR/opt/tfenv"
+  local tool
+  for tool in tfenv terraform tflint; do
+    printf '#!/usr/bin/env bash\nexit 0\n' > "$TEST_TEMP_DIR/tfenv/bin/$tool"
+    chmod -- 755 "$TEST_TEMP_DIR/tfenv/bin/$tool"
+  done
+  mkdir -p "$TEST_TEMP_DIR/later"
+  printf '#!/usr/bin/env bash\nexit 97\n' > "$TEST_TEMP_DIR/later/terraform"
+  chmod -- 755 "$TEST_TEMP_DIR/later/terraform"
+  run run_zsh '
+    local -a host_path=($path)
+    # The text opt/tfenv/../bin reads as opt/bin, which does not exist.
+    path=("$TEST_TEMP_DIR/opt/tfenv/../bin")
+    _dev_detect_terraform_manager || return 91
+    [[ "$(_dev_tflint_resolved_path)" -ef "$TEST_TEMP_DIR/tfenv/bin/tflint" ]] || return 92
+
+    # A relative entry names the same programs.
+    builtin cd -q -- "$TEST_TEMP_DIR/tfenv" || return 95
+    path=(./bin)
+    [[ "$(_dev_detect_terraform_manager)" == tfenv ]] || return 96
+    [[ "$(_dev_tflint_resolved_path)" -ef "$TEST_TEMP_DIR/tfenv/bin/tflint" ]] || return 97
+
+    # Zsh leaves that entry out of its table of commands. Filling the table
+    # would make a later terraform the one that this shell runs.
+    setopt NO_HASH_CMDS
+    path=("$TEST_TEMP_DIR/opt/tfenv/../bin" "$TEST_TEMP_DIR/later" $host_path)
+    [[ "$(_dev_detect_terraform_manager)" == tfenv ]] || return 93
+    terraform || return 94
+  '
+  [ "$status" -eq 0 ]
+  [ "$output" = tfenv ]
 }
 
 @test "dev platform: DrvFs mode refusals on WSL explain the supported remedies" {
@@ -560,8 +728,43 @@ EOF
   chmod -- 755 "$DEV_PROJECT"
 
   [ "$status" -eq 1 ]
-  [[ "$output" == *"Refusing a group/world-writable project directory"* ]]
+  [[ "$output" == *"Refusing a project directory that other users can write: $DEV_PROJECT."*"chmod -- go-w $DEV_PROJECT"* ]]
   [[ "$output" == *"Windows drive (DrvFs)"* ]]
+}
+
+# --- Group write access -------------------------------------------------------
+
+@test "dev platform: a project and an environment written under umask 002 are used when the group is private" {
+  printf 'version = 3.12.1\n' > "$DEV_PROJECT/pyvenv.cfg"
+  printf '#!/bin/sh\nexit 0\n' > "$DEV_PROJECT/runner"
+  local accounts expected probe='
+    cd "$DEV_PROJECT" || return 90
+    _dev_write_directory_identity "$PWD" "project directory" >/dev/null 2>&1
+    print -rn -- "publish=$? "
+    _dev_preview_exec_snapshot "$PWD/runner"
+    print -rn -- "runner=$? "
+    TMPDIR="$PWD"
+    _dev_temp_root_identity "$TMPDIR" >/dev/null 2>&1
+    print -r -- "workspace=$?"
+  '
+  # Control: nothing is group-writable. A host that already rejects this tree,
+  # for example because another user owns an ancestor, cannot judge the groups.
+  chmod -- 755 "$DEV_PROJECT" "$DEV_PROJECT/runner"
+  use_test_accounts private
+  run run_zsh "$probe"
+  [ "$status" -eq 0 ]
+  [ "$output" = 'publish=0 runner=0 workspace=0' ] \
+    || skip "this host rejects an owner-writable tree here: $output"
+
+  chmod -- 775 "$DEV_PROJECT" "$DEV_PROJECT/runner"
+  for accounts in private shared; do
+    use_test_accounts "$accounts"
+    run run_zsh "$probe"
+    [ "$status" -eq 0 ]
+    expected='publish=0 runner=0 workspace=0'
+    [[ "$accounts" == private ]] || expected='publish=1 runner=1 workspace=1'
+    [ "$output" = "$expected" ]
+  done
 }
 
 # --- macOS ------------------------------------------------------------------
@@ -868,12 +1071,16 @@ EOF
 
   # On WSL a Windows-only markdownlint marks its row; a Linux build does not.
   : > "$DEV_PROJECT/README.md"
+  mkdir "$HOME/windows"
+  printf '#!/usr/bin/env bash\nexit 97\n' > "$HOME/windows/markdownlint"
+  chmod +x "$HOME/windows/markdownlint"
   run run_platform_zsh '
     cd "$DEV_PROJECT"
     OSTYPE=linux-gnu
     DEV_ALLOW_EPHEMERAL=0
     _dev_host_wsl_version() { REPLY=wsl2; return 0; }
-    hash markdownlint=/mnt/c/Users/demo/AppData/Roaming/npm/markdownlint
+    _dev_path_on_windows_drive() { [[ "$1" == "$HOME/windows/"* ]]; }
+    path=("$HOME/windows" $path)
     _dev_menu_rows
   '
 
@@ -893,4 +1100,120 @@ EOF
 
   [ "$status" -eq 0 ]
   printf '%s\n' "$output" | grep -Fq '  Lint Markdown|dev-run-markdownlint|'
+}
+
+@test "dev platform: a Windows launcher in node_modules is skipped on WSL" {
+  : > "$DEV_PROJECT/README.md"
+  mkdir -p "$DEV_PROJECT/node_modules/.bin"
+  printf '#!/usr/bin/env bash\necho "Windows launcher ran"\n' \
+    > "$DEV_PROJECT/node_modules/launcher.exe"
+  chmod +x "$DEV_PROJECT/node_modules/launcher.exe"
+  ln -s ../launcher.exe "$DEV_PROJECT/node_modules/.bin/markdownlint"
+  printf '#!/usr/bin/env bash\necho "Linux markdownlint ran"\n' \
+    > "$TEST_MOCK_BIN/markdownlint"
+  chmod +x "$TEST_MOCK_BIN/markdownlint"
+
+  run run_zsh '
+    cd "$DEV_PROJECT"
+    OSTYPE=linux-gnu
+    _dev_host_wsl_version() { REPLY=wsl2; return 0; }
+    dev-run-markdownlint
+  '
+
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Linux markdownlint ran"* ]]
+  [[ "$output" != *"Windows launcher ran"* ]]
+  [[ "$output" == *"node_modules/.bin/markdownlint is a Windows program"* ]]
+
+  # The menu mark agrees with the runner. Only the mock directory supplies
+  # programs here, so a host markdownlint cannot answer for the launcher.
+  local probe='
+    cd "$DEV_PROJECT"
+    OSTYPE=linux-gnu
+    DEV_ALLOW_EPHEMERAL=0
+    _dev_host_wsl_version() { REPLY=wsl2; return 0; }
+    path=("$TEST_MOCK_BIN")
+    _dev_node_tool_available markdownlint
+  '
+  run run_zsh "$probe"
+  [ "$status" -eq 0 ]
+  rm "$TEST_MOCK_BIN/markdownlint"
+  run run_zsh "$probe"
+  [ "$status" -eq 1 ]
+}
+
+@test "dev platform: a Windows launcher in the project environment is skipped on WSL" {
+  mkdir -p "$DEV_PROJECT/.venv/bin"
+  printf '%s\n' '[project]' 'dependencies = ["ruff>=1.0"]' \
+    > "$DEV_PROJECT/pyproject.toml"
+  : > "$DEV_PROJECT/stubs.pyi"
+  # An interpreter that passes the environment check, lacks the ruff module
+  # and verifies the shebang of the fallback executable with the host Python.
+  {
+    printf '#!%s\n' "$BASH"
+    cat <<'PYTHON'
+case "$1" in
+  *.exe) printf 'ran\n' >> "$HOME/windows-runs"; exit 0 ;;
+esac
+case "$3" in
+  *submodule_search_locations*) exit 1 ;;
+  *header.startswith*) exec "$HOST_PYTHON" -I -S "${@:2}" ;;
+esac
+PYTHON
+  } > "$DEV_PROJECT/.venv/bin/python"
+  printf '#!%s\n' "$DEV_PROJECT/.venv/bin/python" \
+    > "$DEV_PROJECT/.venv/bin/runner.exe"
+  chmod -- 755 "$DEV_PROJECT/.venv/bin/python" "$DEV_PROJECT/.venv/bin/runner.exe"
+  ln -s runner.exe "$DEV_PROJECT/.venv/bin/ruff"
+  HOST_PYTHON=$(_zdx_test_python_path)
+  export HOST_PYTHON
+
+  run run_zsh '
+    cd "$DEV_PROJECT" || return 91
+    OSTYPE=linux-gnu
+    _dev_host_wsl_version() { REPLY=wsl2; return 0; }
+    _dev_menu_probe_project_executable ruff && print -r -- menu-offers-it
+    dev-run-ruff stubs.pyi
+  '
+  [ "$status" -ne 0 ]
+  [ ! -e "$HOME/windows-runs" ]
+  [[ "$output" == *".venv/bin/ruff is a Windows program"* ]]
+  [[ "$output" != *"Using the exact project executable"* ]]
+  [[ "$output" != *menu-offers-it* ]]
+
+  # The same environment off WSL keeps the executable.
+  run run_zsh '
+    cd "$DEV_PROJECT" || return 91
+    OSTYPE=linux-gnu
+    _dev_host_wsl_version() { return 1; }
+    _dev_menu_probe_project_executable ruff || return 92
+    dev-run-ruff stubs.pyi || return 1
+  '
+  # A sandbox path with a space does not fit a shebang, so this control checks
+  # which program was selected and not its result.
+  [ "$status" -ne 92 ]
+  [[ "$output" == *"Using the exact project executable: .venv/bin/ruff"* ]]
+}
+
+@test "dev platform: the placeholder hint keeps the first reason without a second query" {
+  # The first query reports no developer directory; a later one would be
+  # interrupted.
+  cat > "$TEST_MOCK_BIN/xcode-select" <<'EOF'
+#!/usr/bin/env bash
+printf 'query\n' >> "$HOME/queries"
+[[ $(wc -l < "$HOME/queries") -eq 1 ]] || exit 143
+exit 1
+EOF
+  chmod +x "$TEST_MOCK_BIN/xcode-select"
+
+  run run_zsh '
+    cd "$DEV_PROJECT"
+    OSTYPE=darwin23.0
+    hash git=/usr/bin/git
+    _dev_require_command git
+  '
+
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"xcode-select --install"* ]]
+  [ "$(wc -l < "$HOME/queries" | tr -d ' ')" -eq 1 ]
 }

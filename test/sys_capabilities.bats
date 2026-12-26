@@ -99,6 +99,43 @@ teardown() {
   grep -Fq "sys:sys-info completed in" "$HOME/timed.err"
 }
 
+@test "sys capabilities: the cold menu, a cleanup and a JSON report take one snapshot each" {
+  export SNAPSHOT_LOG="$HOME/snapshots"
+  mkdir -p "$HOME/.cache/tmp"
+  : > "$HOME/.cache/tmp/old"
+  printf '#!%s\nexit 0\n' "$BASH" > "$TEST_MOCK_BIN/jq"
+  chmod -- 755 "$TEST_MOCK_BIN/jq"
+  local invocation expected
+  for invocation in sys-menu 'clean-system --quick --dry-run' \
+    'sys-menu clean-system --quick --dry-run' 'sys-info --json' 'sys-wsl --json'; do
+    # The host is made a native one, where sys-wsl does not apply.
+    expected=0
+    [[ "$invocation" != sys-wsl* ]] || expected=1
+    export SNAPSHOT_INVOCATION="$invocation"
+    : > "$SNAPSHOT_LOG"
+    # shellcheck disable=SC2016  # Zsh expands this code, not Bash.
+    run run_zsh '
+      source "$ZSH_CUSTOM/functions/sys-menu.zsh" || exit 90
+      functions[_snapshot_refresh]="${functions[_sys_capabilities_refresh]}"
+      _sys_capabilities_refresh() {
+        print -r -- snapshot >> "$SNAPSHOT_LOG"
+        _snapshot_refresh
+      }
+      # No cleanup tool of this host takes part.
+      functions[_snapshot_available]="${functions[_sys_tool_available]}"
+      _sys_tool_available() { [[ "$1" == (fzf|jq) ]] && _snapshot_available "$1"; }
+      _sys_info_json() { _sys_has_capability os:linux; return 0; }
+      _sys_wsl_detect() { return 1; }
+      ${=SNAPSHOT_INVOCATION}
+    '
+    [ "$status" -eq "$expected" ]
+    [ "$(cat "$SNAPSHOT_LOG")" = snapshot ] || {
+      printf '%s: %s snapshots\n' "$invocation" "$(wc -l < "$SNAPSHOT_LOG")" >&2
+      return 1
+    }
+  done
+}
+
 @test "sys capabilities: native Linux selects independent backends" {
   run run_zsh '
     _sys_detect_os() { print -r -- "linux"; }

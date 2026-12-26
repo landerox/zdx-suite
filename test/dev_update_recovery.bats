@@ -74,6 +74,9 @@ run_hook_update() {
     _dev_exact_project_python_tool_runner() {
       reply=("$TEST_MOCK_BIN/pre-commit")
     }
+    if [[ -n "${PUBLISH_STATUS:-}" ]]; then
+      _dev_update_publish_snapshot() { return "$PUBLISH_STATUS"; }
+    fi
     if [[ "${AGGREGATE_UPDATE:-0}" == 1 ]]; then
       _dev_delegate_sys() { return 0; }
       dev-update-deps() { _dev_update_pypi_ready; }
@@ -146,6 +149,12 @@ run_hook_update() {
   [ "$status" -eq 130 ]
   grep -q 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' "$DEV_PROJECT/.pre-commit-config.yaml"
   if grep -q '^hooks:install-hooks ' "$UPDATE_LOG"; then return 1; fi
+
+  # Nor does an interrupted publication start the installed hooks.
+  export AUTOUPDATE_STATUS=0 PUBLISH_STATUS=143
+  run run_hook_update
+  [ "$status" -eq 143 ]
+  if grep -Eq '^hooks:(install|run) ' "$UPDATE_LOG"; then return 1; fi
 }
 
 @test "dev recovery: Git HTTP stall controls do not leak into the caller" {
@@ -185,6 +194,8 @@ run_hook_update() {
   '
   [ "$status" -eq 1 ]
   [[ "$output" == *"dev-menu dev-clean-all --dry-run"* ]]
+  # Inapplicable previews never turn a plain failure into a partial one.
+  [[ "$output" == *"Full maintenance dry run failed: the only preview failed."* ]]
 }
 
 @test "dev recovery: aggregate continues independent backends and lists exact retries" {

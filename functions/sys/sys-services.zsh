@@ -28,6 +28,7 @@ _sys_services_usage() {
   print -u2 -r -- '  sys-services -h|--help'
   print -u2 -r -- ''
   print -u2 -r -- '--list emits TSV: service<TAB>backend<TAB>id<TAB>state<TAB>detail<TAB>description.'
+  print -u2 -r -- '<SERVICE> is the exact ID from --list: a systemd unit with its .service suffix, or a launchd label.'
   print -u2 -r -- "systemd actions use least-privilege sudo; launchd actions target the job in this user's gui or user domain."
   print -u2 -r -- 'On launchd, --stop sends SIGTERM and keeps the job loaded, so --start works again; launchd restarts a KeepAlive job.'
   print -u2 -r -- '-y/--yes bypasses only confirmation; validation and state revalidation always run.'
@@ -42,23 +43,26 @@ _sys_services_safe_text() {
   print -r -- "${(V)value}"
 }
 
+# REPLY: the vetted executable of a service manager on PATH, past any alias or
+# function. State probes and the actions that need no sudo use it.
+# Usage: _sys_services_program <systemd|launchd>
+_sys_services_program() {
+  local service_backend="$1" manager_tool=systemctl
+  local -a reply=()
+  [[ "$service_backend" == launchd ]] && manager_tool=launchctl
+  _sys_tool_program "$manager_tool" || {
+    _sys_error "The $service_backend backend requires $manager_tool${reply[1]:+, not a ${reply[1]}}."
+    return 1
+  }
+}
+
 _sys_services_backend() {
-  local service_backend
+  local service_backend REPLY
   service_backend=$(_sys_capability_value service_manager) || return 1
 
   case "$service_backend" in
-    systemd)
-      if ! command -v systemctl &>/dev/null; then
-        _sys_error "The systemd backend requires systemctl."
-        return 1
-      fi
-      print -r -- "$service_backend"
-      ;;
-    launchd)
-      if ! command -v launchctl &>/dev/null; then
-        _sys_error "The launchd backend requires launchctl."
-        return 1
-      fi
+    systemd|launchd)
+      _sys_services_program "$service_backend" || return 1
       print -r -- "$service_backend"
       ;;
     unavailable)
@@ -87,6 +91,9 @@ _sys_services_validate_id() {
   local service_id="${2:-}"
   _sys_services_validate_id_generic "$service_id" || return 2
 
+  # Unit names and launchd labels are ASCII; other locales put other letters
+  # in these ranges, and Turkish collation leaves I and i out.
+  local LC_ALL=C
   case "$service_backend" in
     systemd)
       # systemd escapes unit-name bytes as \xNN, for example in the
@@ -106,7 +113,7 @@ _sys_services_validate_id() {
 _sys_services_systemd_records() {
   local service_output
   service_output=$(
-    _sys_run_with_timeout 5 \
+    _sys_run_native_probe 5 1048576 \
       systemctl list-units --type=service --all --plain \
       --no-legend --no-pager 2>/dev/null
   ) || return $?
@@ -136,7 +143,7 @@ _sys_services_launchd_records() {
   local -a match=() mbegin=() mend=()
   local service_output
   service_output=$(
-    _sys_run_with_timeout 5 launchctl list 2>/dev/null
+    _sys_run_native_probe 5 1048576 launchctl list 2>/dev/null
   ) || return $?
 
   local line process_pid exit_code service_id active_state detail
@@ -164,7 +171,7 @@ _sys_services_launchd_domain() {
   local service_id="${1:-}" domain_name
   [[ -n "$service_id" ]] || return 2
   for domain_name in "gui/${EUID}" "user/${EUID}"; do
-    if _sys_run_with_timeout 3 \
+    if _sys_run_native_probe 3 1048576 \
       launchctl print "$domain_name/$service_id" >/dev/null 2>&1; then
       print -r -- "$domain_name"
       return 0
@@ -209,7 +216,7 @@ _sys_services_state() {
     systemd)
       local state_output
       state_output=$(
-        _sys_run_with_timeout 5 systemctl show --no-pager \
+        _sys_run_native_probe 5 65536 systemctl show --no-pager \
           --property=LoadState \
           --property=ActiveState \
           --property=SubState \
@@ -293,6 +300,7 @@ _sys_services_show() {
     _sys_error "Invalid service identifier: $service_id"
     return 2
   }
+  _sys_capabilities_refresh_for_command || return 1
   local service_backend
   service_backend=$(_sys_services_backend) || return $?
   _sys_services_validate_id "$service_backend" "$service_id" || {
@@ -323,14 +331,17 @@ _sys_services_execute_systemd() {
   local action_name="$1"
   local service_id="$2"
   local expected_state="$3"
+  local REPLY service_program
 
   if (( EUID == 0 )); then
-    _sys_info "Operation: systemctl $action_name -- $service_id"
+    _sys_services_program systemd || return 1
+    service_program="$REPLY"
+    _sys_info "Operation: $(_sys_display_escape "$service_program") $action_name -- $service_id"
     _sys_services_state_matches "$expected_state" || {
       _sys_action_failure "$?" "Service state changed before execution; no action was run."
       return $?
     }
-    command systemctl "$action_name" -- "$service_id" >&2 || {
+    "$service_program" "$action_name" -- "$service_id" >&2 || {
       _sys_action_failure "$?" "systemctl $action_name failed for $service_id."
       return $?
     }
@@ -340,6 +351,8 @@ _sys_services_execute_systemd() {
       _sys_error "sudo is required to control systemd service $service_id."
       return 1
     fi
+    # sudo resolves the name through its own secure_path, so a program that
+    # only the caller's PATH selects never runs as root.
     _sys_info "Privileged operation: sudo -n systemctl $action_name -- $service_id"
     _sys_services_state_matches "$expected_state" || {
       _sys_action_failure "$?" "Service state changed before requesting privilege; no action was run."
@@ -370,6 +383,9 @@ _sys_services_execute_launchd() {
   _sys_services_validate_state "$expected_state" || return 2
   local -a state_fields=("${(@ps:\t:)expected_state}")
   local service_target="${state_fields[7]}/${service_id}"
+  local REPLY service_program
+  _sys_services_program launchd || return 1
+  service_program="$REPLY"
   local -a launchctl_command=()
   # stop signals the running job and keeps it loaded; bootout would unload it,
   # and a later kickstart could not find it again.
@@ -382,13 +398,13 @@ _sys_services_execute_launchd() {
     *)       return 2 ;;
   esac
 
-  _sys_info "Operation: launchctl ${(j: :)launchctl_command}"
+  _sys_info "Operation: $(_sys_display_escape "$service_program") ${(j: :)launchctl_command}"
   _sys_services_state_matches "$expected_state" || {
     _sys_action_failure "$?" "Service state changed before launchctl execution; no action was run."
     return $?
   }
 
-  command launchctl "${launchctl_command[@]}" >&2
+  "$service_program" "${launchctl_command[@]}" >&2
 }
 
 _sys_services_mutate() {
@@ -405,6 +421,7 @@ _sys_services_mutate() {
     return 2
   }
 
+  _sys_capabilities_refresh_for_command || return 1
   local service_backend
   service_backend=$(_sys_services_backend) || return $?
   _sys_services_validate_id "$service_backend" "$service_id" || {
@@ -418,6 +435,9 @@ _sys_services_mutate() {
     return $?
   }
   _sys_info "Planned operation: $action_name $service_backend service $service_id."
+  # The action is an ASCII keyword; a Turkish locale would capitalize i as İ.
+  local action_label=""
+  () { local LC_ALL=C; action_label="${action_name:u}" }
 
   if (( ! assume_yes )); then
     if [[ ! -t 0 || ! -t 2 ]]; then
@@ -425,7 +445,7 @@ _sys_services_mutate() {
       return 1
     fi
     local -i confirmation_rc=0
-    _sys_confirm "${action_name:u} $service_backend service '$service_id'?" || confirmation_rc=$?
+    _sys_confirm "$action_label $service_backend service '$service_id'?" || confirmation_rc=$?
     case "$confirmation_rc" in
       0) ;;
       1) _sys_info "Cancelled. No service action was run."; return 0 ;;
@@ -453,12 +473,15 @@ _sys_services_mutate() {
       ;;
   esac
 
-  _sys_success "${action_name:u} completed for $service_id."
+  _sys_success "$action_label completed for $service_id."
 }
 
 _sys_services_interactive() {
   local REPLY
-  if ! command -v fzf &>/dev/null; then
+  _sys_capabilities_refresh_for_command || return 1
+  # The action of the selected row reuses this snapshot.
+  local -i _SYS_DISPATCH_CAPABILITIES_FRESH=1
+  if ! _sys_tool_available fzf; then
     _sys_error "fzf is required for the interactive service browser."
     _sys_dim "Run sys-services --list to inspect records without a picker."
     return 1
@@ -561,6 +584,7 @@ sys-services() {
         _sys_error "--list must be the only argument."
         return 2
       }
+      _sys_capabilities_refresh_for_command || return 1
       local records_output
       records_output=$(_sys_services_records) || return $?
       if [[ -n "$records_output" ]]; then

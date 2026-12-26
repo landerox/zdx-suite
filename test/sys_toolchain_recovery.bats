@@ -400,6 +400,121 @@ EOF
   [[ "$output" == *"uv updated through Homebrew: 1.2.3 → 1.2.4."* ]]
 }
 
+# Records <directory> below <config home> as the standalone installation of uv.
+# Usage: write_uv_receipt <directory> [config home]
+write_uv_receipt() {
+  local config="${2:-$HOME/.config}/uv"
+  mkdir -p "$config"
+  printf '{"binaries":["uv","uvx"],"install_layout":"flat","install_prefix":"%s","modify_path":true,"version":"1.2.3"}\n' \
+    "$1" > "$config/uv-receipt.json"
+}
+
+write_standalone_uv() {
+  cat > "$TEST_MOCK_BIN/uv" <<'EOF'
+#!/usr/bin/env zsh
+[[ "$*" != 'self update' ]] || print -r -- self-update >> "$TOOLCHAIN_LOG"
+print -r -- 'uv 1.2.3'
+EOF
+  chmod +x "$TEST_MOCK_BIN/uv"
+}
+
+@test "sys toolchain: only the uv that its own installer recorded updates itself" {
+  write_standalone_uv
+  local program='
+    local -i applies=0
+    local -a reply=()
+    _sys_step_applies update-uv-system || applies=$?
+    _sys_step_exec update-uv-system || return $?
+    print -r -- "applies:$applies outcome:${reply[1]}"
+  '
+
+  # A package manager leaves no receipt, and a standalone copy that was
+  # removed leaves the receipt of another directory.
+  local receipt
+  for receipt in absent stale; do
+    [ "$receipt" = absent ] || write_uv_receipt "$HOME/.local/bin"
+    run run_zsh "$program"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"applies:1 outcome:skipped"* ]]
+    [[ "$output" == *"Update it using the same method you originally used to install it."* ]]
+    [ ! -s "$TOOLCHAIN_LOG" ]
+  done
+
+  # A brace in the directory name is not part of the receipt's structure.
+  mkdir "$HOME/uv}tools"
+  cp "$TEST_MOCK_BIN/uv" "$HOME/uv}tools/uv"
+  write_uv_receipt "$HOME/uv}tools"
+  # Neither is one in a string with an escaped quote.
+  local text
+  for text in '' '\"' '\"}{{'; do
+    [ -z "$text" ] || printf '{"note":"%s",%s\n' "$text" \
+      "$(sed 's/^{//' "$HOME/.config/uv/uv-receipt.json")" > "$HOME/receipt"
+    [ -z "$text" ] || mv -f "$HOME/receipt" "$HOME/.config/uv/uv-receipt.json"
+    run run_zsh 'path=("$HOME/uv}tools" $path); '"$program"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"applies:0 outcome:current"* ]] || { printf '%s: %s\n' "$text" "$output"; false; }
+  done
+
+  # uv looks below XDG_CONFIG_HOME first. An older layout records the parent
+  # of the bin directory.
+  export XDG_CONFIG_HOME="$HOME/xdg"
+  for receipt in "$TEST_MOCK_BIN" "${TEST_MOCK_BIN%/*}"; do
+    write_uv_receipt "$receipt" "$XDG_CONFIG_HOME"
+    : > "$TOOLCHAIN_LOG"
+    run run_zsh "$program"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"applies:0 outcome:current"* ]]
+    [ "$(cat "$TOOLCHAIN_LOG")" = self-update ]
+  done
+}
+
+@test "sys toolchain: a uv receipt that cannot be read in full blocks the uv step" {
+  write_standalone_uv
+  export XDG_CONFIG_HOME="$HOME/xdg"
+  local receipt="$XDG_CONFIG_HOME/uv/uv-receipt.json" complete state
+  # uv reads only the first receipt it finds, so this one never decides.
+  write_uv_receipt "$TEST_MOCK_BIN"
+  write_uv_receipt "$TEST_MOCK_BIN" "$XDG_CONFIG_HOME"
+  complete=$(cat "$receipt")
+  for state in empty cut cut-after-object cut-with-brace cut-with-quote cut-in-string escaped \
+    long directory unreadable unsearchable hidden; do
+    case "$state" in
+      empty) : > "$receipt" ;;
+      cut) printf '%s\n' "${complete%,*}" > "$receipt" ;;
+      cut-after-object) printf '%s\n' "${complete%\}},\"source\":{\"name\":\"uv\"}" > "$receipt" ;;
+      cut-with-brace) printf '{"note":"}",%s\n' "${complete:1:${#complete}-2}" > "$receipt" ;;
+      cut-with-quote) printf '{"note":"\\"",%s\n' "${complete:1:${#complete}-2}" > "$receipt" ;;
+      cut-in-string) printf '%s,"note":"}\n' "${complete%\}}" > "$receipt" ;;
+      escaped) write_uv_receipt "$TEST_MOCK_BIN\\u0000" "$XDG_CONFIG_HOME" ;;
+      long) printf '{"padding":"%20000s",%s\n' '' "${complete#\{}" > "$receipt" ;;
+      directory) rm -- "$receipt" && mkdir -- "$receipt" ;;
+      unreadable)
+        rmdir -- "$receipt"
+        write_uv_receipt "$TEST_MOCK_BIN" "$XDG_CONFIG_HOME"
+        # Root reads every file.
+        [ "$(id -u)" -ne 0 ] || break
+        chmod -- 000 "$receipt"
+        ;;
+      unsearchable) chmod -- 000 "${receipt%/*}" ;;
+      hidden) chmod -- 000 "$XDG_CONFIG_HOME" ;;
+    esac
+    # The step stays in the plan, so that the other updates still run.
+    run run_zsh '
+      local -i applies=0 update_rc=0
+      local -a reply=()
+      _sys_step_applies update-uv-system || applies=$?
+      _sys_step_exec update-uv-system || update_rc=$?
+      print -r -- "applies:$applies update:$update_rc ${reply[1]-}"
+    '
+    chmod -- 700 "$XDG_CONFIG_HOME"
+    chmod -- 700 "${receipt%/*}"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"applies:0 update:1 blocked"* ]] || { printf '%s: %s\n' "$state" "$output" >&2; false; }
+    [[ "$output" == *"The uv installation receipt is unreadable or incomplete: $receipt"* ]]
+    [ ! -s "$TOOLCHAIN_LOG" ]
+  done
+}
+
 @test "sys toolchain: uv self-update requires a successful version probe" {
   cat > "$TEST_MOCK_BIN/uv" <<'EOF'
 #!/usr/bin/env zsh
@@ -411,6 +526,7 @@ print -r -- 'uv 1.2.3'
 exit 42
 EOF
   chmod +x "$TEST_MOCK_BIN/uv"
+  write_uv_receipt "$TEST_MOCK_BIN"
   run run_zsh 'update-uv-system'
   [ "$status" -eq 1 ]
   [ "$(cat "$TOOLCHAIN_LOG")" = self-update ]

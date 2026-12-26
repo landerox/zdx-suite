@@ -9,7 +9,8 @@
 #
 
 if [[ -n "${_DEV_UPDATE_PRECOMMIT_SOURCED:-}" ]] \
-  && (( ${+functions[_dev_precommit_sanitize_plan]} && ${+functions[dev-update-precommit]} )); then
+  && (( ${+functions[_dev_precommit_sanitize_plan]} && ${+functions[_dev_precommit_tag_commit]} \
+    && ${+functions[dev-update-precommit]} )); then
   typeset -g +x _DEV_UPDATE_PRECOMMIT_SOURCED
   return 0 2>/dev/null || exit 0
 fi
@@ -20,20 +21,25 @@ unset _DEV_UPDATE_PRECOMMIT_SOURCED
 # Sanitizes a private pre-commit autoupdate candidate in place. The updater may
 # change only remote `rev:` lines, every changed revision must be a frozen Git
 # object, and an already immutable revision is retained when the proposed tag
-# is older, incomparable, or was moved to a different object.
+# is older, incomparable, or names another object.
 #
 # stdout: one tab-separated `outcome, repo, previous, final, detail` record
 #         for every remote revision. The outcome is `current` for an untouched
-#         revision, `updated` for an accepted change, or `kept` when the guard
-#         retained the previous revision; a kept record's detail is
-#         `<proposed>: <reason>`. Other details are `-`.
+#         revision, `updated` for an accepted change, `kept` when the guard
+#         retained the previous revision, or `retagged` when it retained the
+#         revision of a tag that has another object ID. A kept record's detail
+#         is `<proposed>: <reason>`. A retagged record's final field is the
+#         proposed tag and its detail the retained object ID. Other details
+#         are `-`.
 _dev_precommit_sanitize_plan() {
   local original_config="$1"
   local planned_config="$2"
 
   local REPLY=""
-  _dev_python_toml_resolve || return 1
-  command "$REPLY" -I -S - "$original_config" "$planned_config" \
+  _dev_python_toml_resolve || return $?
+  # UTF-8 mode: records quote the config, which may hold characters that a
+  # Latin-1 locale cannot encode.
+  command "$REPLY" -I -S -X utf8 - "$original_config" "$planned_config" \
     <<'PY_PRECOMMIT_GUARD' 2>/dev/null
 import os
 import re
@@ -153,11 +159,13 @@ def repo_records(lines):
 
 def version_label(match):
     revision = match.group(4).strip("'\"")
+    # A branch or tag names its own version, whatever the comment beside it
+    # says. Only an object ID, full or abbreviated, needs that comment.
+    if re.fullmatch(r"[0-9a-fA-F]{7,64}", revision) is None:
+        return revision if VERSION.fullmatch(revision) is not None else ""
     frozen = FROZEN_COMMENT.fullmatch(match.group(5))
     if frozen is not None:
         return frozen.group(1)
-    if VERSION.fullmatch(revision) is not None:
-        return revision
     legacy = re.fullmatch(r"\s*#\s*([vV]?\d[^\s#]*)\s*", match.group(5))
     return legacy.group(1) if legacy is not None else ""
 
@@ -271,6 +279,7 @@ try:
             raise ValueError
 
         reason = ""
+        retagged = False
         if changed_object:
             comparison = compare_versions(proposed_label, previous_label)
             if original_is_frozen:
@@ -279,7 +288,7 @@ try:
                 elif comparison < 0:
                     reason = "version downgrade"
                 elif comparison == 0:
-                    reason = "tag moved to a different object"
+                    retagged = True
             elif not proposed_label:
                 raise ValueError
             elif previous_label:
@@ -300,7 +309,18 @@ try:
             reason = "version metadata changed without an object change"
 
         previous_display = previous_label or original_revision
-        if reason:
+        if retagged:
+            planned_lines[planned_index] = original_lines[original_index]
+            results.append(
+                (
+                    "retagged",
+                    original_repo,
+                    previous_display,
+                    proposed_label,
+                    original_revision,
+                )
+            )
+        elif reason:
             planned_lines[planned_index] = original_lines[original_index]
             results.append(
                 (
@@ -386,6 +406,8 @@ PY_PRECOMMIT_GUARD
 _dev_precommit_hook_types() {
   local config_file="${1:-}" line="" MATCH MBEGIN MEND
   local -a match=() mbegin=() mend=() hook_types=()
+  # Hook type names are ASCII; Turkish collation leaves i outside [a-z].
+  local LC_ALL=C
   REPLY="pre-commit"
   [[ -f "$config_file" && ! -L "$config_file" ]] || return 0
   for line in "${(@f)$(command head -c 262144 -- "$config_file" 2>/dev/null)}"; do
@@ -401,12 +423,53 @@ _dev_precommit_hook_types() {
   done
 }
 
+# Status 0 while the live configuration keeps its expected fingerprint. An
+# interrupted read does not match and is recorded in the caller's interrupted.
 _dev_precommit_live_config_matches() {
   local config_path="$1"
   local expected_fingerprint="$2"
+  local -i read_status=0
 
-  _dev_update_file_fingerprint "$config_path" || return 1
-  [[ "$REPLY" == "$expected_fingerprint" ]]
+  _dev_update_file_fingerprint "$config_path" || read_status=$?
+  case "$read_status" in
+    130|143) interrupted=$read_status ;;
+  esac
+  (( read_status == 0 )) && [[ "$REPLY" == "$expected_fingerprint" ]]
+}
+
+# REPLY: the commit that <tag> names in a hook repository when the tag is
+# annotated, else empty. The query reads the address that autoupdate has just
+# read, with the user's own Git configuration. It runs in the private
+# workspace, and an unusable GIT_DIR keeps Git from finding a repository above
+# it, so no repository setting applies.
+# Status: 1 when the tag cannot be read or its listing exceeds 4 KiB, 124 on
+#         timeout, 130 or 143 on interruption.
+# Usage: _dev_precommit_tag_commit <repository> <tag> <workspace>
+_dev_precommit_tag_commit() {
+  emulate -L zsh
+  local repository="$1" tag="$2" workspace="$3"
+  local git_path="" line=""
+  _dev_external_command git || return
+  git_path="$REPLY"
+  REPLY=""
+  # A file, because a process that git leaves behind can keep a pipe open.
+  local listing="$workspace/tag-listing"
+  (
+    limit -s filesize 16m 2>/dev/null || exit 125
+    builtin cd -q -- "$workspace" || exit 1
+    unset GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE \
+      GIT_OBJECT_DIRECTORY || exit 1
+    export GIT_DIR=/dev/null GIT_TERMINAL_PROMPT=0 || exit 1
+    _dev_run_with_timeout "$DEV_PYPI_TIMEOUT" "$git_path" ls-remote -- \
+      "$repository" "refs/tags/${tag}^{}"
+  ) </dev/null >|"$listing" 2>/dev/null || return
+  local -a complete=("$listing"(N.L-4097))
+  (( ${#complete} )) || return 1
+  for line in "${(@f)"$(<"$listing")"}"; do
+    [[ "$line" == *$'\t'"refs/tags/${tag}^{}" ]] || continue
+    REPLY="${line%%$'\t'*}"
+    return 0
+  done
 }
 
 # REPLY: a display-only repository identifier without URL userinfo, query,
@@ -480,7 +543,8 @@ dev-update-precommit() {
   (( ${+_DEV_PREVIEW_EXEC_IDENTITIES} )) \
     || local -A _DEV_PREVIEW_EXEC_IDENTITIES=()
   _dev_header "Updating Pre-commit (Package and Hooks)"
-  _dev_require_command uv || return $(( interrupted ? interrupted : 1 ))
+  _dev_require_external uv || return $(( interrupted ? interrupted : 1 ))
+  local uv_path="$REPLY"
   _dev_require_python_toml || return $(( interrupted ? interrupted : $? ))
   _dev_require_file ".pre-commit-config.yaml" || return $(( interrupted ? interrupted : 1 ))
   _dev_require_file "pyproject.toml" || return $(( interrupted ? interrupted : 1 ))
@@ -514,7 +578,7 @@ dev-update-precommit() {
   local initial_config_fingerprint=""
   _dev_update_pyproject_fingerprint "$pyproject_path" || return $(( interrupted ? interrupted : $? ))
   initial_pyproject_fingerprint="$REPLY"
-  _dev_update_file_fingerprint "$config_path" || return $(( interrupted ? interrupted : 1 ))
+  _dev_update_file_fingerprint "$config_path" || return $(( interrupted ? interrupted : $? ))
   initial_config_fingerprint="$REPLY"
 
   # An aggregate's --yes authorizes only the configuration it displayed.
@@ -537,7 +601,7 @@ dev-update-precommit() {
 
   {
     (( interrupted )) && return $interrupted
-    _dev_update_workspace_create || return $(( interrupted ? interrupted : 1 ))
+    _dev_update_workspace_create || return $(( interrupted ? interrupted : $? ))
     transaction_root="${reply[1]}"
     transaction_root_identity="${reply[2]}"
     transaction_dir="${reply[3]}"
@@ -555,28 +619,32 @@ dev-update-precommit() {
     _dev_update_copy_snapshot \
       "$pyproject_path" "$original_pyproject" \
       "$initial_pyproject_fingerprint" "$_DEV_UPDATE_PYPROJECT_MAX_BYTES" || {
+      local -i snapshot_rc=$?
       _dev_error "Could not snapshot pyproject.toml for the pre-commit plan."
-      return $(( interrupted ? interrupted : 1 ))
+      return $(( interrupted ? interrupted : snapshot_rc ))
     }
     original_pyproject_fingerprint="$REPLY"
     _dev_update_copy_snapshot \
       "$original_pyproject" "$planned_pyproject" \
       "$original_pyproject_fingerprint" "$_DEV_UPDATE_PYPROJECT_MAX_BYTES" || {
+      local -i snapshot_rc=$?
       _dev_error "Could not create the private pre-commit dependency plan."
-      return $(( interrupted ? interrupted : 1 ))
+      return $(( interrupted ? interrupted : snapshot_rc ))
     }
     planned_pyproject_fingerprint="$REPLY"
     _dev_update_copy_snapshot \
       "$config_path" "$config_snapshot" "$initial_config_fingerprint" || {
+      local -i snapshot_rc=$?
       _dev_error "Could not snapshot the pre-commit configuration."
-      return $(( interrupted ? interrupted : 1 ))
+      return $(( interrupted ? interrupted : snapshot_rc ))
     }
     config_snapshot_fingerprint="$REPLY"
     _dev_update_copy_snapshot \
       "$config_snapshot" "$planned_config" \
       "$config_snapshot_fingerprint" || {
+      local -i snapshot_rc=$?
       _dev_error "Could not create the private hook update plan."
-      return $(( interrupted ? interrupted : 1 ))
+      return $(( interrupted ? interrupted : snapshot_rc ))
     }
     planned_config_fingerprint="$REPLY"
 
@@ -593,7 +661,7 @@ dev-update-precommit() {
     if (( pypi_ready )); then
       # Create the invocation cache in this shell so the always block removes
       # it; a first initialization inside the planning subshell would leak.
-      _dev_pypi_cache_init 2>/dev/null || true
+      _dev_pypi_cache_init || return $(( interrupted ? interrupted : $? ))
       plan_result=$(_dev_update_specifier_record "$transaction_dir" pre-commit all) \
         || return $(( interrupted ? interrupted : $? ))
     else
@@ -604,6 +672,13 @@ dev-update-precommit() {
     IFS='|' read -r specifier_status _ specifier_old specifier_new \
       specifier_note <<< "$plan_result"
     (( interrupted )) && return $interrupted
+    # Publishing the hooks without this requirement would apply part of the plan.
+    if [[ "$specifier_status" == unbound ]]; then
+      _dev_error \
+        "No update was applied: the pre-commit specifiers could not be planned ($specifier_note)."
+      _dev_report_result failed "pre-commit could not be planned"
+      return 1
+    fi
 
     _dev_update_workspace_validate \
       "$transaction_root" "$transaction_root_identity" \
@@ -611,14 +686,14 @@ dev-update-precommit() {
       _dev_error "The pre-commit update workspace changed during planning."
       return $(( interrupted ? interrupted : 1 ))
     }
-    _dev_update_file_fingerprint "$planned_pyproject" || return $(( interrupted ? interrupted : 1 ))
+    _dev_update_file_fingerprint "$planned_pyproject" || return $(( interrupted ? interrupted : $? ))
     planned_pyproject_fingerprint="$REPLY"
-    _dev_update_file_fingerprint "$config_snapshot" || return $(( interrupted ? interrupted : 1 ))
+    _dev_update_file_fingerprint "$config_snapshot" || return $(( interrupted ? interrupted : $? ))
     if [[ "$REPLY" != "$config_snapshot_fingerprint" ]]; then
       _dev_error "The pre-commit configuration snapshot changed unexpectedly."
       return $(( interrupted ? interrupted : 1 ))
     fi
-    _dev_update_file_fingerprint "$planned_config" || return $(( interrupted ? interrupted : 1 ))
+    _dev_update_file_fingerprint "$planned_config" || return $(( interrupted ? interrupted : $? ))
     if [[ "$REPLY" != "$planned_config_fingerprint" ]]; then
       _dev_error "The private hook update plan changed unexpectedly."
       return $(( interrupted ? interrupted : 1 ))
@@ -638,7 +713,7 @@ dev-update-precommit() {
       _dev_error "pyproject.toml changed during pre-commit planning."
       return $(( interrupted ? interrupted : 1 ))
     }
-    _dev_update_file_fingerprint "$config_path" || return $(( interrupted ? interrupted : 1 ))
+    _dev_update_file_fingerprint "$config_path" || return $(( interrupted ? interrupted : $? ))
     [[ "$REPLY" == "$initial_config_fingerprint" ]] || {
       _dev_error \
         ".pre-commit-config.yaml changed during pre-commit planning."
@@ -647,7 +722,7 @@ dev-update-precommit() {
 
     _dev_update_show_planned_diff \
       "$original_pyproject" "$original_pyproject_fingerprint" \
-      "$planned_pyproject" "$planned_pyproject_fingerprint" || return $(( interrupted ? interrupted : 1 ))
+      "$planned_pyproject" "$planned_pyproject_fingerprint" || return $(( interrupted ? interrupted : $? ))
     (( interrupted )) && return $interrupted
 
     case "$specifier_status" in
@@ -737,7 +812,7 @@ dev-update-precommit() {
       _dev_info "Creating an invocation-owned backup of pyproject.toml..."
       reply=()
       _dev_update_prepare_pyproject_backup \
-        "$initial_pyproject_fingerprint" || return $(( interrupted ? interrupted : 1 ))
+        "$initial_pyproject_fingerprint" || return $(( interrupted ? interrupted : $? ))
       invocation_backup="${reply[1]}"
       invocation_backup_fingerprint="${reply[2]}"
       (( interrupted )) && return $interrupted
@@ -748,17 +823,17 @@ dev-update-precommit() {
         _dev_error "The pre-commit update workspace changed before publication."
         return $(( interrupted ? interrupted : 1 ))
       }
-      _dev_update_file_fingerprint "$planned_pyproject" || return $(( interrupted ? interrupted : 1 ))
+      _dev_update_file_fingerprint "$planned_pyproject" || return $(( interrupted ? interrupted : $? ))
       [[ "$REPLY" == "$planned_pyproject_fingerprint" ]] || {
         _dev_error "The finished pre-commit dependency plan changed."
         return $(( interrupted ? interrupted : 1 ))
       }
-      _dev_update_file_fingerprint "$config_snapshot" || return $(( interrupted ? interrupted : 1 ))
+      _dev_update_file_fingerprint "$config_snapshot" || return $(( interrupted ? interrupted : $? ))
       [[ "$REPLY" == "$config_snapshot_fingerprint" ]] || {
         _dev_error "The pre-commit configuration snapshot changed."
         return $(( interrupted ? interrupted : 1 ))
       }
-      _dev_update_file_fingerprint "$planned_config" || return $(( interrupted ? interrupted : 1 ))
+      _dev_update_file_fingerprint "$planned_config" || return $(( interrupted ? interrupted : $? ))
       [[ "$REPLY" == "$planned_config_fingerprint" ]] || {
         _dev_error "The private hook update plan changed."
         return $(( interrupted ? interrupted : 1 ))
@@ -768,7 +843,7 @@ dev-update-precommit() {
         _dev_error "pyproject.toml changed while its backup was created."
         return $(( interrupted ? interrupted : 1 ))
       }
-      _dev_update_file_fingerprint "$config_path" || return $(( interrupted ? interrupted : 1 ))
+      _dev_update_file_fingerprint "$config_path" || return $(( interrupted ? interrupted : $? ))
       [[ "$REPLY" == "$initial_config_fingerprint" ]] || {
         _dev_error \
           ".pre-commit-config.yaml changed before dependency publication."
@@ -780,13 +855,13 @@ dev-update-precommit() {
       _dev_update_publish_snapshot \
         "$planned_pyproject" "$pyproject_path" \
         "$initial_pyproject_fingerprint" "$planned_pyproject_fingerprint" \
-        || publish_status=$?
+        target forward || publish_status=$?
       case "$publish_status" in
         0|3) applied_pyproject_fingerprint="$REPLY" ;;
         *)
           (( interrupted )) && return "$interrupted"
           _dev_error "Could not publish the pre-commit dependency plan atomically."
-          return 1
+          return $publish_status
           ;;
       esac
 
@@ -796,7 +871,7 @@ dev-update-precommit() {
         _dev_info \
           "pre-commit specifier applied to pyproject.toml after its backup."
         _dev_run_captured "uv lock --upgrade-package pre-commit" \
-          command uv lock --upgrade-package pre-commit \
+          command "$uv_path" lock --upgrade-package pre-commit \
           || precommit_lock_status=$?
         case "$precommit_lock_status" in
           130|143) interrupted=$precommit_lock_status ;;
@@ -817,14 +892,18 @@ dev-update-precommit() {
     if (( ! dry_run )); then
       local -i precommit_sync_status=0
       _dev_run_captured "uv sync --all-groups" \
-        command uv sync --all-groups || precommit_sync_status=$?
+        command "$uv_path" sync --all-groups || precommit_sync_status=$?
       case "$precommit_sync_status" in
         130|143) interrupted=$precommit_sync_status ;;
       esac
-      if (( interrupted || precommit_sync_status != 0 )); then
+      if (( interrupted )); then
+        _dev_error "Sync interrupted; the environment may be partial."
+        _dev_report_result failed "sync interrupted; environment may be partial"
+        return $interrupted
+      elif (( precommit_sync_status != 0 )); then
         _dev_error "Sync failed — pre-commit autoupdate needs the environment."
         _dev_report_result failed "sync failed"
-        return $(( interrupted ? interrupted : 1 ))
+        return 1
       fi
 
     fi
@@ -849,7 +928,9 @@ dev-update-precommit() {
     if (( dry_run )); then
       # Execute only the existing runner, never uv run or a newly synced tool.
       _dev_preview_exec_guard "${precommit_runner[1]}" || {
-        _dev_error "The installed preview runner is not trusted."
+        _dev_update_note_signal $?
+        (( interrupted )) \
+          || _dev_error "The installed preview runner is not trusted."
         return $(( interrupted ? interrupted : 1 ))
       }
       local -A preview_runner_stat
@@ -859,11 +940,12 @@ dev-update-precommit() {
       [[ -f "${precommit_runner[1]}" && -x "${precommit_runner[1]}" \
         && ( "${preview_runner_stat[uid]}" == "$EUID" \
           || "${preview_runner_stat[uid]}" == 0 ) ]] \
-        && (( (preview_runner_stat[mode] & 8#022) == 0 )) || {
+        && _dev_owner_only_write "${preview_runner_stat[uid]}" \
+          "${preview_runner_stat[gid]}" "${preview_runner_stat[mode]}" || {
         _dev_error "The installed preview runner is not trusted."
         return $(( interrupted ? interrupted : 1 ))
       }
-      _dev_update_file_fingerprint "${precommit_runner[1]:A}" || return $(( interrupted ? interrupted : 1 ))
+      _dev_update_file_fingerprint "${precommit_runner[1]:A}" || return $(( interrupted ? interrupted : $? ))
       preview_runner_fingerprint="$REPLY"
       local -x PRE_COMMIT_HOME="${transaction_dir}/pre-commit-cache"
       command mkdir -m 700 -- "$PRE_COMMIT_HOME" || return $(( interrupted ? interrupted : 1 ))
@@ -877,12 +959,12 @@ dev-update-precommit() {
       _dev_error "The pre-commit update workspace changed before autoupdate."
       return $(( interrupted ? interrupted : 1 ))
     }
-    _dev_update_file_fingerprint "$config_snapshot" || return $(( interrupted ? interrupted : 1 ))
+    _dev_update_file_fingerprint "$config_snapshot" || return $(( interrupted ? interrupted : $? ))
     [[ "$REPLY" == "$config_snapshot_fingerprint" ]] || {
       _dev_error "The pre-commit configuration snapshot changed."
       return $(( interrupted ? interrupted : 1 ))
     }
-    _dev_update_file_fingerprint "$planned_config" || return $(( interrupted ? interrupted : 1 ))
+    _dev_update_file_fingerprint "$planned_config" || return $(( interrupted ? interrupted : $? ))
     [[ "$REPLY" == "$planned_config_fingerprint" ]] || {
       _dev_error "The private hook update plan changed before autoupdate."
       return $(( interrupted ? interrupted : 1 ))
@@ -895,7 +977,7 @@ dev-update-precommit() {
       _dev_error "The project context changed before pre-commit autoupdate."
       return $(( interrupted ? interrupted : 1 ))
     fi
-    _dev_update_file_fingerprint "$config_path" || return $(( interrupted ? interrupted : 1 ))
+    _dev_update_file_fingerprint "$config_path" || return $(( interrupted ? interrupted : $? ))
     if [[ "$REPLY" != "$initial_config_fingerprint" ]]; then
       _dev_error \
         ".pre-commit-config.yaml changed before autoupdate; refusing to overwrite it."
@@ -905,10 +987,12 @@ dev-update-precommit() {
     local -i autoupdate_status=0
     if (( dry_run )); then
       _dev_preview_exec_guard "${precommit_runner[1]}" || {
-        _dev_error "The installed preview runner changed before execution."
+        _dev_update_note_signal $?
+        (( interrupted )) \
+          || _dev_error "The installed preview runner changed before execution."
         return $(( interrupted ? interrupted : 1 ))
       }
-      _dev_update_file_fingerprint "${precommit_runner[1]:A}" || return $(( interrupted ? interrupted : 1 ))
+      _dev_update_file_fingerprint "${precommit_runner[1]:A}" || return $(( interrupted ? interrupted : $? ))
       [[ "$REPLY" == "$preview_runner_fingerprint" ]] || {
         _dev_error "The installed preview runner changed before execution."
         return $(( interrupted ? interrupted : 1 ))
@@ -918,14 +1002,12 @@ dev-update-precommit() {
     _dev_run_captured "pre-commit autoupdate --freeze" \
       "${precommit_runner[@]}" autoupdate --freeze \
       --config "$planned_config" || autoupdate_status=$?
+    case "$autoupdate_status" in
+      130|143) interrupted=$autoupdate_status ;;
+    esac
 
-    local observed_config_fingerprint=""
-    _dev_update_file_fingerprint "$config_path" \
-      && observed_config_fingerprint="$REPLY"
-
-    if [[ -z "$observed_config_fingerprint" \
-      || "$observed_config_fingerprint" != \
-        "$initial_config_fingerprint" ]]; then
+    if ! _dev_precommit_live_config_matches \
+      "$config_path" "$initial_config_fingerprint"; then
       preserve_workspace=1
       _dev_error \
         ".pre-commit-config.yaml changed during autoupdate; refusing to overwrite concurrent or unexpected edits."
@@ -933,9 +1015,9 @@ dev-update-precommit() {
       return $(( interrupted ? interrupted : 1 ))
     fi
 
-    if (( interrupted || autoupdate_status == 130 || autoupdate_status == 143 )); then
+    if (( interrupted )); then
       _dev_warn "pre-commit autoupdate was interrupted."
-      return $(( interrupted ? interrupted : autoupdate_status ))
+      return $interrupted
     elif (( autoupdate_status != 0 )); then
       _dev_warn \
         "pre-commit autoupdate was incomplete (status $autoupdate_status); checking the available revision changes."
@@ -946,6 +1028,9 @@ dev-update-precommit() {
     guard_report=$(
       _dev_precommit_sanitize_plan "$config_snapshot" "$planned_config"
     ) || guard_status=$?
+    case "$guard_status" in
+      130|143) interrupted=$guard_status ;;
+    esac
     if ! _dev_precommit_live_config_matches \
       "$config_path" "$initial_config_fingerprint"; then
       preserve_workspace=1
@@ -954,6 +1039,7 @@ dev-update-precommit() {
       _dev_info "Original snapshot retained: $config_snapshot"
       return $(( interrupted ? interrupted : 1 ))
     fi
+    (( interrupted )) && return $interrupted
     if (( guard_status != 0 )); then
       _dev_error \
         "The private hook update plan was unsafe; it was not published."
@@ -966,12 +1052,12 @@ dev-update-precommit() {
       _dev_error "The pre-commit update workspace changed after autoupdate."
       return $(( interrupted ? interrupted : 1 ))
     }
-    _dev_update_file_fingerprint "$config_snapshot" || return $(( interrupted ? interrupted : 1 ))
+    _dev_update_file_fingerprint "$config_snapshot" || return $(( interrupted ? interrupted : $? ))
     [[ "$REPLY" == "$config_snapshot_fingerprint" ]] || {
       _dev_error "The pre-commit configuration snapshot changed."
       return $(( interrupted ? interrupted : 1 ))
     }
-    _dev_update_file_fingerprint "$planned_config" || return $(( interrupted ? interrupted : 1 ))
+    _dev_update_file_fingerprint "$planned_config" || return $(( interrupted ? interrupted : $? ))
     planned_config_fingerprint="$REPLY"
     if ! _dev_precommit_live_config_matches \
       "$config_path" "$initial_config_fingerprint"; then
@@ -986,6 +1072,7 @@ dev-update-precommit() {
     local guard_detail guard_display
     local -a guard_fields=() revision_rows=()
     local -i updated_revisions=0 kept_revisions=0 current_revisions=0
+    local -i tag_status=0
     for guard_record in "${(@f)guard_report}"; do
       [[ -n "$guard_record" ]] || continue
       guard_fields=("${(@ps:\t:)guard_record}")
@@ -995,11 +1082,31 @@ dev-update-precommit() {
       guard_final="${guard_fields[4]:-}"
       guard_detail="${guard_fields[5]:-}"
       if (( ${#guard_fields[@]} != 5 )) \
-        || [[ "$guard_outcome" != (current|updated|kept) \
+        || [[ "$guard_outcome" != (current|updated|kept|retagged) \
           || -z "$guard_repo" || -z "$guard_previous" \
           || -z "$guard_final" || -z "$guard_detail" ]]; then
         _dev_error "The hook revision guard returned an invalid record."
         return $(( interrupted ? interrupted : 1 ))
+      fi
+      if [[ "$guard_outcome" == retagged ]]; then
+        # Autoupdate proposes the ID of an annotated tag itself. A revision
+        # that is the commit of that tag has not moved.
+        tag_status=0
+        _dev_precommit_tag_commit "$guard_repo" "$guard_final" \
+          "$transaction_dir" || tag_status=$?
+        _dev_update_note_signal $tag_status
+        (( interrupted )) && return $interrupted
+        guard_outcome=kept
+        if (( tag_status != 0 )); then
+          guard_detail="$guard_final: tag has another object ID and its commit could not be read"
+        elif [[ "${REPLY:l}" == "${guard_detail:l}" ]]; then
+          guard_outcome=current
+        elif [[ "$guard_final" == "$guard_previous" ]]; then
+          guard_detail="$guard_final: tag moved to a different object"
+        else
+          guard_detail="$guard_final: tag of the same version names another commit"
+        fi
+        guard_final="$guard_previous"
       fi
       _dev_precommit_display_repo "$guard_repo"
       guard_display="$REPLY"
@@ -1084,7 +1191,7 @@ dev-update-precommit() {
       _dev_error "The pre-commit update workspace changed during validation."
       return $(( interrupted ? interrupted : 1 ))
     }
-    _dev_update_file_fingerprint "$planned_config" || return $(( interrupted ? interrupted : 1 ))
+    _dev_update_file_fingerprint "$planned_config" || return $(( interrupted ? interrupted : $? ))
     [[ "$REPLY" == "$planned_config_fingerprint" ]] || {
       _dev_error "The private hook update plan changed during validation."
       return $(( interrupted ? interrupted : 1 ))
@@ -1110,9 +1217,15 @@ dev-update-precommit() {
     local expected_installed_config_fingerprint="$initial_config_fingerprint"
     if [[ "${planned_config_fingerprint##*:}" != \
       "${config_snapshot_fingerprint##*:}" ]]; then
-      if ! _dev_update_publish_snapshot \
+      local -i config_publish_status=0
+      _dev_update_publish_snapshot \
         "$planned_config" "$config_path" \
-        "$initial_config_fingerprint" "$planned_config_fingerprint"; then
+        "$initial_config_fingerprint" "$planned_config_fingerprint" \
+        target forward || config_publish_status=$?
+      if (( config_publish_status )); then
+        case "$config_publish_status" in
+          130|143) interrupted=$config_publish_status ;;
+        esac
         if ! _dev_precommit_live_config_matches \
           "$config_path" "$initial_config_fingerprint"; then
           preserve_workspace=1
@@ -1121,8 +1234,9 @@ dev-update-precommit() {
           _dev_info "Original snapshot retained: $config_snapshot"
           return $(( interrupted ? interrupted : 1 ))
         fi
+        (( interrupted )) && return $interrupted
         _dev_error "Could not publish the frozen hook revision plan."
-        return $(( interrupted ? interrupted : 1 ))
+        return 1
       fi
       expected_installed_config_fingerprint="$REPLY"
       _dev_success "Published the validated frozen hook revisions."

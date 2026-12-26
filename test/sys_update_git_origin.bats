@@ -72,17 +72,42 @@ update_git_recorder() {
 
 # A git on PATH that runs the host Git, except for the pull of the repository
 # named UPDATE_INTERRUPT_NAME, which ends with the status an interruption
-# leaves. Every pull records the name of its repository.
+# leaves. update_git_interrupt_at selects one call of another command instead.
+# UPDATE_GIT_LOG records the repository of every pull, and UPDATE_GIT_CALLS
+# every command after its repository. UPDATE_CALLER_INPUT makes each command
+# read one line of its stdin.
 update_git_interruptible() {
+  export UPDATE_GIT_CALLS="$TEST_TEMP_DIR/git.commands"
   printf '#!%s\n' "$BASH" > "$TEST_MOCK_BIN/git"
   cat >> "$TEST_MOCK_BIN/git" <<'MOCK'
-if [[ "$1" == -C && "$3" == pull ]]; then
-  printf '%s\n' "${2##*/}" >> "$UPDATE_GIT_LOG"
-  [[ "${2##*/}" != "$UPDATE_INTERRUPT_NAME" ]] || exit "$UPDATE_INTERRUPT_STATUS"
+[[ "$1" == -C ]] || exit 97
+[[ -z "${UPDATE_CALLER_INPUT:-}" ]] || IFS= read -r _
+command="${2##*/} ${*:3}"
+point="$UPDATE_INTERRUPT_NAME ${UPDATE_INTERRUPT_AT:-pull}"
+printf '%s\n' "$command" >> "$UPDATE_GIT_CALLS"
+[[ "$3" != pull ]] || printf '%s\n' "${2##*/}" >> "$UPDATE_GIT_LOG"
+if [[ "$command" == "$point"* ]]; then
+  number=$(grep -cF -- "$point" "$UPDATE_GIT_CALLS")
+  [[ "$number" != "${UPDATE_INTERRUPT_CALL:-$number}" ]] || exit "$UPDATE_INTERRUPT_STATUS"
 fi
 exec "$UPDATE_REAL_GIT" "$@"
 MOCK
   chmod -- 755 "$TEST_MOCK_BIN/git"
+}
+
+# Usage: update_git_interrupt_at <status> <call number> <command prefix>
+update_git_interrupt_at() {
+  export UPDATE_INTERRUPT_STATUS="$1" UPDATE_INTERRUPT_CALL="$2"
+  export UPDATE_INTERRUPT_AT="$3"
+  : > "$UPDATE_GIT_CALLS"
+  : > "$UPDATE_GIT_LOG"
+}
+
+# The run kept the interruption status and started no Git command after it.
+assert_git_interruption() {
+  [ "$status" -eq "$UPDATE_INTERRUPT_STATUS" ]
+  [[ "$(tail -n 1 "$UPDATE_GIT_CALLS")" == \
+    "$UPDATE_INTERRUPT_NAME $UPDATE_INTERRUPT_AT"* ]]
 }
 
 # The System suite's model of Apple's Command Line Tools placeholder: a git in
@@ -282,6 +307,22 @@ UPDATE_REWRITE_DURING_REVALIDATION='
     "$UPDATE_APPROVED_HEAD" ]
 }
 
+@test "sys update git: a plugin step without managed repositories is skipped" {
+  export UPDATE_CUSTOM="$ZSH/custom"
+  local collection
+  for collection in absent empty; do
+    [ "$collection" = absent ] || mkdir -p "$UPDATE_CUSTOM/plugins"
+    run run_update_zsh '
+      export ZSH_CUSTOM="$UPDATE_CUSTOM"
+      local -a reply=()
+      _sys_step_exec update-zsh-plugins || return
+      print -r -- "outcome:${reply[1]}|${reply[2]}"
+    '
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"outcome:skipped|no Git-owned plugins or themes"* ]]
+  done
+}
+
 @test "sys update git: the fzf plan shows a rewritten fetch URL" {
   update_git_checkout "$HOME/.fzf"
   update_git_fzf_executable "$HOME/.fzf"
@@ -342,6 +383,72 @@ UPDATE_REWRITE_DURING_REVALIDATION='
     fi
     [ "$(update_git -C "$UPDATE_CUSTOM/plugins/alpha" rev-parse HEAD)" = "$after" ]
     [ "$(update_git -C "$UPDATE_CUSTOM/plugins/gamma" rev-parse HEAD)" = "$before" ]
+  done
+}
+
+@test "sys update git: an interrupted read ends the Oh My Zsh update with its status" {
+  update_git_checkout "$ZSH"
+  update_git_interruptible
+  export UPDATE_INTERRUPT_NAME=.oh-my-zsh
+  # The pulls started by then, the call number and the read: those of one
+  # identity, the checks after the authorization, before the pull and after it,
+  # and the commit count.
+  local -a points=(
+    '0 1 rev-parse --show-toplevel' '0 1 config --local'
+    '0 1 remote get-url' '0 1 rev-parse --verify'
+    '0 2 rev-parse --show-toplevel' '0 3 rev-parse --show-toplevel'
+    '1 4 rev-parse --show-toplevel' '1 1 rev-list --count'
+  )
+  local point pulls call command interruption
+  for point in "${points[@]}"; do
+    read -r pulls call command <<< "$point"
+    for interruption in 130 143; do
+      update_git -C "$UPDATE_APPROVED" commit --allow-empty --quiet \
+        -m 'test: upstream change'
+      update_git_interrupt_at "$interruption" "$call" "$command"
+      run run_update_zsh 'update-omz --yes'
+      assert_git_interruption
+      [ "$(wc -l < "$UPDATE_GIT_LOG")" -eq "$pulls" ]
+      [[ "$output" != *"Refusing an unsafe"* && "$output" != *"Oh My Zsh updated"* ]]
+    done
+  done
+}
+
+@test "sys update git: an interrupted plugin read leaves the remaining repositories alone" {
+  export UPDATE_CUSTOM="$ZSH/custom" UPDATE_INTERRUPT_NAME=beta
+  local upstream="$TEST_TEMP_DIR/upstream" name
+  update_git_upstream "$upstream"
+  for name in alpha beta gamma; do
+    update_git clone --quiet "file://$upstream" "$UPDATE_CUSTOM/plugins/$name"
+  done
+  update_git_interruptible
+  # The pulls started by then, the call number and the read: the inspection,
+  # the checks after the authorization, before the pull and after it, and the
+  # commit count.
+  local -a points=(
+    '0 1 rev-parse --show-toplevel' '0 2 rev-parse --show-toplevel'
+    '1 3 rev-parse --show-toplevel' '2 4 rev-parse --show-toplevel'
+    '2 1 rev-list --count'
+  )
+  local point pulls call command interruption
+  for point in "${points[@]}"; do
+    read -r pulls call command <<< "$point"
+    for interruption in 130 143; do
+      update_git -C "$upstream" commit --allow-empty --quiet \
+        -m 'test: upstream change'
+      update_git_interrupt_at "$interruption" "$call" "$command"
+      run run_update_zsh \
+        'export ZSH_CUSTOM="$UPDATE_CUSTOM"; update-zsh-plugins --yes'
+      assert_git_interruption
+      [ "$(wc -l < "$UPDATE_GIT_LOG")" -eq "$pulls" ]
+      [[ "$output" != *"Excluded unsafe"* && "$output" != *"was skipped"* ]]
+      [[ "$output" != *"Zsh plugins and themes:"* ]]
+      if [ "$pulls" -gt 0 ]; then
+        [[ "$output" == *"Repository update interrupted (status $interruption): beta"* ]]
+        [ "$(plan_value 'Updated before interruption')" = alpha ]
+        [ "$(plan_value 'Not run')" = gamma ]
+      fi
+    done
   done
 }
 
@@ -493,8 +600,9 @@ update_git_fzf_release() {
   printf '#!%s\nprintf "0.98.0 (existing)\\n"\n' "$BASH" > "$home/.fzf/bin/fzf"
   printf '# completion fixture\n' > "$home/.fzf/shell/completion.zsh"
   printf '# key bindings fixture\n' > "$home/.fzf/shell/key-bindings.zsh"
-  printf '#!%s\n[[ "$*" == --version ]] || exit 94\nprintf "0.99.0 (verified)\\n"\n' \
-    "$BASH" > "$UPDATE_FZF_RELEASE/payload/fzf"
+  printf '#!%s\n[[ "$*" == --version ]] || exit 94\n%s\nprintf "0.99.0 (verified)\\n"\n' \
+    "$BASH" '[[ -z "${UPDATE_CALLER_INPUT:-}" ]] || IFS= read -r _' \
+    > "$UPDATE_FZF_RELEASE/payload/fzf"
   chmod -- 755 "$home/.fzf/install" "$home/.fzf/bin/fzf" \
     "$UPDATE_FZF_RELEASE/payload/fzf"
   update_git -C "$home/.fzf" init --quiet
@@ -537,6 +645,67 @@ MOCK
   [ "$output" = '0.99.0 (verified)' ]
 }
 
+@test "sys update git: an interrupted read never leads to an fzf installation" {
+  update_git_fzf_release "$HOME"
+  update_git_interruptible
+  export UPDATE_INTERRUPT_NAME=.fzf
+  local interruption call
+  for interruption in 130 143; do
+    # The aggregate learns of the interruption while it freezes its plan.
+    update_git_interrupt_at "$interruption" 1 'rev-parse --show-toplevel'
+    run run_update_zsh '
+      path=("$HOME/.fzf/bin" $path)
+      _sys_step_applies update-fzf
+    '
+    assert_git_interruption
+
+    # Discovery, the plan, the checks after the authorization, before the pull
+    # and after it, and the one before the publication.
+    for call in 1 2 3 4 5 6; do
+      update_git_interrupt_at "$interruption" "$call" 'rev-parse --show-toplevel'
+      # The checkout already holds the release metadata: no pull is needed.
+      run run_update_zsh '
+        path=("$HOME/.fzf/bin" $path)
+        _sys_update_git_logged() { print -r -- pull >> "$UPDATE_GIT_LOG"; }
+        update-fzf --yes
+      '
+      assert_git_interruption
+      [ "$(wc -l < "$UPDATE_GIT_LOG")" -eq "$((call > 4))" ]
+      [[ "$output" != *"unsafe Git-owned fzf checkout"* ]]
+      [ ! -e "$HOME/.fzf.zsh" ]
+      run "$HOME/.fzf/bin/fzf" --version
+      [ "$output" = '0.98.0 (existing)' ]
+    done
+  done
+}
+
+@test "sys update git: no Git-owned step takes the input of its caller" {
+  export UPDATE_CALLER_INPUT="the next answer" UPDATE_CUSTOM="$ZSH/custom"
+  export UPDATE_INTERRUPT_NAME=none UPDATE_STEP
+  update_git_checkout "$ZSH"
+  update_git_checkout "$UPDATE_CUSTOM/plugins/alpha"
+  update_git_fzf_release "$HOME"
+  update_git_interruptible
+  for UPDATE_STEP in update-omz update-zsh-plugins update-fzf; do
+    run run_update_zsh '
+      export ZSH_CUSTOM="$UPDATE_CUSTOM"
+      path=("$HOME/.fzf/bin" $path)
+      if [[ "$UPDATE_STEP" == update-fzf ]]; then
+        # The checkout already holds the release metadata: no pull is needed.
+        _sys_update_git_logged() { return 0; }
+      fi
+      local caller_line=""
+      {
+        "$UPDATE_STEP" --yes || return $?
+        IFS= read -r caller_line
+      } <<< "$UPDATE_CALLER_INPUT"
+      print -r -- "caller:$caller_line"
+    '
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"caller:the next answer"* ]] || { printf '%s\n' "$UPDATE_STEP: $output" >&2; false; }
+  done
+}
+
 @test "sys update git: links below an aliased HOME and replaceable aliases stay refused" {
   update_git_aliased_home
   update_git_checkout "$UPDATE_PHYSICAL_HOME/real/.oh-my-zsh"
@@ -550,7 +719,9 @@ MOCK
   [ "$status" -eq 1 ]
   [[ "$output" == *"not an owned, symlink-free child of HOME"* ]]
 
-  # An alias inside a directory that the group can write is not a system alias.
+  # An alias inside a directory that another user can write is not a system
+  # alias.
+  use_test_accounts shared
   mkdir -m 770 "$TEST_TEMP_DIR/shared"
   ln -s "$TEST_TEMP_DIR/physical" "$TEST_TEMP_DIR/shared/alias"
   export UPDATE_SHARED_HOME="$TEST_TEMP_DIR/shared/alias/user"
@@ -560,4 +731,15 @@ MOCK
   '
   [ "$status" -eq 1 ]
   [[ "$output" == *"not an owned, symlink-free child of HOME"* ]]
+}
+
+@test "sys update git: a Turkish locale recognizes an uppercase SSH scheme" {
+  use_zsh_locale tr_TR
+  run run_zsh "$TEST_ZSH_LOCALE"'
+    source "$ZSH_CUSTOM/functions/sys-menu.zsh" || exit 90
+    _sys_update_git_origin_display "GIT+SSH://alice%20x@example.invalid/r.git"
+    _sys_update_git_origin_display "SSH+GIT://canary@example.invalid/r.git"
+  '
+  [ "$status" -eq 0 ]
+  [ "$output" = $'[origin withheld: ambiguous SSH authority]\nSSH+GIT://***@example.invalid/r.git' ]
 }

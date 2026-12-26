@@ -104,7 +104,7 @@ repos:
         stages: [pre-commit]
 
   - repo: https://github.com/shellcheck-py/shellcheck-py
-    rev: a6564f5d57444e123433a5c9af733e3975c77229 # frozen: v0.11.0.1-1
+    rev: 8dc88d495a00d8777322d609d3bbeb32fe16bfda # frozen: v0.12.0.1
     hooks:
       - id: shellcheck
         files: \.(sh|bash)$
@@ -112,7 +112,7 @@ repos:
       - id: shellcheck
         alias: bats-assertions
         name: BATS assertion checks
-        entry: bash -c 'shellcheck -s bats --severity=error "$@" && shellcheck -s bats --include=SC2314,SC2315 "$@"' --
+        entry: bash -c 'shellcheck -s bash --severity=error "$@" && shellcheck -s bash --include=SC2314,SC2315 "$@"' --
         files: \.bats$
         types: [file]
         stages: [pre-commit]

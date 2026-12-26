@@ -16,11 +16,11 @@ setup() {
   # Hides GNU timeout and Homebrew gtimeout, as on a stock macOS host.
   export PLATFORM_NO_TIMEOUT="$TEST_TEMP_DIR/no-timeout.zsh"
   cat > "$PLATFORM_NO_TIMEOUT" <<'ZSH'
-command() {
-  if [[ "$1" == -v && ( "$2" == timeout || "$2" == gtimeout ) ]]; then
+whence() {
+  if [[ "$1" == -p && "${@[-1]}" == (timeout|gtimeout) ]]; then
     return 1
   fi
-  builtin command "$@"
+  builtin whence "$@"
 }
 ZSH
 }
@@ -84,11 +84,11 @@ SH
 
   run run_zsh '
     _zdx_run_with_timeout 7 env printf "%s\n" first-ok || return 91
-    command() {
-      if [[ "$1" == -v && "$2" == timeout ]]; then
+    whence() {
+      if [[ "$1" == -p && "${@[-1]}" == timeout ]]; then
         return 1
       fi
-      builtin command "$@"
+      builtin whence "$@"
     }
     _zdx_run_with_timeout 9 env printf "%s\n" second-ok || return 92
     _zdx_run_with_timeout 0 printf "%s\n" unbounded-ok
@@ -98,6 +98,29 @@ SH
   [ "$output" = $'first-ok\nsecond-ok\nunbounded-ok' ]
   [ "$(cat "$PLATFORM_CALLS")" = \
     $'timeout -k 2s 7s env printf %s\\\\n first-ok\ngtimeout -k 2s 9s env printf %s\\\\n second-ok' ]
+}
+
+@test "platform tools: an alias named timeout does not hide gtimeout" {
+  _platform_timeout_recorder gtimeout
+  # Only gtimeout is installed; its recorder needs Bash.
+  mkdir "$TEST_TEMP_DIR/bash-only"
+  ln -s "$(command -v bash)" "$TEST_TEMP_DIR/bash-only/bash"
+
+  run run_zsh '
+    local real_printf="${commands[printf]}" prefix
+    path=("$TEST_MOCK_BIN" "$TEST_TEMP_DIR/bash-only")
+    alias timeout=gtimeout
+    for prefix in zdx sys; do
+      if [[ "$prefix" == sys ]]; then
+        unfunction _zdx_run_with_timeout || exit 91
+      fi
+      "_${prefix}_run_with_timeout" 7 "$real_printf" "%s\n" "$prefix-ok" || exit 92
+    done
+  '
+
+  [ "$status" -eq 0 ]
+  [ "$output" = $'zdx-ok\nsys-ok' ]
+  [ "$(grep -c '^gtimeout -k 2s 7s ' "$PLATFORM_CALLS")" -eq 2 ]
 }
 
 @test "platform tools: the Zsh watchdog bounds a command without timeout or gtimeout" {
@@ -261,7 +284,91 @@ SH
   '
 
   [ "$status" -eq 0 ]
-  [ "$output" = $'zdx:rc=1\nsys:rc=1' ]
+  [ "$output" = $'zdx:rc=124\nsys:rc=124' ]
+}
+
+@test "platform tools: an unwritable marker keeps the deadline and the status of a finished command" {
+  _platform_prepare_watchdog_clock
+  run run_zsh '
+    source "$PLATFORM_NO_TIMEOUT" || exit 90
+    source "$PLATFORM_WATCHDOG_CLOCK" || exit 91
+    export TMPDIR="$PLATFORM_TMP"
+    # A full disk still creates the empty marker but refuses its first byte.
+    syswrite() { return 2; }
+    local prefix started
+    local -i rc
+    for prefix in zdx sys; do
+      if [[ "$prefix" == sys ]]; then
+        unfunction _zdx_run_with_timeout || exit 92
+      fi
+      "_${prefix}_run_with_timeout" 5 zsh -fc "emulate -R zsh; exit 7"
+      rc=$?
+      print -r -- "${prefix}:finished=$rc"
+      started=$(_zdx_test_monotonic_ns) || exit 93
+      "_${prefix}_run_with_timeout" 1 sleep 20
+      rc=$?
+      _platform_watchdog_check_duration "$started" 8 "$rc" || exit $?
+      print -r -- "${prefix}:expired=$rc"
+      # The watchdog inherits the TERM function of the caller.
+      ( TRAPTERM() { return 0; }; "_${prefix}_run_with_timeout" 5 zsh -fc "emulate -R zsh; exit 7" )
+      print -r -- "${prefix}:own-trap=$?"
+    done
+  '
+
+  [ "$status" -eq 0 ]
+  [ "$output" = $'zdx:finished=7\nzdx:expired=124\nzdx:own-trap=7\nsys:finished=7\nsys:expired=124\nsys:own-trap=7' ]
+  [ -z "$(ls -A "$PLATFORM_TMP")" ]
+}
+
+@test "platform tools: a marker that recovers after the deadline cannot excuse an expired command" {
+  run run_zsh '
+    source "$PLATFORM_NO_TIMEOUT" || exit 90
+    export TMPDIR="$PLATFORM_TMP"
+    # Only the watchdog finds the disk full. The caller writes its token once
+    # the stopped command is gone.
+    syswrite() {
+      [[ "$token" != watchdog ]] || return 2
+      builtin syswrite "$@"
+    }
+    stopped_cleanly() { trap "exit 0" TERM; command sleep 20 & wait; return 7; }
+    local prefix
+    for prefix in zdx sys; do
+      if [[ "$prefix" == sys ]]; then
+        unfunction _zdx_run_with_timeout || exit 91
+      fi
+      "_${prefix}_run_with_timeout" 1 stopped_cleanly
+      print -r -- "${prefix}:expired=$?"
+    done
+  '
+
+  [ "$status" -eq 0 ]
+  [ "$output" = $'zdx:expired=124\nsys:expired=124' ]
+  [ -z "$(ls -A "$PLATFORM_TMP")" ]
+}
+
+@test "platform tools: the watchdog returns the command's status to an ERR_EXIT caller and leaves no marker" {
+  run run_zsh '
+    source "$PLATFORM_NO_TIMEOUT" || exit 90
+    export TMPDIR="$PLATFORM_TMP"
+    local prefix
+    for prefix in zdx sys; do
+      if [[ "$prefix" == sys ]]; then
+        unfunction _zdx_run_with_timeout || exit 91
+      fi
+      (
+        setopt err_exit
+        "_${prefix}_run_with_timeout" 5 true
+        print -r -- "${prefix}:survived"
+        "_${prefix}_run_with_timeout" 5 zsh -fc "emulate -R zsh; exit 7"
+        print -r -- "${prefix}:unreachable"
+      )
+      print -r -- "${prefix}:status=$?"
+    done
+  '
+
+  [ "$status" -eq 0 ]
+  [ "$output" = $'zdx:survived\nzdx:status=7\nsys:survived\nsys:status=7' ]
+  [ -z "$(ls -A "$PLATFORM_TMP")" ]
 }
 
 @test "platform tools: timeout claims close descriptors on success and refused opens" {
@@ -952,12 +1059,12 @@ SH
 _platform_one_shot_no_timeout() {
   export PLATFORM_ONE_SHOT_NO_TIMEOUT="$TEST_TEMP_DIR/one-shot-no-timeout.zsh"
   cat > "$PLATFORM_ONE_SHOT_NO_TIMEOUT" <<'ZSH'
-command() {
-  if [[ "$1" == -v && ( "$2" == timeout || "$2" == gtimeout ) ]]; then
-    [[ "$2" == gtimeout ]] && unfunction command
+whence() {
+  if [[ "$1" == -p && "${@[-1]}" == (timeout|gtimeout) ]]; then
+    [[ "${@[-1]}" == gtimeout ]] && unfunction whence
     return 1
   fi
-  builtin command "$@"
+  builtin whence "$@"
 }
 ZSH
 }
@@ -1441,11 +1548,11 @@ SH
 @test "platform tools: watchdog callbacks inherit options in a child shell" {
   run run_zsh '
     builtin cd -- "$HOME" || exit 80
-    command() {
-      if [[ "${1:-}" == -v && ( "${2:-}" == timeout || "${2:-}" == gtimeout ) ]]; then
+    whence() {
+      if [[ "$1" == -p && "${@[-1]}" == (timeout|gtimeout) ]]; then
         return 1
       fi
-      builtin command "$@"
+      builtin whence "$@"
     }
     setopt sh_word_split
     typeset -g CORE_OPTIONS_CALLBACK_EFFECT=parent

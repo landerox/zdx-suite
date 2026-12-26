@@ -1,6 +1,6 @@
 # Suites and ownership map
 
-ZDX 0.1.0 ships two suites and the `zdx-menu` launcher. The suites expose 51 public commands. Each row of a suite's inventory fixture names the command, its implementation module and its risk classification.
+ZDX 0.1.1 ships two suites and the `zdx-menu` launcher. The suites expose 51 public commands. Each row of a suite's inventory fixture names the command, its implementation module and its risk classification.
 
 | Entry point | Commands | Ownership | Contract | Inventory |
 | --- | ---: | --- | --- | --- |

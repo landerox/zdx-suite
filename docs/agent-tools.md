@@ -41,7 +41,8 @@ Setup links the five skills into `~/.codex/skills/` and the checkout's ignored
 `.claude/skills/`. It merges four hook events into `~/.codex/hooks.json` and
 `.claude/settings.local.json`, preserving existing hooks and permissions.
 Setup refuses unrelated destinations, validates both configurations before
-publishing either and checks for concurrent edits before replacement. A new
+publishing either and checks for concurrent edits before replacement. An
+existing configuration must hold exactly one JSON object. A new
 directory at a planned filename cannot receive a nested link or configuration.
 Publication is atomic per file. Rerun after resolving a conflict to complete
 a partial setup. No package or MCP server is installed.
@@ -99,9 +100,11 @@ content clears preexisting pending work. A new marker published during the
 check remains in place. No prompts, commands, credentials, transcripts or
 raw client identifiers are persisted. Hooks never source `functions.zsh`,
 user configuration or overrides, and never execute tool input.
-Transient correlation snapshots are capped at 256 entries. A process terminated
-with `SIGKILL` can leave `gate.lock`; verify no gate is running before removing
-that empty lock directory and retrying.
+Transient correlation snapshots are capped at 256 entries. A new call evicts
+the oldest one. A call that finishes without its snapshot counts as a change,
+and so does one without a usable `tool_use_id`. Typed reads never count.
+A process terminated with `SIGKILL` can leave `gate.lock`; verify no gate is
+running before removing that empty lock directory and retrying.
 
 The policy parser is a lexical backstop. Indirect scripts, aliases, and
 external tool behavior still require client permissions and sandboxing. The

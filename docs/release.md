@@ -65,4 +65,6 @@ An existing release must use the exact tag as its title, have an empty descripti
 
 ## Later releases
 
-Change the version through a pull request. Commitizen's `version_files` in `pyproject.toml` cover `pyproject.toml` and `functions/zdx-version.zsh`. Refresh `uv.lock` with `uv lock`, then add a `## [X.Y.Z]` section and its `[X.Y.Z]:` release link to the changelog. `test/zdx_contract.bats` fails while the four places disagree. After the merge, tag the commit on `main` as above.
+Record each change under `## [Unreleased]` in `CHANGELOG.md`, in the pull request that makes it.
+
+Change the version through a pull request. Commitizen's `version_files` in `pyproject.toml` cover `pyproject.toml` and `functions/zdx-version.zsh`. Refresh `uv.lock` with `uv lock`, then rename `## [Unreleased]` to `## [X.Y.Z] — YYYY-MM-DD`. Add the `[X.Y.Z]:` release link and open an empty `## [Unreleased]` section above the new version. Set the `[Unreleased]:` compare link to start from the new tag. Name the new version in `AGENTS.md`, `README.md`, `docs/README.md`, `docs/installation.md` and `docs/suites.md`, so the tagged tree documents its own release. `test/zdx_contract.bats` fails while these places disagree. After the merge, tag the commit on `main` as above.

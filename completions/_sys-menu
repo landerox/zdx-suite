@@ -81,7 +81,7 @@ case "$subcommand" in
           '(- *)'{-h,--help}'[Show command usage]' \
           '(-h --help --dry-run)--dry-run[Display the update plan without changing state]' \
           '(-h --help -y --yes)'{-y,--yes}'[Confirm the update plan]' \
-          '(-h --help -v --verbose)'{-v,--verbose}'[Show complete APT invocations for executed operations]' \
+          '(-h --help -v --verbose)'{-v,--verbose}'[Stream tool output live and show additional detail for this run]' \
           '(-h --help --include-phased-updates)--include-phased-updates[Include phased updates in the APT transaction]'
         ;;
       update-snap|update-brew|update-awscli|update-starship|update-fzf|update-omz|update-zsh-plugins)

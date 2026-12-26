@@ -212,7 +212,102 @@ _dev_clean_parents_unchanged() {
   [[ "${(j:/:)reply}" == "${_dev_clean_plan_parents[$relative]}" ]]
 }
 
+# --- Cleanup scope ----------------------------------------------------------
+
+# Status 0 when the project in a directory proves that a category applies. A
+# root target/ is Cargo output only when Cargo.toml or Cargo's own CACHEDIR.TAG
+# marker proves it; otherwise it may be project data. dbt output is proven only
+# by a regular, non-symlinked dbt_project.yml. Other categories need no marker.
+_dev_clean_category_applies() {
+  case "$1" in
+    rust) [[ -f "$2/Cargo.toml" || -f "$2/target/CACHEDIR.TAG" ]] ;;
+    dbt)  [[ -f "$2/dbt_project.yml" && ! -L "$2/dbt_project.yml" ]] ;;
+  esac
+}
+
+# True when <directory> is a bare Git repository.
+_dev_clean_bare_repository() {
+  [[ -f "$1/HEAD" && -d "$1/objects" && -d "$1/refs" ]]
+}
+
+# True when <root> is, or lies inside, the data of a Git repository: a bare one
+# or a .git directory. A worktree ends the search, wherever it is checked out.
+_dev_clean_root_is_repository_data() {
+  local directory="$1"
+  while [[ "$directory" != / ]]; do
+    [[ ! -e "$directory/.git" && ! -L "$directory/.git" ]] || return 1
+    ! _dev_clean_bare_repository "$directory" || return 0
+    directory="${directory:h}"
+  done
+  return 1
+}
+
+# True when a directory between the root and a relative target is a repository.
+_dev_clean_inside_repository() {
+  local parent="${1:h}"
+  while [[ "$parent" != . ]]; do
+    [[ ! -e "$parent/.git" && ! -L "$parent/.git" ]] || return 0
+    ! _dev_clean_bare_repository "$parent" || return 0
+    parent="${parent:h}"
+  done
+  return 1
+}
+
+# Rechecks what put a planned target in scope, from the categories recorded in
+# the caller's _dev_clean_target_categories table. REPLY names the reason when
+# a directory above the target became a repository, which only OS junk may be
+# inside, or when no selecting category still finds its project marker. A call
+# without that table checks only the directories.
+_dev_clean_still_in_scope() {
+  local relative="$1" category=""
+  local -i recorded=${+parameters[_dev_clean_target_categories]}
+  local -a categories=()
+  (( recorded )) \
+    && categories=(${(s: :)_dev_clean_target_categories[$relative]-})
+  REPLY=""
+
+  if (( ! ${categories[(Ie)junk]} )) \
+    && _dev_clean_inside_repository "$relative"; then
+    REPLY="is inside a nested repository"
+    return 1
+  fi
+
+  (( recorded )) || return 0
+  for category in "${categories[@]}"; do
+    _dev_clean_category_applies "$category" . && return 0
+  done
+  REPLY="no longer has its project marker"
+  return 1
+}
+
 # --- Protected targets ------------------------------------------------------
+
+# Status 0 when no state directory exists at an absolute path. Only a lookup in
+# a directory that can be searched proves that. Status 1 is a refused lookup:
+# the path could still be another spelling of a cleanup target. A link whose
+# target could not be reached is followed by its text.
+_dev_clean_state_absent() {
+  local state_path="$1" missing=""
+  local -i links=0
+  local -a link_text=()
+
+  while (( links++ < 40 )); do
+    missing=""
+    until [[ -e "$state_path" || -L "$state_path" ]]; do
+      missing="/${state_path:t}$missing"
+      state_path="${state_path:h}"
+    done
+    if [[ -e "$state_path" ]]; then
+      [[ ! -d "$state_path" || ( -n "$missing" && -x "$state_path" ) ]]
+      return
+    fi
+    zstat -LA link_text +link -- "$state_path" 2>/dev/null || return 1
+    [[ "${link_text[1]}" == /* ]] \
+      || link_text[1]="${state_path:h}/${link_text[1]}"
+    state_path="${link_text[1]}$missing"
+  done
+  return 1
+}
 
 # Sets `reply` to interleaved guard records for the Developer state
 # directories, DEV_BACKUP_DIR and DEV_REPORT_DIR, below the cleanup root:
@@ -225,7 +320,8 @@ _dev_clean_parents_unchanged() {
 # same directory, such as a symlinked path, is covered too. The parents are
 # named from the resolved path, never through the state directory, which may
 # be unreadable. A state directory outside the root needs no guard.
-# Status 1 means an existing state directory could not be inspected.
+# Status 1 means a state directory could be neither inspected nor proven
+# absent.
 _dev_clean_state_guards() {
   local root="$1"
   local subject="" configured="" absolute="" literal="" physical=""
@@ -249,9 +345,12 @@ _dev_clean_state_guards() {
     [[ "$literal" == "$root"/* ]] && guards+=(path "$subject" "$literal")
 
     physical="${absolute:A}"
-    [[ -d "$physical" ]] || continue
-    # The upward walk ends at the filesystem root only for an absolute path.
+    # An upward walk ends at the filesystem root only for an absolute path.
     [[ "$physical" == /* ]] || return 1
+    if [[ ! -d "$physical" ]]; then
+      _dev_clean_state_absent "$physical" || return 1
+      continue
+    fi
     walk_path="$physical"
     pending=()
     while true; do
@@ -378,12 +477,13 @@ _dev_clean_target_protected() {
 # file itself so a replaced link or FIFO cannot redirect or stall the read.
 _dev_clean_appledouble() {
   emulate -L zsh
-  unsetopt multibyte
+  unsetopt multibyte force_float
   local file="$1" signature=""
   local -i fd
   local -A info=()
   zmodload -F zsh/system b:sysopen b:sysread || return 1
-  sysopen -r -o nofollow,nonblock,cloexec -u fd -- "$file" 2>/dev/null || return 1
+  [[ -f "$file" && ! -L "$file" ]] || return 1
+  sysopen -r -o "$_DEV_OPEN_OPTIONS" -u fd -- "$file" 2>/dev/null || return 1
   {
     zstat -H info -f "$(( fd ))" 2>/dev/null || return 1
     (( (info[mode] & 8#170000) == 8#100000 )) || return 1
@@ -472,6 +572,8 @@ _dev_clean_limit_nul_stream() {
 
 # Sets `reply` to nested repository roots discovered from .git markers.
 # Generated dependency and vendored trees are pruned before marker discovery.
+# A bare repository has no such marker; _dev_clean_collect leaves out what
+# lies inside one.
 _dev_clean_repository_roots() {
   local root="$1"
   local depth="$2"
@@ -485,7 +587,8 @@ _dev_clean_repository_roots() {
   local -i marker_depth=$(( depth + 1 ))
   local markers=""
   markers=$(
-    _dev_find warn --timeout 15 "$root" -mindepth 1 -maxdepth "$marker_depth" \
+    _dev_pipe_producer _dev_find warn --timeout 15 "$root" \
+      -mindepth 1 -maxdepth "$marker_depth" \
       \( -name '.git' -print0 -prune \) -o \
       \( -type d \( \
         -name '.venv' -o -name 'node_modules' \
@@ -497,7 +600,8 @@ _dev_clean_repository_roots() {
       | _dev_clean_limit_nul_stream \
         "Nested repository marker inventory" "$limit"
     local -a pipeline_status=("${pipestatus[@]}")
-    (( pipeline_status[1] == 130 || pipeline_status[1] == 143 )) && return "${pipeline_status[1]}"
+    (( pipeline_status[1] == 194 )) && return 130
+    (( pipeline_status[1] == 143 )) && return 143
     (( pipeline_status[1] == 0 && pipeline_status[2] == 0 ))
   ) || {
     local -i rc=$?
@@ -527,21 +631,23 @@ _dev_clean_repository_roots() {
 # authorize deletion. Generated clone exceptions affect only repositories.
 _dev_clean_directory_safe_to_remove() {
   local scan_path="$1" allow_repositories="${2:-0}"
-  local observation="" marker="" repository=""
+  local observation="" marker="" repository="" find_program=""
   local -i probe_rc=0
   REPLY="could not be completely checked for protected data"
+  # The deadline service would run a shell function of this name.
+  find_program=$(builtin whence -p -- find 2>/dev/null) || return 1
   _dev_validate_clean_limit || return 1
   local -i limit=$(( 10#$DEV_CLEAN_MAX_TARGETS ))
   [[ "$scan_path" == /* ]] || scan_path="./$scan_path"
   observation=$(
-    _dev_run_with_timeout 15 find "$scan_path" \
+    _dev_pipe_producer _dev_run_with_timeout 15 "$find_program" "$scan_path" \
       \( -name '.git' -o -name HEAD \
         -o -name '*.duckdb*' -o -name 'duckdb_temp*' \) -print0 \
       2>/dev/null \
       | _dev_clean_limit_nul_stream "Cleanup protected-data inventory" "$limit"
     local -a scan_status=("${pipestatus[@]}")
-    (( scan_status[1] == 130 || scan_status[1] == 143 )) \
-      && return "${scan_status[1]}"
+    (( scan_status[1] == 194 )) && return 130
+    (( scan_status[1] == 143 )) && return 143
     (( scan_status[1] == 0 && scan_status[2] == 0 ))
   ) || probe_rc=$?
   (( probe_rc == 0 )) || return "$probe_rc"
@@ -559,8 +665,7 @@ _dev_clean_directory_safe_to_remove() {
       HEAD)
         (( allow_repositories )) && continue
         repository="${marker:h}"
-        if [[ -f "$marker" && -d "$repository/objects" \
-          && -d "$repository/refs" ]]; then
+        if _dev_clean_bare_repository "$repository"; then
           REPLY="contains a nested repository"
           return 1
         fi
@@ -635,12 +740,14 @@ _dev_clean_find() {
   local -i limit=$(( 10#$DEV_CLEAN_MAX_TARGETS ))
   local mode=quiet
   [[ "$depth" == junk ]] && mode=warn
-  _dev_find "$mode" --timeout 15 "$root" -mindepth 1 "${depth_options[@]}" \
+  _dev_pipe_producer _dev_find "$mode" --timeout 15 "$root" \
+    -mindepth 1 "${depth_options[@]}" \
     "${exclusions[@]}" \
     -type "$node_type" \( "${name_expression[@]}" \) -print0 \
     | _dev_clean_limit_nul_stream "Cleanup discovery" "$limit" "$depth"
   local -a pipeline_status=("${pipestatus[@]}")
-  (( pipeline_status[1] == 130 || pipeline_status[1] == 143 )) && return "${pipeline_status[1]}"
+  (( pipeline_status[1] == 194 )) && return 130
+  (( pipeline_status[1] == 143 )) && return 143
   if (( pipeline_status[1] != 0 || pipeline_status[2] != 0 )); then
     return 1
   fi
@@ -743,10 +850,8 @@ _dev_clean_collect() {
       }
       ;;
     rust)
-      # A root target/ is Cargo output only when Cargo.toml or Cargo's own
-      # CACHEDIR.TAG marker proves it; otherwise it may be project data.
       if (( ! _DEV_CLEAN_KEEP_BUILD )) \
-        && [[ -f "$root/Cargo.toml" || -f "$root/target/CACHEDIR.TAG" ]]; then
+        && _dev_clean_category_applies rust "$root"; then
         directories=$(_dev_clean_find "$root" d 1 'target') || {
           local -i rc=$?
           (( rc == 130 || rc == 143 )) && return $rc
@@ -756,12 +861,10 @@ _dev_clean_collect() {
       fi
       ;;
     dbt)
-      # dbt output is proven only by a regular, non-symlinked dbt_project.yml
-      # at the root, and only root target/, dbt_packages/, and dbt's own log
-      # files are selected: logs/ may hold other tools' logs. --keep-build
-      # keeps target/, whose manifest.json serves state comparison (--defer).
-      [[ -f "$root/dbt_project.yml" && ! -L "$root/dbt_project.yml" ]] \
-        || return 0
+      # Only root target/, dbt_packages/, and dbt's own log files are
+      # selected: logs/ may hold other tools' logs. --keep-build keeps
+      # target/, whose manifest.json serves state comparison (--defer).
+      _dev_clean_category_applies dbt "$root" || return 0
       local -a dbt_directory_names=(dbt_packages)
       (( _DEV_CLEAN_KEEP_BUILD )) || dbt_directory_names+=(target)
       local dbt_directories=""
@@ -871,6 +974,12 @@ _dev_clean_collect() {
         continue
       fi
     fi
+    # Discovery prunes repositories by their .git marker, which a bare one
+    # lacks. Only OS junk may be inside either.
+    if [[ "$category" != junk ]] && _dev_clean_inside_repository "$relative"; then
+      continue
+    fi
+
     # Removing a directory would also remove a nested repository inside it.
     # Terraform's module cache and dbt's package directory legitimately
     # contain the Git clones that `terraform init` and `dbt deps` recreate.
@@ -892,6 +1001,7 @@ _dev_clean_collect() {
       _dev_clean_appledouble_files[$relative]=1
     fi
     _dev_clean_candidate_types[$candidate]="$object_type"
+    _dev_clean_target_categories[$relative]+=" $category"
     reply+=("$candidate")
   done
 
@@ -1079,7 +1189,9 @@ _dev_clean_apply() {
   local -i removal_rc=0
   local -i target_count=$(( ${#records[@]} / 4 )) index=0
   local relative expected_device expected_inode expected_type protected_reason
+  local parent=""
   local -a current_identity=() result_rows=()
+  local -A removed_targets=()
   local REPLY
 
   local -i record_index
@@ -1100,9 +1212,22 @@ _dev_clean_apply() {
     fi
 
     if [[ ! -e "$relative" && ! -L "$relative" ]]; then
-      # Already gone, usually because a parent directory was removed first.
-      skipped=$(( skipped + 1 ))
-      _dev_clean_result_row "$index" skipped "$root" "$relative" "already absent"
+      # A parent removed by this plan took the target along. Otherwise only the
+      # recorded parents, still searchable, prove that the target is gone.
+      parent="${relative:h}"
+      while [[ "$parent" != . ]] && (( ! ${+removed_targets[$parent]} )); do
+        parent="${parent:h}"
+      done
+      if [[ "$parent" != . ]] || { [[ -x "${relative:h}" ]] \
+        && _dev_clean_parents_unchanged "$relative"; }; then
+        skipped=$(( skipped + 1 ))
+        _dev_clean_result_row "$index" skipped "$root" "$relative" "already absent"
+      else
+        _dev_warn \
+          "Refusing a target below a directory changed after planning: $(_dev_display_escape "$relative")"
+        failed=$(( failed + 1 ))
+        _dev_clean_result_row "$index" blocked "$root" "$relative" "parent directory changed after planning"
+      fi
       result_rows+=("$REPLY")
       continue
     fi
@@ -1129,13 +1254,13 @@ _dev_clean_apply() {
 
     if [[ "$expected_type" == directory ]]; then
       allow_repositories=0
-      if [[ "${relative:t}" == .terraform \
-        || ( "$relative" == dbt_packages \
-          && -f ./dbt_project.yml && ! -L ./dbt_project.yml ) ]]; then
+      if [[ "${relative:t}" == .terraform ]] \
+        || { [[ "$relative" == dbt_packages ]] \
+          && _dev_clean_category_applies dbt .; }; then
         allow_repositories=1
       fi
       directory_rc=0
-      _dev_clean_directory_safe_to_remove \
+      _dev_catch_interrupt _dev_clean_directory_safe_to_remove \
         "$relative" "$allow_repositories" || directory_rc=$?
       if (( directory_rc == 130 || directory_rc == 143 )); then
         failed=$(( failed + 1 ))
@@ -1182,9 +1307,11 @@ _dev_clean_apply() {
       continue
     fi
 
-    # Discovery already left out the suite's own state and DuckDB file names.
-    # The frozen record is checked again against the current state locations.
-    if _dev_clean_target_protected "$root" "$relative" "$expected_type"; then
+    # Discovery already left out nested repositories, output without its
+    # project marker, the suite's own state and DuckDB file names. The frozen
+    # record is checked again against what is there now.
+    if ! _dev_clean_still_in_scope "$relative" \
+      || _dev_clean_target_protected "$root" "$relative" "$expected_type"; then
       protected_reason="$REPLY"
       _dev_warn \
         "Refusing a target that $protected_reason: $(_dev_display_escape "$relative")"
@@ -1220,9 +1347,11 @@ _dev_clean_apply() {
 
     removal_rc=0
     if [[ "$expected_type" == "directory" ]]; then
-      command rm -rf -- "$relative" 2>/dev/null || removal_rc=$?
+      _dev_catch_interrupt command rm -rf -- "$relative" 2>/dev/null \
+        || removal_rc=$?
     else
-      command rm -f -- "$relative" 2>/dev/null || removal_rc=$?
+      _dev_catch_interrupt command rm -f -- "$relative" 2>/dev/null \
+        || removal_rc=$?
     fi
     if (( removal_rc == 130 || removal_rc == 143 )); then
       # An interrupted removal ends the cleanup. No later target is removed,
@@ -1236,6 +1365,7 @@ _dev_clean_apply() {
     fi
     if (( removal_rc == 0 )); then
       removed=$(( removed + 1 ))
+      removed_targets[$relative]=1
     elif [[ "$expected_type" == "directory" ]]; then
       _dev_warn \
         "Could not remove directory: $(_dev_display_escape "$relative")"
@@ -1348,6 +1478,12 @@ _dev_clean_workflow() {
   _dev_clean_display_path "$root"
   local root_display="$REPLY"
 
+  # A branch or tag there can have the name of an artifact, such as build.
+  if (( depth )) && _dev_clean_root_is_repository_data "$root"; then
+    _dev_warn "This directory holds the data of a Git repository, so no project artifact is planned."
+    categories=(${(M)categories:#junk})
+  fi
+
   local -a _dev_clean_pruned_repositories=()
   if (( depth )); then
     _dev_clean_repository_roots "$root" "$depth" || return $?
@@ -1358,6 +1494,7 @@ _dev_clean_workflow() {
 
   local -a targets=() category_counts=()
   local -A _dev_clean_candidate_types=() _dev_clean_appledouble_files=()
+  local -A _dev_clean_target_categories=()
   local category
   for category in "${categories[@]}"; do
     reply=()

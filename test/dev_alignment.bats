@@ -182,6 +182,37 @@ EOF
   [[ "$output" != *"Using the installed pip-audit binary"* ]]
 }
 
+@test "dev alignment: a tool that exists only as a shell function counts as missing" {
+  printf '#!/usr/bin/env sh\necho pyright-ran\n' > "$TEST_MOCK_BIN/pyright"
+  chmod -- 755 "$TEST_MOCK_BIN/pyright"
+  : > "$DEV_PROJECT/app.py"
+  # The host may have the tools that this test needs to be absent.
+  local directory program
+  mkdir "$HOME/system"
+  for directory in /usr/bin /bin; do
+    for program in "$directory"/*; do
+      case "${program##*/}" in terraform|tflint|ty) continue ;; esac
+      # A dangling link can appear twice, because /bin may be a link to /usr/bin.
+      [ -e "$program" ] && [ ! -e "$HOME/system/${program##*/}" ] || continue
+      ln -s "$program" "$HOME/system/"
+    done
+  done
+  run run_zsh '
+    cd "$DEV_PROJECT" || exit 90
+    path=("$TEST_MOCK_BIN" "$HOME/system")
+    ty() { print -r -- function-ran; }
+    terraform() { :; }
+    tflint() { :; }
+    _dev_menu_command_available terraform || print -r -- terraform-missing
+    _dev_have_command tflint || print -r -- tflint-missing
+    dev-check-types
+  '
+  [ "$status" -eq 0 ]
+  [[ "$output" == *terraform-missing* && "$output" == *tflint-missing* ]]
+  [[ "$output" == *pyright-ran* ]]
+  [[ "$output" != *function-ran* ]]
+}
+
 @test "dev alignment: Node menu availability mirrors the runtime runner" {
   mkdir -p "$DEV_PROJECT/node_modules/.bin"
   : > "$DEV_PROJECT/node_modules/.bin/eslint"
@@ -205,14 +236,13 @@ EOF
   [ "$status" -eq 0 ]
   printf '%s\n' "$output" | grep -Fxq 'markdownlint'
 
+  printf '#!/usr/bin/env sh\nexit 0\n' > "$TEST_MOCK_BIN/npx"
+  chmod -- 755 "$TEST_MOCK_BIN/npx"
   run run_zsh '
     cd "$DEV_PROJECT"
     command() {
       if [[ "$1" == "-v" && "$2" == "prettier" ]]; then
         return 1
-      fi
-      if [[ "$1" == "-v" && "$2" == "npx" ]]; then
-        return 0
       fi
       builtin command "$@"
     }
@@ -595,6 +625,15 @@ EOF
 
   run env COMPLETION="$completion" zsh -f -c '
     emulate -R zsh
+    typeset -a words=(dev-run-bandit)
+    _arguments() { print -rl -- "$@"; }
+    source "$COMPLETION"
+  '
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"--high-only[Report only high severity, high confidence findings]"* ]]
+
+  run env COMPLETION="$completion" zsh -f -c '
+    emulate -R zsh
     typeset -a words=(dev-menu dev-update-deps --)
     integer CURRENT=3
     _arguments() {
@@ -956,6 +995,43 @@ EOF
 
   [ "$status" -eq 1 ]
   [[ "$output" == *"uv is required to validate uv.lock."* ]]
+}
+
+@test "dev alignment: health does not trust a hook query that ran out of time" {
+  printf '[project]\nname = "demo"\nversion = "1.0.0"\ndependencies = []\n' \
+    > "$DEV_PROJECT/pyproject.toml"
+  printf 'version = 1\n' > "$DEV_PROJECT/uv.lock"
+  : > "$DEV_PROJECT/.pre-commit-config.yaml"
+  mkdir -p "$DEV_PROJECT/.venv/bin"
+  printf '%s\n' '#!/usr/bin/env bash' \
+    'case "${1:-}" in' \
+    "  --version) echo 'Python 3.12.10' ;;" \
+    "  *) echo 'cpython|3.12.10' ;;" \
+    'esac' > "$DEV_PROJECT/.venv/bin/python"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$TEST_MOCK_BIN/uv"
+  printf '#!/usr/bin/env bash\necho "git version 1"\n' > "$TEST_MOCK_BIN/git"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$HOME/hook"
+  chmod -- 755 "$DEV_PROJECT/.venv/bin/python" "$TEST_MOCK_BIN/uv" \
+    "$TEST_MOCK_BIN/git" "$HOME/hook"
+
+  run run_zsh '
+    cd "$DEV_PROJECT" || return 91
+    _dev_pypi_check_connectivity() { return 0; }
+    functions[_real_deadline]="$functions[_dev_run_with_timeout]"
+    # Git names the installed hook and then does not finish in time.
+    _dev_run_with_timeout() {
+      if [[ "$3" == rev-parse ]]; then
+        print -r -- "$HOME/hook"
+        return 124
+      fi
+      _real_deadline "$@"
+    }
+    dev-check-health
+  '
+
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"Pre-commit hooks were not checked: git did not finish"* ]]
+  [[ "$output" != *"Pre-commit hooks installed."* ]]
 }
 
 @test "dev alignment: health treats unknown requires-python validation as an issue" {

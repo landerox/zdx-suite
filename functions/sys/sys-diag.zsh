@@ -295,6 +295,8 @@ _sys_diag_inode_percent() {
 _sys_diag_format_bytes() {
   local byte_count="${1:-0}"
   local REPLY
+  # A dot for decimals, like the durations. LC_ALL also overrides a user LC_ALL.
+  local LC_ALL=C
   _sys_normalize_uint "$byte_count" || {
     print -r -- "unknown"
     return 2
@@ -416,7 +418,11 @@ _sys_diag_render_package_records() {
     [[ -n "$package_output" ]] && package_lines=("${(@f)package_output}")
     for package_line in "${package_lines[@]}"; do
       IFS=$'\t' read -r package_label package_count <<< "$package_line"
-      [[ "$package_count" =~ '^[0-9]+$' ]] || continue
+      if [[ "$package_count" == unknown ]]; then
+        package_count=unavailable
+      elif [[ ! "$package_count" =~ '^[0-9]+$' ]]; then
+        continue
+      fi
       package_label=$(_sys_display_escape "$package_label")
       _sys_label "$package_label:" "$package_count"
     done
@@ -439,14 +445,15 @@ _sys_diag_render_package_records() {
 }
 
 # stdout: the number of global npm packages. Status 3 when npm is not usable;
-# 1 when its bounded listing fails.
+# 1 when its bounded listing fails. The options pin the layout that is counted;
+# the user's npm configuration can select another one.
 _sys_diag_npm_global_count() {
   _sys_tool_available npm || return 3
   local npm_output
   local -a npm_lines=()
   npm_output=$(
     _sys_run_native_probe 5 "$_SYS_DIAG_PROBE_MAX_BYTES" \
-      npm list -g --depth=0 2>/dev/null
+      npm list -g --depth=0 --no-json --no-long --no-parseable 2>/dev/null
   ) \
     || return 1
   [[ -n "$npm_output" ]] && npm_lines=("${(@f)npm_output}")
@@ -601,7 +608,13 @@ _sys_info_json() {
   if package_output=$(_sys_diag_package_records 2>/dev/null); then
     for package_line in "${(@f)package_output}"; do
       IFS=$'\t' read -r package_label package_count <<< "$package_line"
-      [[ "$package_count" =~ '^[0-9]{1,9}$' ]] || continue
+      if [[ "$package_count" == unknown ]]; then
+        package_count=""
+      elif [[ "$package_count" =~ '^[0-9]{1,9}$' ]]; then
+        package_count=$(( 10#$package_count ))
+      else
+        continue
+      fi
       case "$package_label" in
         "APT packages")       package_key=apt ;;
         "RPM packages")       package_key=rpm ;;
@@ -613,7 +626,7 @@ _sys_info_json() {
         "Installer packages") package_key=installer ;;
         *)                    continue ;;
       esac
-      package_rows+=("$package_key"$'\t'"$(( 10#$package_count ))")
+      package_rows+=("$package_key"$'\t'"$package_count")
     done
   fi
   local -i count_rc=0
@@ -736,14 +749,12 @@ sys-info() {
     return 2
   }
 
-  if (( json )); then
-    _sys_json_require || return 1
-  fi
   _sys_capabilities_refresh_for_command || {
     _sys_error "Unable to detect host capabilities."
     return 1
   }
   if (( json )); then
+    _sys_json_require || return 1
     _sys_info_json
     return
   fi
@@ -761,7 +772,10 @@ sys-info() {
   _sys_label "OS:" "$(_sys_display_escape "$os_display")"
   _sys_label "Kernel:" "$(_sys_display_escape "$kernel_release")"
   _sys_label "Architecture:" "$(_sys_display_escape "$architecture")"
-  _sys_label "Environment:" "${environment_name:u}"
+  # An identifier such as native; a Turkish locale would capitalize i as İ.
+  local environment_label=""
+  () { local LC_ALL=C; environment_label="${environment_name:u}" }
+  _sys_label "Environment:" "$environment_label"
 
   if [[ "$environment_name" == "wsl" ]]; then
     local wsl_release windows_version

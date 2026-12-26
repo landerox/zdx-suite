@@ -30,7 +30,7 @@ _sys_telemetry_dir_safe() {
     current_dir+="/$component"
     [[ ! -L "$current_dir" ]] || return 1
     if [[ -e "$current_dir" ]]; then
-      [[ -d "$current_dir" && -O "$current_dir" ]] || return 1
+      [[ -d "$current_dir" && -O "$current_dir" && -x "$current_dir" ]] || return 1
     fi
   done
   [[ "${target_dir:A}" == "$home_abs"/* ]]
@@ -61,7 +61,7 @@ _sys_telemetry_validate_log() {
   local -a match=() mbegin=() mend=()
   local log_file="$1"
   local log_dir="${log_file:h}"
-  local max_bytes="$SYS_TELEMETRY_MAX_READ_BYTES"
+  local max_bytes="${SYS_TELEMETRY_MAX_READ_BYTES:-5242880}"
 
   [[ "$max_bytes" =~ '^[0-9]+$' \
     && "$max_bytes" != 0[0-9]* \
@@ -89,7 +89,7 @@ _sys_telemetry_report_log_error() {
       _sys_error "Telemetry log must be a readable, user-owned regular file."
       ;;
     2)
-      _sys_error "SYS_TELEMETRY_MAX_READ_BYTES must be a positive integer."
+      _sys_error "SYS_TELEMETRY_MAX_READ_BYTES must be between 1 and 134217728."
       ;;
     3)
       _sys_warn "No telemetry data found."
@@ -97,7 +97,7 @@ _sys_telemetry_report_log_error() {
       ;;
     4)
       _sys_error "Telemetry log exceeds the configured read limit."
-      _sys_dim "Current limit: ${SYS_TELEMETRY_MAX_READ_BYTES} bytes."
+      _sys_dim "Current limit: ${SYS_TELEMETRY_MAX_READ_BYTES:-5242880} bytes."
       ;;
   esac
 }
@@ -162,10 +162,6 @@ _sys_telemetry_records() {
     {
       if (NR > complete_lines) next
       if ($0 !~ flat_object) next
-      structural = $0
-      if (gsub(/\{/, "", structural) != 1) next
-      structural = $0
-      if (gsub(/\}/, "", structural) != 1) next
       if (key_count("suite") != 1 || key_count("command") != 1 \
           || key_count("duration_ms") != 1 || key_count("exit_code") != 1 \
           || key_count("timestamp") != 1) next
@@ -202,7 +198,10 @@ _sys_telemetry_dashboard() {
   fi
 
   local records_output
-  records_output=$(_sys_telemetry_records "$log_file") || return 1
+  records_output=$(_sys_telemetry_records "$log_file") || {
+    _sys_action_failure "$?" "Unable to read the telemetry log."
+    return $?
+  }
   local -a telemetry_records=()
   [[ -n "$records_output" ]] \
     && telemetry_records=("${(@f)records_output}")
@@ -229,7 +228,8 @@ _sys_telemetry_dashboard() {
   done
 
   local success_rate
-  printf -v success_rate '%.1f' $(( successful_runs * 100.0 / total_runs ))
+  # A dot for decimals, like the durations.
+  LC_ALL=C printf -v success_rate '%.1f' $(( successful_runs * 100.0 / total_runs ))
   local -i average_duration=$(( total_duration / total_runs ))
 
   _sys_header "System Telemetry Dashboard"
@@ -301,7 +301,7 @@ _sys_telemetry_dashboard() {
 
 _sys_telemetry_browse() {
   local REPLY
-  if ! command -v fzf &>/dev/null; then
+  if ! _sys_tool_available fzf; then
     _sys_error "fzf not found. Use 'sys-telemetry --dashboard' instead."
     return 1
   fi
@@ -316,7 +316,10 @@ _sys_telemetry_browse() {
   fi
 
   local records_output
-  records_output=$(_sys_telemetry_records "$log_file") || return 1
+  records_output=$(_sys_telemetry_records "$log_file") || {
+    _sys_action_failure "$?" "Unable to read the telemetry log."
+    return $?
+  }
   local -a telemetry_records=()
   [[ -n "$records_output" ]] \
     && telemetry_records=("${(@f)records_output}")
@@ -370,8 +373,8 @@ _sys_telemetry_browse() {
 
 # REPLY: the canonical telemetry directory below HOME. Clearing follows the
 # core writer's rule: no component is a link, HOME and each existing directory
-# below it belongs to the current user and cannot be written by group or other
-# users, and every ancestor of HOME is trusted. The core check applies when it
+# below it belongs to the current user, no other user can write it, and every
+# ancestor of HOME is trusted. The core check applies when it
 # is loaded; the suite's own copy keeps the rule when it is sourced directly.
 _sys_telemetry_state_dir() {
   emulate -L zsh
@@ -393,8 +396,9 @@ _sys_telemetry_state_dir() {
   REPLY=""
   [[ "$home_abs" != / ]] \
     && zstat -LH directory_state -- "$home_abs" 2>/dev/null \
-    && (( directory_state[uid] == EUID \
-      && (directory_state[mode] & 8#22) == 0 )) || return 1
+    && (( directory_state[uid] == EUID )) \
+    && _sys_owner_only_write "${directory_state[uid]}" \
+      "${directory_state[gid]}" "${directory_state[mode]}" || return 1
   if [[ "$target_dir" == "$HOME"/* ]]; then
     relative_dir="${target_dir#"$HOME"/}"
   elif [[ "$target_dir" == "$home_abs"/* ]]; then
@@ -413,8 +417,9 @@ _sys_telemetry_state_dir() {
       directory_state=()
       [[ -d "$current_dir" ]] \
         && zstat -LH directory_state -- "$current_dir" 2>/dev/null \
-        && (( directory_state[uid] == EUID \
-          && (directory_state[mode] & 8#22) == 0 )) || return 1
+        && (( directory_state[uid] == EUID )) \
+        && _sys_owner_only_write "${directory_state[uid]}" \
+          "${directory_state[gid]}" "${directory_state[mode]}" || return 1
     fi
   done
   [[ "${target_dir:A}" == "$home_abs"/* ]] || return 1
@@ -442,8 +447,9 @@ _sys_telemetry_state_snapshot() {
     && (( state[uid] == EUID )) || return 1
   case "$kind" in
     directory|private-directory)
-      (( (state[mode] & 8#170000) == 8#040000 \
-        && (state[mode] & 8#22) == 0 )) || return 1
+      (( (state[mode] & 8#170000) == 8#040000 )) \
+        && _sys_owner_only_write "${state[uid]}" "${state[gid]}" \
+          "${state[mode]}" || return 1
       if [[ "$kind" == private-directory ]]; then
         (( (state[mode] & 8#777) == 8#700 )) || return 1
       fi
@@ -484,7 +490,7 @@ _sys_telemetry_clear() {
   local assume_yes="${1:-0}"
   local dry_run="${2:-0}"
   local literal_dir="$HOME/.config/zdx"
-  local unsafe_path="Telemetry path must stay in user-owned directories, without links, that group and other users cannot write."
+  local unsafe_path="Telemetry path must stay in user-owned directories, without links, that no other user can write."
   local REPLY="" log_dir="" log_file="" log_identity=""
   local -a reply=()
 
@@ -499,6 +505,11 @@ _sys_telemetry_clear() {
     return 1
   fi
   if [[ ! -e "$log_file" ]]; then
+    # A directory that cannot be searched hides the log; it is not empty.
+    _sys_telemetry_dir_safe "$literal_dir" || {
+      _sys_error "Unable to inspect the telemetry log safely."
+      return 1
+    }
     _sys_info "Telemetry log is already empty."
     return 0
   fi
@@ -564,7 +575,9 @@ _sys_telemetry_clear() {
         _sys_error "$unsafe_path"
         return 1
       }
-    directory_id="$REPLY"
+    # A core writer makes the directory private before it asks for the lock,
+    # so its mode is no identity; each snapshot checks who can write to it.
+    directory_id="${REPLY%:*:*}"
 
     command mkdir -- "$lock_dir" 2>/dev/null || {
       _sys_error "Telemetry is busy; try again."
@@ -608,7 +621,7 @@ _sys_telemetry_clear() {
     _sys_telemetry_state_dir "$literal_dir" \
       && [[ "$REPLY" == "$log_dir" ]] \
       && _sys_telemetry_state_snapshot "$log_dir" directory \
-      && [[ "$REPLY" == "$directory_id" ]] \
+      && [[ "${REPLY%:*:*}" == "$directory_id" ]] \
       && _sys_telemetry_state_snapshot "$lock_dir" private-directory \
       && [[ "$REPLY" == "$lock_id" ]] \
       && _sys_telemetry_log_identity "$log_file" \
@@ -639,7 +652,7 @@ _sys_telemetry_clear() {
       && _sys_telemetry_state_dir "$literal_dir" \
       && [[ "$REPLY" == "$log_dir" ]] \
       && _sys_telemetry_state_snapshot "$log_dir" directory \
-      && [[ "$REPLY" == "$directory_id" ]]; then
+      && [[ "${REPLY%:*:*}" == "$directory_id" ]]; then
       if [[ -n "$clear_tmp" && -n "$stage_id" ]] \
         && _sys_telemetry_state_snapshot "$clear_tmp" stage \
         && [[ "$REPLY" == "$stage_id" ]]; then
@@ -749,19 +762,29 @@ sys-telemetry() {
       ;;
   esac
 
-  if ! command -v fzf &>/dev/null; then
+  if ! _sys_tool_available fzf; then
     _sys_error "fzf not found. Use a direct sys-telemetry flag instead."
     return 1
   fi
 
   local REPLY
   local rows_output=""
-  local -a options=()
+  local -a options=() start_options=()
   local selected_record="" action_name=""
-  local -i select_rc=0
+  local -i select_rc=0 action_rc=0 section_row=0
   while true; do
     rows_output=$(_sys_telemetry_menu_rows_build) || return $?
     options=("${(@f)rows_output}")
+
+    # As in sys-menu, the cursor starts on the first action, and a selected
+    # section row reopens the menu on the first action below it.
+    start_options=()
+    if typeset -f _zdx_fzf_start_row_option &>/dev/null \
+      && _zdx_fzf_start_row_option --after "$section_row" "${options[@]}"; then
+      start_options=("$REPLY")
+    elif (( section_row )); then
+      return 0
+    fi
 
     select_rc=0
     _sys_fzf_capture \
@@ -770,6 +793,8 @@ sys-telemetry() {
       --header='Local command history'\
 $'\n''Type to filter | Enter run | Esc cancel | Ctrl-/ details' \
       --bind='ctrl-/:toggle-preview' \
+      --preview='case {2} in :) printf "%s\n" {3} ;; *) printf "Command: sys-telemetry %s\n\n%s\n" {2} {3} ;; esac' \
+      "${start_options[@]}" \
       < <(printf '%s\n' "${options[@]}") || select_rc=$?
     selected_record="$REPLY"
     if (( select_rc == 1 || select_rc == 130 )); then
@@ -786,21 +811,27 @@ $'\n''Type to filter | Enter run | Esc cancel | Ctrl-/ details' \
     }
 
     action_name="${${selected_record#*|}%%|*}"
-    [[ "$action_name" == ":" ]] && continue
+    if [[ "$action_name" == ":" ]]; then
+      section_row=${options[(Ie)$selected_record]}
+      continue
+    fi
+    section_row=0
 
+    action_rc=0
     case "$action_name" in
-      --dashboard) _sys_telemetry_dashboard ;;
-      --browse)    _sys_telemetry_browse ;;
-      --clear)     _sys_telemetry_clear ;;
+      --dashboard) _sys_telemetry_dashboard || action_rc=$? ;;
+      --browse)    _sys_telemetry_browse || action_rc=$? ;;
+      --clear)     _sys_telemetry_clear || action_rc=$? ;;
       *)
         _sys_error "Invalid telemetry action returned by fzf."
         return 1
         ;;
     esac
 
+    (( action_rc == 0 )) || return $action_rc
     [[ -t 0 ]] || return 0
     _sys_dim "Press any key to return to the Telemetry menu..."
-    read -k1
+    read -k1 || return $?
   done
 }
 

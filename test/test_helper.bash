@@ -3,7 +3,7 @@
 # Status assertions use run -N (BATS 1.5+). Plain Bash probes also source this
 # helper, so declare the requirement only when the BATS API is available.
 if declare -F bats_require_minimum_version >/dev/null; then
-  bats_require_minimum_version 1.5.0
+  bats_require_minimum_version 1.8.0
 fi
 
 # Bash before 4.1 does not apply errexit to a failing [[ ]] or (( )) that is
@@ -36,6 +36,10 @@ export TEST_SUITE_ROOT
 # Record the host kernel before any test can shadow uname with a mock.
 TEST_HOST_OS=$(uname -s 2>/dev/null || true)
 export TEST_HOST_OS
+
+# The mode of every file a test creates comes from the umask, and the product
+# checks those modes. A test of another umask sets its own.
+umask 022
 
 # A caller's BASH_ENV runs again in every Bash mock and nested `bash -c`, and
 # ENV in every interactive POSIX shell; either can export what this helper
@@ -238,10 +242,11 @@ unset SYS_APT_AUTOMATIC_TAKEOVER SYS_COMMAND_CAPTURE_MAX_BYTES
 unset SYS_HEALTH_INCLUDE_APPLE_JOBS SYS_TELEMETRY_MAX_READ_BYTES
 # The System cleanup reads project runtime pins below this root.
 unset WS_BASE_DIR
-# Tool settings the suites read: editors, the pager, the active Python
+# Tool settings the suites or their tools read: editors, the pager, the TFLint
+# configuration, the caller's Oh My Zsh checkout, the active Python
 # environment, and the display that picks a clipboard tool.
-unset EDITOR VISUAL SUDO_EDITOR LESS VIRTUAL_ENV CONDA_PREFIX
-unset DISPLAY WAYLAND_DISPLAY
+unset EDITOR VISUAL SUDO_EDITOR PAGER LESS TFLINT_CONFIG_FILE ZSH ZSH_CUSTOM
+unset VIRTUAL_ENV CONDA_PREFIX DISPLAY WAYLAND_DISPLAY
 # Tests run a real uv and python3, which read every UV_* and PYTHON*
 # variable: UV_CACHE_DIR or PYTHONPYCACHEPREFIX would write outside the
 # sandbox, UV_INDEX_URL would change where uv resolves packages, and
@@ -491,6 +496,85 @@ skip_on_darwin() {
   if host_is_darwin; then
     skip "Linux-only by design: $1"
   fi
+}
+
+# use_test_accounts private|shared: point TEST_SUITE_ROOT at a copy of the
+# checkout whose write-access rule reads account files in the sandbox and takes
+# its Linux branch on every host. They describe the group of the sandbox files
+# as this user's own (private) or as one with a second member (shared), so no
+# test depends on the groups of the host. Call it before a fixture copies or
+# names a file of the checkout; a later call only rewrites the account files.
+use_test_accounts() {
+  local accounts="$TEST_TEMP_DIR/accounts" checkout="$TEST_TEMP_DIR/checkout"
+  local group_id second_member="" source_file
+  case "$1" in
+    private) ;;
+    shared) second_member=other ;;
+    *) return 2 ;;
+  esac
+  group_id=$(file_stat "$TEST_TEMP_DIR" gid) || return 1
+  mkdir -p "$accounts" || return 1
+  printf 'me:x:%s:%s::/home/me:/bin/zsh\nother:x:%s:%s::/home/other:/bin/zsh\n' \
+    "$EUID" "$group_id" "$((EUID + 1))" "$((group_id + 1))" >"$accounts/passwd"
+  printf 'mine:x:%s:%s\n' "$group_id" "$second_member" >"$accounts/group"
+  [[ ! -d "$checkout" ]] || return 0
+
+  mkdir "$checkout" || return 1
+  cp -R "$TEST_SUITE_ROOT/agent-tools" "$TEST_SUITE_ROOT/completions" \
+    "$TEST_SUITE_ROOT/functions" "$TEST_SUITE_ROOT/scripts" \
+    "$TEST_SUITE_ROOT/functions.zsh" "$TEST_SUITE_ROOT/zdx-suite.plugin.zsh" \
+    "$checkout/" || return 1
+  # Each path goes in as a literal of its language, and a rule that no longer
+  # has the expected form fails the fixture.
+  for source_file in functions.zsh functions/zdx-common.zsh functions/sys-common.zsh \
+    functions/dev-common.zsh agent-tools/hooks/checks.zsh; do
+    ACCOUNTS="$accounts" perl -pi -e '
+      BEGIN { ($accounts = $ENV{ACCOUNTS}) =~ s/\x27/\x27\\\x27\x27/g }
+      if (/^# >>> zdx-primitive owner-only-write$/ .. /^# <<< zdx-primitive owner-only-write$/) {
+        $reads += s{\$\(</etc/(passwd|group)\)}{\$(<\x27$accounts/$1\x27)}g;
+        s{-r /etc/(passwd|group)}{-r \x27$accounts/$1\x27}g;
+        $systems += s/case "\$\{OSTYPE:-\}" in/case linux in/;
+      }
+      END { $? ||= 1 unless $reads == 2 && $systems == 1 }' "$checkout/$source_file" || return 1
+  done
+  ACCOUNTS="$accounts" perl -pi -e '
+    BEGIN { ($accounts = $ENV{ACCOUNTS}) =~ s/([\\"])/\\$1/g }
+    if (/^def _zdx_install_private_group/ .. /^def _zdx_install_path/) {
+      $reads += s{"/etc/(passwd|group)"}{"$accounts/$1"};
+      $systems += s/sys\.platform/"linux"/g;
+    }
+    END { $? ||= 1 unless $reads == 2 && $systems == 2 }' "$checkout/scripts/install_fs.py" || return 1
+  export TEST_SUITE_ROOT="$checkout"
+}
+
+# use_zsh_locale NAME [CHARMAP]: set TEST_ZSH_LOCALE to Zsh code that switches
+# a run_zsh body to the locale NAME.CHARMAP (UTF-8 by default), such as tr_TR or
+# en_US ISO-8859-1. It uses the host's locale, or a private copy built in the
+# sandbox that leaves the host unchanged, and skips the test when neither
+# exists. The code runs inside Zsh only, so BATS and its tools keep the test
+# locale. Unlike C.UTF-8, these locales order ranges such as [a-z] by collation,
+# and Turkish folds I to a dotless i.
+# shellcheck disable=SC2034 # The sourcing test reads TEST_ZSH_LOCALE.
+use_zsh_locale() {
+  local name="$1" charmap="${2:-UTF-8}" listed=""
+  local private_root="$TEST_TEMP_DIR/locales"
+  # locale -a spells a charmap as utf8 or UTF-8, iso88591 or ISO8859-1.
+  listed=$(locale -a 2>/dev/null | command awk -v want="$name.$charmap" '
+    function key(value) { value = tolower(value); gsub("-", "", value); return value }
+    key($0) == key(want) { print; exit }
+  ') || true
+  if [[ -n "$listed" ]]; then
+    printf -v TEST_ZSH_LOCALE 'export LC_ALL=%q' "$listed"
+    return 0
+  fi
+  if ! { command -v localedef >/dev/null 2>&1 \
+    && mkdir -p "$private_root" \
+    && localedef --no-archive -i "$name" -f "$charmap" \
+      "$private_root/$name.$charmap" >/dev/null 2>&1; }; then
+    skip "needs the $name $charmap locale or its source files"
+  fi
+  printf -v TEST_ZSH_LOCALE 'export LOCPATH=%q; export LC_ALL=%q' \
+    "$private_root" "$name.$charmap"
 }
 
 cleanup_sandbox() {
@@ -794,6 +878,7 @@ normalized_function_body() {
     local name="_${2}_${3}" body="" noun=""
     (( ${+functions[$name]} )) || exit 92
     body="${functions[$name]//_${2}_/_P_}"
+    body="${body//_${(U)2}_/_P_}"
     shift 3
     for noun in "$@"; do
       body="${body//$noun/NOUN}"

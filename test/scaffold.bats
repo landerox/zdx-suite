@@ -51,6 +51,17 @@ assert_copy_unchanged() {
   grep -Fq ' 0 problems,' "$SURFACE_ERR"
 }
 
+@test "surfaces: a Turkish locale reads the same commands" {
+  use_zsh_locale tr_TR
+  SURFACE_STATUS=0
+  zsh -f -c "$TEST_ZSH_LOCALE"'; exec zsh -f "$1" check sys dev' _ \
+    "$SURFACE_TOOL" >"$SURFACE_OUT" 2>"$SURFACE_ERR" || SURFACE_STATUS=$?
+
+  [ "$SURFACE_STATUS" -eq 0 ] || { cat "$SURFACE_ERR" >&2; false; }
+  grep -Fq ' 0 problems,' "$SURFACE_ERR"
+  grep -Eq '^sys +sys-info +ok +ok +ok +ok +ok +ok +ok +ok +ok$' "$SURFACE_OUT"
+}
+
 @test "surfaces: unknown suites and options are invalid arguments" {
   surface check nosuite
   [ "$SURFACE_STATUS" -eq 2 ]
@@ -66,6 +77,22 @@ assert_copy_unchanged() {
   surface check nosuite
   [ "$SURFACE_STATUS" -eq 2 ]
   grep -Fq 'unknown suite "nosuite"' "$SURFACE_ERR"
+}
+
+@test "surfaces: an in-shell check keeps the caller's regular-expression variables" {
+  export SURFACE_TOOL
+  run -0 zsh -f -c '
+    emulate -R zsh
+    source "$SURFACE_TOOL" || exit 90
+    [[ "keep-me" =~ "^(keep)-(me)$" ]] || exit 91
+    before="$MATCH $MBEGIN $MEND $match[*] $mbegin[*] $mend[*]"
+    _zdx_surface_main check sys > "$HOME/out" 2> "$HOME/err" || exit 92
+    print -r -- "$before"
+    print -r -- "$MATCH $MBEGIN $MEND $match[*] $mbegin[*] $mend[*]"
+  '
+  [ "${#lines[@]}" -eq 2 ]
+  [ "${lines[0]}" = 'keep-me 1 7 keep me 1 6 4 7' ]
+  [ "${lines[1]}" = "${lines[0]}" ]
 }
 
 @test "surfaces: both suites require all direct completion bindings and lazy stubs" {
@@ -148,6 +175,27 @@ assert_copy_unchanged() {
   grep -Eq '^surfaces: dev/dev-run-bandit: no completion entry in subcmds \(completions/_dev-menu:[0-9]+\)$' "$SURFACE_ERR"
   grep -Eq '^surfaces: dev/dev-run-orphan: dispatcher arm without a fixture row \(functions/dev-common\.zsh:[0-9]+\)$' "$SURFACE_ERR"
   grep -Fq ' 3 problems,' "$SURFACE_ERR"
+}
+
+@test "surfaces: a commented-out menu record, help entry or launcher entry is missing" {
+  local menu="$SCAFFOLD_REPO/functions/dev-menu.zsh"
+  perl -0pi -e 's/^(  _dev_menu_entry \\\n)(.*"dev-run-ruff" \\\n)(.*\n)/#$1  # $2# $3/m or die "missing dev-run-ruff record"' \
+    "$menu"
+  perl -pi -e 's/^/  # / if /"  dev-run-tests, dev-run-coverage"/' "$menu"
+  perl -pi -e 's/^/#/ if /entry\\tMaintain Project/' \
+    "$SCAFFOLD_REPO/functions/zdx-common.zsh"
+  zsh -fn "$menu"
+
+  surface check dev
+
+  [ "$SURFACE_STATUS" -eq 1 ]
+  grep -Eq '^dev +dev-run-ruff +ok +ok +MISS +ok' "$SURFACE_OUT"
+  grep -Eq '^dev +dev-run-tests +ok +ok +ok +MISS' "$SURFACE_OUT"
+  grep -Eq '^dev +dev-run-coverage +ok +ok +ok +MISS' "$SURFACE_OUT"
+  grep -Fq "no launcher entry routed to 'dev'" "$SURFACE_ERR"
+  grep -Fq ' 4 problems,' "$SURFACE_ERR"
+  # Every other hint still names the original line.
+  grep -Fq "_dev_usage (functions/dev-menu.zsh:$(sed -n '/^_dev_usage() {/=' "$menu"))" "$SURFACE_ERR"
 }
 
 @test "new-command: a Developer dry run lists the planned command and leaves every file intact" {

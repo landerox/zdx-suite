@@ -24,7 +24,7 @@ unset _SYS_UPDATE_APT_KEYS_SOURCED
 # Status 0 when renewal is enabled (the default), 1 when SYS_APT_KEY_RENEWAL=0,
 # and 2 for any other value, which fails closed before any APT work.
 _sys_apt_key_renewal_enabled() {
-  case "${SYS_APT_KEY_RENEWAL:-1}" in
+  case "${SYS_APT_KEY_RENEWAL-1}" in
     1) return 0 ;;
     0) return 1 ;;
     *)
@@ -243,8 +243,9 @@ _sys_apt_key_emit_stanza() {
   local -a source_types=(${=type_text})
   [[ -n "${stanza[uris]-}" && -n "${stanza[suites]-}" ]] || return 0
   (( ${source_types[(Ie)deb]} || ${source_types[(Ie)deb-src]} )) || return 0
+  # APT's own list of negatives; it reads any other word as enabled.
   case "${${stanza[enabled]-yes}:l}" in
-    no|false|0) return 0 ;;
+    no|false|without|off|disable|0) return 0 ;;
   esac
   _sys_apt_key_signed_by_kind "${stanza[signed-by]-}" || return $?
   signed_by="$REPLY"
@@ -303,6 +304,8 @@ _sys_apt_key_parse_deb822() {
 _sys_apt_key_source_entries() {
   emulate -L zsh
   setopt EXTENDED_GLOB NULL_GLOB
+  # Every parser below splits words; the caller's IFS must not hide an entry.
+  local IFS=$' \t\n\0'
   local -a layout=() source_files=() records=()
   local source_file="" source_text="" control_text="" cat_program="" field=""
   local source_crlf=$'\r\n' source_lf=$'\n'
@@ -1053,6 +1056,8 @@ _sys_apt_key_renew() {
 _sys_apt_key_file_state() {
   emulate -L zsh
   setopt EXTENDED_GLOB
+  # A descriptor number must not print as a float.
+  unsetopt force_float
   local key_file="${1-}" digest_program="" digest="" field=""
   local -a digest_args=() reply=()
   local -A opened_state=() path_state=()
@@ -1071,7 +1076,7 @@ _sys_apt_key_file_state() {
   REPLY=""
   zmodload -F zsh/stat b:zstat 2>/dev/null \
     && zmodload zsh/system 2>/dev/null || return 1
-  sysopen -r -o nofollow,nonblock,cloexec -u input_fd -- "$key_file" \
+  sysopen -r -o "$_SYS_OPEN_OPTIONS" -u input_fd -- "$key_file" \
     2>/dev/null || return 1
   {
     zstat -H opened_state -f "$input_fd" 2>/dev/null \
@@ -1157,24 +1162,41 @@ _sys_apt_key_rollback() {
   _sys_apt_key_restore "$name" "$keyring" "$backup" "${fields[4]-}"
 }
 
-# Status 0 when <tail> shows APT fetching <repository> ("<uri> <suite>").
+# Status 0 when the <tail> of a failed refresh shows APT fetching <repository>
+# ("<uri> <suite>") without an Err: line, and only errors that name other
+# repositories. APT prints Get: before it verifies, so an error that names
+# none, or no error at all, leaves the repository unverified.
 _sys_apt_key_refreshed() {
   emulate -L zsh
   setopt EXTENDED_GLOB
   local tail="${1-}" repository="${2-}" line="" uri="" suite=""
+  local -i fetched=0 explained=0
   uri="${repository%% *}"
   suite="${repository#* }"
   for line in "${(@f)tail}"; do
     line="${line%$'\r'}"
-    [[ "$line" == (Hit|Get):<->" $uri"(|/)" $suite"(|" "*) ]] && return 0
+    if [[ "$line" == (Hit|Get|Err):<->" $uri"(|/)" $suite"(|" "*) ]]; then
+      [[ "$line" != Err:* ]] || return 1
+      fetched=1
+    elif [[ "$line" == "E: "* \
+      && "$line" != "E: Some index files failed to download."* ]]; then
+      [[ "$line" == *://* ]] || return 1
+      # The same URI can serve other suites. APT names each one as
+      # "<uri> <suite> Release" or by an index URL, which may encode it.
+      [[ "$line" != *"$uri"[/\ ]* ]] \
+        || [[ "$line" == *"$uri"((|/)\ [^\ ]##\ (|In)Release|/dists/[^\ /%]##/)* \
+          && "$line" != *"$uri"((|/)" $suite "|"/dists/$suite/")* ]] || return 1
+      explained=1
+    fi
   done
-  return 1
+  (( fetched && explained ))
 }
 
 # Keeps each pending key whose repositories APT refreshed, either in a
-# successful update or as fetched sources without a failure, and rolls back
-# every other one through _sys_apt_key_rollback, which leaves a keyring that
-# is no longer the installed file. Usage: _sys_apt_key_settle <rc> <tail>
+# successful update or as fetched sources in one that failed only for other
+# repositories, and rolls back every other one through _sys_apt_key_rollback,
+# which leaves a keyring that is no longer the installed file.
+# Usage: _sys_apt_key_settle <rc> <tail>
 _sys_apt_key_settle() {
   local update_rc="${1:-1}" tail="${2-}" record="" repository=""
   local -a fields=() failed=() reply=()

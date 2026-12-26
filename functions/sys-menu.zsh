@@ -30,7 +30,12 @@ _sys_menu_source_module() {
       || return 1
   done
   builtin source "$candidate" || return $?
-  local sentinel="_${${module_name:t:r:u}//-/_}"
+  # Guard names are ASCII. A Turkish locale would turn i into a dotted capital.
+  local sentinel=""
+  () {
+    local LC_ALL=C
+    sentinel="_${${module_name:t:r:u}//-/_}"
+  }
   [[ "$module_name" == adapters/* ]] && sentinel+="_ADAPTER"
   sentinel+="_SOURCED"
   [[ "${(P)sentinel}" == 1 && "${parameters[$sentinel]-}" != *export* ]]
@@ -278,17 +283,17 @@ _sys_menu_context() {
 _sys_menu_select() {
   emulate -L zsh
   local REPLY
-  if ! command -v fzf &>/dev/null; then
+  # First, because the check for fzf would take a snapshot of its own.
+  _sys_capabilities_refresh || {
+    _sys_error "Unable to detect host capabilities."
+    return 1
+  }
+  if ! _sys_tool_available fzf; then
     _sys_error "fzf is required for the interactive System menu."
     _sys_info \
       "Install fzf with your platform package manager, or run a direct subcommand."
     return 1
   fi
-
-  _sys_capabilities_refresh || {
-    _sys_error "Unable to detect host capabilities."
-    return 1
-  }
 
   local rows_output
   rows_output=$(_sys_menu_rows) || return $?

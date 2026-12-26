@@ -446,7 +446,7 @@ EOF
 
   [ "$status" -eq 0 ]
   [[ "$output" == *"downloads remote code"* ]]
-  [[ "$output" == *"uvx invoked: ruff check --no-fix --no-cache"* ]]
+  [[ "$output" == *"uvx invoked: ruff check --no-fix --no-fix-only --no-cache"* ]]
   [[ "$output" != *"--no-cache ."* ]]
 }
 
@@ -732,6 +732,33 @@ EOF
   [ "$status" -eq 1 ]
   [[ "$output" == *"symlinked"* ]]
   [ -z "$(ls -A "$HOME/elsewhere")" ]
+}
+
+@test "dev state: an override with a control character is refused before any change" {
+  printf '[project]\n' > "$DEV_PROJECT/pyproject.toml"
+  mkdir -p "$DEV_PROJECT/build"
+  chmod -- 755 "$DEV_PROJECT" "$DEV_PROJECT/build"
+
+  # Command substitution drops a trailing newline, so each of these would
+  # otherwise name the project root or an unrelated directory.
+  export STATE_VALUE
+  for STATE_VALUE in $'.\n' $'\n' $'build\n'; do
+    run run_zsh '
+      cd "$DEV_PROJECT" || return 90
+      DEV_BACKUP_DIR="$STATE_VALUE" DEV_REPORT_DIR="$STATE_VALUE"
+      integer backup_status=0 report_status=0
+      _dev_backup_pyproject || backup_status=$?
+      _dev_report_dir_path || report_status=$?
+      print -r -- "statuses=$backup_status/$report_status"
+    '
+    [[ "$output" == *"statuses=1/1"* ]]
+    [[ "$output" == *"control character"* ]]
+    [ "$(file_mode "$DEV_PROJECT")" = 755 ]
+    [ "$(file_mode "$DEV_PROJECT/build")" = 755 ]
+    [ "$(ls -A "$DEV_PROJECT")" = 'build
+pyproject.toml' ]
+    [ -z "$(ls -A "$DEV_PROJECT/build")" ]
+  done
 }
 
 @test "dev state: readers require exact mode 700 and writers repair owned state" {
@@ -1164,4 +1191,59 @@ EOF
 @test "dev checks: health check has no dead dependency-graph probe" {
   ! grep -q 'circular' "$TEST_SUITE_ROOT/functions/dev/dev-checks.zsh" || false
   ! grep -q 'main_deps' "$TEST_SUITE_ROOT/functions/dev/dev-checks.zsh" || false
+}
+
+@test "dev remote: a quality gate runs the installed program, not a same-named function" {
+  : > "$DEV_PROJECT/README.md"
+  printf 'pass\n' > "$DEV_PROJECT/app.py"
+  printf 'true\n' > "$DEV_PROJECT/app.sh"
+  local tool
+  for tool in markdownlint bandit shellcheck; do
+    printf '#!/usr/bin/env bash\necho "installed %s"\n' "$tool" > "$TEST_MOCK_BIN/$tool"
+    chmod +x "$TEST_MOCK_BIN/$tool"
+  done
+
+  run run_zsh '
+    cd "$DEV_PROJECT"
+    markdownlint() { print -r -- "function markdownlint"; }
+    bandit() { print -r -- "function bandit"; }
+    shellcheck() { print -r -- "function shellcheck"; }
+    dev-run-markdownlint
+    dev-run-bandit
+    command() { print -r -- "$1" >> "$HOME/programs"; builtin command "$@"; }
+    dev-run-shellcheck
+  '
+
+  [[ "$output" == *"installed markdownlint"* && "$output" == *"installed bandit"* ]]
+  [[ "$output" == *"installed shellcheck"* ]]
+  [[ "$output" != *"function "* ]]
+  # A bare name here would let PATH choose again after the lookup.
+  grep -Fxq "$TEST_MOCK_BIN/shellcheck" "$HOME/programs"
+}
+
+@test "dev remote: the shell and Terraform gates refuse a function without its program" {
+  printf 'true\n' > "$DEV_PROJECT/app.sh"
+  : > "$DEV_PROJECT/main.tf"
+  # The host may have both tools, so PATH holds only what discovery runs.
+  local tool
+  mkdir "$HOME/tools"
+  for tool in find mktemp sleep rm; do
+    ln -s "$(command -v "$tool")" "$HOME/tools/$tool"
+  done
+
+  run run_zsh '
+    cd "$DEV_PROJECT" || return 90
+    path=("$HOME/tools")
+    shellcheck() { print -r -- "function shellcheck"; }
+    tflint() { print -r -- "function tflint"; }
+    dev-run-shellcheck
+    print -r -- "shellcheck=$?"
+    dev-run-tflint
+    print -r -- "tflint=$?"
+  '
+
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"shellcheck is not installed as a program."*"shellcheck=1"* ]]
+  [[ "$output" == *"tflint is not installed as a program."*"tflint=1"* ]]
+  [[ "$output" != *"function "* && "$output" != *"reported issues"* ]]
 }

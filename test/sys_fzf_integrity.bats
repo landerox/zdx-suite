@@ -116,6 +116,26 @@ assert_original_fzf() {
   [ "$status" -eq 0 ]
 }
 
+@test "sys fzf integrity: a checkout written under umask 002 updates only when its group is private" {
+  chmod -R -- g+w "$HOME/.fzf" "$HOME/.fzf.zsh"
+  use_test_accounts shared
+  run run_fzf_zsh 'update-fzf --yes'
+  [ "$status" -eq 1 ]
+  [ ! -e "$HOME/transfer-log" ]
+  assert_original_fzf
+
+  use_test_accounts private
+  run run_fzf_zsh 'update-fzf --yes'
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Installed verified fzf 0.99.0"* ]]
+}
+
+@test "sys fzf integrity: a caller with FORCE_FLOAT installs the verified release" {
+  run run_fzf_zsh 'setopt force_float; update-fzf --yes'
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Installed verified fzf 0.99.0"* ]]
+}
+
 @test "sys fzf integrity: unavailable checksum never requests the executable" {
   export FZF_CHECKSUM_MODE=absent
   run run_fzf_zsh 'update-fzf --yes'
@@ -124,6 +144,58 @@ assert_original_fzf() {
   [ "$(wc -l <"$HOME/transfer-log")" -eq 1 ]
   [[ "$output" == *"https://github.com/junegunn/fzf/releases"* ]]
   assert_original_fzf
+}
+
+# Puts <tool> first on PATH in a new directory; it records its start and runs
+# the program that PATH selected before.
+prepare_fzf_tool() {
+  local tool="$1" directory="$2" program
+  program=$(type -P "$tool") || return 1
+  mkdir -p "$directory"
+  printf '#!%s\nprintf "%%s\\n" "${0##*/}" >>"$HOME/tool-executed"\nexec "%s" "$@"\n' \
+    "$BASH" "$program" >"$directory/$tool"
+  chmod -- 755 "$directory/$tool"
+}
+
+@test "sys fzf integrity: tools in a directory that others can write never run" {
+  local tool directory path="$PATH"
+  for tool in curl tar sha256sum shasum; do
+    type -P "$tool" >/dev/null || continue
+    directory="$TEST_TEMP_DIR/open-$tool"
+    prepare_fzf_tool "$tool" "$directory"
+    chmod -- 777 "$directory"
+    PATH="$directory:$path"
+    run run_fzf_zsh 'update-fzf --yes'
+    [ ! -e "$HOME/tool-executed" ]
+    if [[ "$tool" == curl || "$tool" == tar ]]; then
+      [ "$status" -eq 1 ]
+      [[ "$output" == *"https://github.com/junegunn/fzf/releases"* ]]
+      [ ! -e "$HOME/transfer-log" ]
+      assert_original_fzf
+    fi
+  done
+}
+
+@test "sys fzf integrity: links to a multi-call binary keep the name of the tool" {
+  local directory="$TEST_TEMP_DIR/multicall" tool
+  mkdir "$directory"
+  # Like BusyBox, the binary selects its applet from the name it runs under.
+  {
+    printf '#!%s\n' "$BASH"
+    printf 'case "${0##*/}" in\n'
+    for tool in tar sha256sum shasum; do
+      ! type -P "$tool" >/dev/null \
+        || printf '  %s) exec "%s" "$@" ;;\n' "$tool" "$(type -P "$tool")"
+    done
+    printf '  *) exit 97 ;;\nesac\n'
+  } >"$directory/box"
+  chmod -- 755 "$directory/box"
+  for tool in tar sha256sum shasum; do
+    ! type -P "$tool" >/dev/null || ln -s box "$directory/$tool"
+  done
+  PATH="$directory:$PATH" run run_fzf_zsh 'update-fzf --yes'
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Installed verified fzf 0.99.0"* ]]
 }
 
 @test "sys fzf integrity: malformed duplicate and unmatched checksum rows block archive download" {

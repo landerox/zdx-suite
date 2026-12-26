@@ -85,6 +85,19 @@ teardown() {
   done
 }
 
+@test "dev junk: a caller with FORCE_FLOAT gets the same AppleDouble plan" {
+  printf '\000\005\026\007payload' > "$DEV_PROJECT/._valid"
+  run run_zsh '
+    cd "$DEV_PROJECT" || return 91
+    setopt force_float
+    dev-clean-junk --yes || return 92
+    [[ -o force_float ]]
+  '
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Cleanup completed: 1 target removed."* ]]
+  [ ! -e "$DEV_PROJECT/._valid" ]
+}
+
 @test "dev junk: unreadable AppleDouble candidates are kept without a diagnostic" {
   printf '\000\005\026\007' > "$DEV_PROJECT/._unreadable"
   chmod -- 000 "$DEV_PROJECT/._unreadable"

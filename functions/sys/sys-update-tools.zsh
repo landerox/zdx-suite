@@ -14,7 +14,8 @@ if [[ "${_SYS_UPDATE_TOOLS_SOURCED:-}" == 1 ]] \
 fi
 unset _SYS_UPDATE_TOOLS_SOURCED
 
-# REPLY: the first dotted version printed by a bounded version command. The
+# REPLY: the first dotted version printed by a bounded version command, with
+# the "(commit date)" that tells one pre-release build from the next. The
 # program resolves to its external path, so no shell function can stand in.
 # Usage: _sys_update_probe_version <seconds> <program> [arguments...]
 _sys_update_probe_version() {
@@ -30,8 +31,10 @@ _sys_update_probe_version() {
     </dev/null 2>/dev/null) || probe_rc=$?
   (( probe_rc == 0 )) || return "$probe_rc"
   line="${output%%$'\n'*}"
-  [[ "$line" != *[[:cntrl:]]* \
-    && "$line" =~ '[0-9]+([.][0-9]+)+([-+][0-9A-Za-z.]+)?' ]] || return 1
+  [[ "$line" != *[[:cntrl:]]* ]] && () {
+    local LC_ALL=C
+    [[ "$line" =~ '[0-9]+([.][0-9]+)+([-+][0-9A-Za-z.]+( [(][0-9a-f]+ [0-9-]+[)])?)?' ]]
+  } || return 1
   REPLY="$MATCH"
 }
 
@@ -67,18 +70,36 @@ _sys_update_pipx_inventory() {
     || return $?
   for line in "${(@f)output}"; do
     [[ -n "$line" ]] || continue
-    [[ "$line" =~ '^([A-Za-z0-9._-]+) ([^[:space:][:cntrl:]]+)$' ]] || return 1
+    # Package names are ASCII. Spaces and control characters in the version
+    # are checked in the caller's locale, which also knows the C1 range.
+    () {
+      local LC_ALL=C
+      [[ "$line" =~ '^([A-Za-z0-9._-]+) ([^[:space:][:cntrl:]]+)$' ]]
+    } && [[ "${match[2]}" != *[[:space:][:cntrl:]]* ]] || return 1
     (( ${+seen[${match[1]}]} )) && return 1
     seen[${match[1]}]=1
     print -r -- "${match[1]}"$'\t'"${match[2]}"
   done
 }
 
+# Bounded reads, captured output and staged files may need the temporary root,
+# and some callers discard its refusal. Report it first, so that it cannot pass
+# for an unsafe checkout, an unknown owner or an absent platform.
+_sys_update_require_temp_root() {
+  local REPLY
+  _sys_temp_parent_safe "${TMPDIR:-/tmp}" && return 0
+  _sys_error \
+    "TMPDIR must be an owner-private or root-owned sticky directory for bounded commands."
+  _sys_report_result blocked "unsafe temporary directory"
+  return 1
+}
+
 # Resolves a tool step's active executable through _sys_tool_program and
 # reports the step result when the step cannot use it: an absent tool, or a
 # Windows program that WSL reaches through its appended Windows PATH, is
-# skipped; an unsafe executable is blocked. REPLY: the executable. Status 0:
-# use it; 1: blocked and reported; 3: skipped and reported.
+# skipped; an unsafe executable or temporary root is blocked. REPLY: the
+# executable. Status 0: use it; 1: blocked and reported; 3: skipped and
+# reported.
 # Usage: _sys_update_tool_program <tool> <subject>
 _sys_update_tool_program() {
   local tool_name="${1:-}" subject="${2:-${1:-}}"
@@ -86,7 +107,7 @@ _sys_update_tool_program() {
   local -i resolve_rc=0
   _sys_tool_program "$tool_name" || resolve_rc=$?
   case "$resolve_rc" in
-    0) return 0 ;;
+    0) _sys_update_require_temp_root; return $? ;;
     1)
       _sys_report_result skipped "not installed" \
         "$subject not installed, skipping."
@@ -369,12 +390,16 @@ update-gcloud() {
   esac
 
   local gcloud_before="" gcloud_after=""
-  _sys_update_probe_version 15 "$gcloud_program" version \
-    && gcloud_before="$REPLY"
+  local -i version_rc=0
+  _sys_update_probe_version 15 "$gcloud_program" version || version_rc=$?
+  (( version_rc == 130 || version_rc == 143 )) && return $version_rc
+  (( version_rc == 0 )) && gcloud_before="$REPLY"
   _sys_info "Updating components..."
   if "$gcloud_program" components update --quiet </dev/null >&2; then
-    _sys_update_probe_version 15 "$gcloud_program" version \
-      && gcloud_after="$REPLY"
+    version_rc=0
+    _sys_update_probe_version 15 "$gcloud_program" version || version_rc=$?
+    (( version_rc == 130 || version_rc == 143 )) && return $version_rc
+    (( version_rc == 0 )) && gcloud_after="$REPLY"
     _sys_update_report_version "Google Cloud SDK" \
       "$gcloud_before" "$gcloud_after"
   else
@@ -580,10 +605,12 @@ update-awscli() {
     return $?
   fi
 
+  # Snap runs each of its commands through a link to the snap executable, so
+  # an installed AWS snap does not claim another aws found first in PATH.
   local snap_program=""
   owner_rc=0
   _sys_tool_program snap || owner_rc=$?
-  if (( owner_rc == 0 )); then
+  if (( owner_rc == 0 )) && [[ "${aws_program:A}" == "${REPLY:A}" ]]; then
     snap_program="$REPLY"
     _sys_update_program_fingerprint "$snap_program" || owner_rc=$?
     if (( owner_rc == 0 )); then
@@ -654,7 +681,7 @@ _sys_uv_resolved_program() {
   [[ "$uv_program" == /* && "$uv_program" != *[[:cntrl:]]* ]] \
     || return 2
 
-  uv_program="${uv_program:A}"
+  uv_program="${uv_program:P}"
   [[ -f "$uv_program" && -x "$uv_program" ]] || return 2
   REPLY="$uv_program"
 }
@@ -671,13 +698,51 @@ _sys_uv_homebrew_managed() {
     || "$uv_program" == "$brew_prefix"/opt/uv/bin/uv ]]
 }
 
+# True when the uv at this canonical path updates itself: `uv self update`
+# refuses every copy except the one that its standalone installer recorded in
+# uv-receipt.json. Another copy belongs to the tool that installed it, and a
+# receipt can outlive the copy it describes. uv reads only the first receipt
+# that exists. Status 2: that receipt, in REPLY, cannot be read in full.
+_sys_uv_self_managed() {
+  emulate -L zsh
+  setopt EXTENDED_GLOB
+  local uv_dir="${1:h}" receipt content="" outside="" install_prefix
+  local MATCH MBEGIN MEND
+  local -a match=() mbegin=() mend=()
+  local -A receipt_state=()
+  REPLY=""
+  zmodload -F zsh/stat b:zstat 2>/dev/null || return 2
+  for receipt in "${XDG_CONFIG_HOME:-$HOME/.config}/uv/uv-receipt.json" \
+    "$HOME/.config/uv/uv-receipt.json"; do
+    # A directory that cannot be searched can hide one.
+    [[ -e "$receipt" ]] || _sys_path_hidden "$receipt" || continue
+    REPLY="$receipt"
+    [[ -f "$receipt" && -r "$receipt" ]] \
+      && zstat -H receipt_state -- "$receipt" 2>/dev/null \
+      && (( receipt_state[size] <= 16384 )) \
+      && content="$(<"$receipt")"
+    # A receipt that was cut short leaves a brace or a string open. A path can
+    # hold a brace, and an escaped quote does not end its string.
+    outside="${${content//\\?/}//\"[^\"]#\"/}"
+    [[ "$outside" != *\"* \
+      && ${#outside//[^\{]/} -eq ${#outside//[^\}]/} \
+      && "$content" =~ '"install_prefix"[[:space:]]*:[[:space:]]*"([^"\\]+)"' ]] \
+      || return 2
+    install_prefix="${match[1]:A}"
+    [[ "$uv_dir" == "$install_prefix" || "$uv_dir" == "$install_prefix/bin" ]]
+    return
+  done
+  return 1
+}
+
 # A successful updater status does not prove that the resulting command works.
 _sys_uv_updated_version() {
   local uv_program="$1" version_output=""
   REPLY=""
   version_output=$(
-    _sys_run_bounded_probe 3 65536 "$uv_program" --version 2>/dev/null
-  ) || return 1
+    _sys_run_bounded_probe 3 65536 "$uv_program" --version \
+      </dev/null 2>/dev/null
+  ) || return $?
   local updated_version="${${version_output#uv }%%[[:space:]]*}"
   [[ "$version_output" == "uv "* \
     && "$version_output" != *[[:cntrl:]]* \
@@ -707,7 +772,10 @@ update-uv-system() {
     return 1
   fi
   local uv_program="$REPLY" uv_before=""
-  _sys_uv_updated_version "$uv_program" && uv_before="$REPLY"
+  local -i version_rc=0
+  _sys_uv_updated_version "$uv_program" || version_rc=$?
+  (( version_rc == 130 || version_rc == 143 )) && return $version_rc
+  (( version_rc == 0 )) && uv_before="$REPLY"
 
   local -i owner_rc=0
   _sys_uv_homebrew_managed "$uv_program" || owner_rc=$?
@@ -758,18 +826,32 @@ update-uv-system() {
       return 1
     fi
     _sys_uv_updated_version "$uv_program" || {
-      _sys_error "Homebrew completed, but could not verify the updated uv version."
-      return 1
+      _sys_action_failure "$?" "Homebrew completed, but could not verify the updated uv version."
+      return $?
     }
     _sys_update_report_version uv "$uv_before" "$REPLY" Homebrew
     return 0
   fi
 
+  owner_rc=0
+  _sys_uv_self_managed "$uv_program" || owner_rc=$?
+  if (( owner_rc == 1 )); then
+    _sys_report_result skipped "managed by another installer" \
+      "The active uv executable was not installed by uv's standalone installer."
+    _sys_dim "Update it using the same method you originally used to install it."
+    return 0
+  elif (( owner_rc != 0 )); then
+    _sys_error "The uv installation receipt is unreadable or incomplete: $(_sys_display_escape "$REPLY")"
+    _sys_dim "Run uv's own installer again, or remove the file if another tool installed uv."
+    _sys_report_result blocked "unreadable installation receipt"
+    return 1
+  fi
+
   if _sys_run_logged "uv self update" command env UV_HTTP_RETRIES=0 \
     "$uv_program" self update; then
     _sys_uv_updated_version "$uv_program" || {
-      _sys_error "The uv self-update completed, but could not verify its version."
-      return 1
+      _sys_action_failure "$?" "The uv self-update completed, but could not verify its version."
+      return $?
     }
     _sys_update_report_version uv "$uv_before" "$REPLY"
   else
@@ -842,6 +924,20 @@ update-pipx() {
         "pipx applications updated: ${#changed} of $installed_label (${(j:, :)changed[1,5]})."
     fi
   fi
+}
+
+# REPLY: the vX.Y.Z printed by a version read of fnm or nvm, or empty when
+# there is none. Fails only with the status of an interrupted read.
+# Usage: _sys_update_node_version <command> [arguments...]
+_sys_update_node_version() {
+  local node_version=""
+  local -i version_rc=0
+  REPLY=""
+  node_version=$("$@" </dev/null 2>/dev/null) || version_rc=$?
+  (( version_rc == 130 || version_rc == 143 )) && return $version_rc
+  (( version_rc == 0 )) && [[ "$node_version" == v<->.<->.<-> ]] \
+    && REPLY="$node_version"
+  return 0
 }
 
 # Reports the Node.js LTS result from the versions before and after. An
@@ -956,6 +1052,7 @@ update-node() {
       _sys_error "fnm did not resolve to a regular executable path."
       return 1
     }
+    _sys_update_require_temp_root || return 1
     fnm_program="${fnm_program:A}"
     local -i owner_rc=0
     _sys_update_brew_has_formula fnm || owner_rc=$?
@@ -967,11 +1064,9 @@ update-node() {
       return 1
     fi
 
-    local fnm_before=""
-    fnm_before=$(
-      _sys_run_bounded_probe 3 65536 "$fnm_program" current 2>/dev/null
-    ) || fnm_before=""
-    [[ "$fnm_before" == v<->.<->.<-> ]] || fnm_before=""
+    _sys_update_node_version \
+      _sys_run_bounded_probe 3 65536 "$fnm_program" current || return $?
+    local fnm_before="$REPLY"
     _sys_info "Installing latest Node.js LTS via fnm..."
     if _sys_run_logged "fnm install --lts" command "$fnm_program" install --lts; then
       local -i phase_failures=0
@@ -995,12 +1090,10 @@ update-node() {
       fi
       (( phase_failures == 0 )) || return 1
 
-      local lts_version
-      lts_version=$(
-        _sys_run_bounded_probe 3 65536 "$fnm_program" current 2>/dev/null
-      ) || lts_version=""
-
-      [[ "$lts_version" == v<->.<->.<-> ]] || {
+      _sys_update_node_version \
+        _sys_run_bounded_probe 3 65536 "$fnm_program" current || return $?
+      local lts_version="$REPLY"
+      [[ -n "$lts_version" ]] || {
         _sys_error "Node.js LTS was installed, but could not verify fnm's active version."
         return 1
       }
@@ -1018,25 +1111,24 @@ update-node() {
     _sys_info "Using the existing nvm installation..."
     _sys_dim "The nvm Git checkout is not changed by this command."
 
-    if ! command -v nvm &>/dev/null; then
+    # Only the nvm shell function can select a version for this shell.
+    if (( ! ${+functions[nvm]} )); then
       _sys_error "nvm is installed but is not loaded in this shell."
       _sys_dim "Load nvm through your trusted shell configuration, then retry."
       return 1
     fi
+    _sys_update_require_temp_root || return 1
 
-    local nvm_before="" nvm_previous_default=""
-    nvm_before=$(nvm current </dev/null 2>/dev/null) || nvm_before=""
-    [[ "$nvm_before" == v<->.<->.<-> ]] || nvm_before=""
+    _sys_update_node_version nvm current || return $?
+    local nvm_before="$REPLY"
     # The default before the update holds the global packages to carry over.
-    nvm_previous_default=$(nvm version default </dev/null 2>/dev/null) \
-      || nvm_previous_default=""
-    [[ "$nvm_previous_default" == v<->.<->.<-> ]] || nvm_previous_default=""
+    _sys_update_node_version nvm version default || return $?
+    local nvm_previous_default="$REPLY"
     _sys_info "Installing latest Node.js LTS via nvm..."
     if _sys_run_logged "nvm install --lts" nvm install --lts; then
-      local lts_version
-      lts_version=$(nvm version "lts/*" 2>/dev/null) || lts_version=""
-
-      [[ "$lts_version" == v<->.<->.<-> ]] || {
+      _sys_update_node_version nvm version "lts/*" || return $?
+      local lts_version="$REPLY"
+      [[ -n "$lts_version" ]] || {
         _sys_error "Node.js LTS installation completed, but could not verify its installed version."
         return 1
       }
@@ -1064,9 +1156,8 @@ update-node() {
         phase_failures=$(( phase_failures + 1 ))
       fi
       (( phase_failures == 0 )) || return 1
-      local active_version=""
-      active_version=$(nvm current 2>/dev/null) || active_version=""
-      [[ "$active_version" == "$lts_version" ]] || {
+      _sys_update_node_version nvm current || return $?
+      [[ "$REPLY" == "$lts_version" ]] || {
         _sys_error "Node.js LTS was installed, but could not verify nvm's active version."
         return 1
       }
@@ -1164,11 +1255,17 @@ _sys_update_uv_applies() {
   # An unsafe executable applies so that the step reports it as blocked.
   _sys_tool_program uv || return 0
   _sys_uv_resolved_program || return $?
+  local uv_program="$REPLY"
   local -i owner_rc=0
-  _sys_uv_homebrew_managed "$REPLY" || owner_rc=$?
+  _sys_uv_homebrew_managed "$uv_program" || owner_rc=$?
   case "$owner_rc" in
     0) return 1 ;;
-    1) return 0 ;;
+    1)
+      # Keep a receipt that cannot be read visible as blocked.
+      owner_rc=0
+      _sys_uv_self_managed "$uv_program" || owner_rc=$?
+      (( owner_rc != 1 ))
+      ;;
     *) return "$owner_rc" ;;
   esac
 }
@@ -1180,7 +1277,7 @@ _sys_update_pipx_applies() {
 _sys_update_node_applies() {
   _sys_update_tool_applies fnm \
     || { [[ -d "${NVM_DIR:-$HOME/.nvm}" ]] \
-      && command -v nvm &>/dev/null; }
+      && (( ${+functions[nvm]} )); }
 }
 
 _sys_update_rust_applies() {

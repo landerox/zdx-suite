@@ -40,11 +40,14 @@ typeset -gi _DEV_ACTIONS_JOBS=8
 #     with every "line<TAB>expected<TAB>new-value<TAB>version" edit applied.
 #     Only the reference and its version comment change; every other byte is
 #     copied, and each edited line must parse again to the new value.
-#   Status: 0 on success, 1 for an unreadable, oversized, or unsafe input.
+#   Status: 0 on success, 130 or 143 on interruption, and 1 for an
+#           unreadable, oversized, or unsafe input.
 _dev_actions_python() {
   local REPLY=""
-  _dev_python_toml_resolve || return 1
-  command "$REPLY" -I -S - "$@" <<'PY_DEV_ACTIONS' 2>/dev/null
+  _dev_python_toml_resolve || return $?
+  # UTF-8 mode: the scan quotes workflow text, which may hold characters that
+  # a Latin-1 locale cannot encode.
+  command "$REPLY" -I -S -X utf8 - "$@" <<'PY_DEV_ACTIONS' 2>/dev/null
 import hashlib
 import os
 import re
@@ -52,9 +55,10 @@ import stat
 import sys
 
 MAX_FILE_SIZE = 1024 * 1024
-KEY_LINE = re.compile(rb"^[ \t]*(?:-[ \t]+)?uses[ \t]*:")
+USES_KEY = rb"^[ \t]*(?:-[ \t]+)?(?:uses|'uses'|\"uses\")[ \t]*:"
+KEY_LINE = re.compile(USES_KEY)
 USES = re.compile(
-    rb"^(?P<prefix>[ \t]*(?:-[ \t]+)?uses[ \t]*:[ \t]*)"
+    rb"(?P<prefix>" + USES_KEY + rb"[ \t]*)"
     rb"(?P<quote>['\"]?)(?P<value>[^\s'\"#]+)(?P=quote)"
     rb"(?P<trailer>(?:[ \t]+#.*)?[ \t]*)$"
 )
@@ -174,7 +178,8 @@ def classify(value):
         return ["invalid", "-", "-", "-", "-"]
     action, ref = text.split("@")
     parts = action.split("/")
-    if len(parts) < 2:
+    # A record marks an absent path as "-", so neither "" nor "-" can be one.
+    if len(parts) < 2 or parts[2:] in ([""], ["-"]):
         return ["invalid", "-", "-", "-", "-"]
     owner, repo, path = parts[0], parts[1], "/".join(parts[2:])
     if (
@@ -374,6 +379,9 @@ _dev_actions_valid_repository() {
   local owner="${1-}" repo="${2-}"
   local MATCH MBEGIN MEND
   local -a match=() mbegin=() mend=()
+  # GitHub names are ASCII; other locales put other letters in these ranges,
+  # and Turkish collation leaves I and i out.
+  local LC_ALL=C
   [[ "$owner" =~ '^[A-Za-z0-9][A-Za-z0-9-]{0,38}$' ]] || return 1
   [[ "$repo" =~ '^[A-Za-z0-9._-]{1,100}$' \
     && "$repo" != "." && "$repo" != ".." ]]
@@ -383,6 +391,7 @@ _dev_actions_valid_ref() {
   local ref="${1-}"
   local MATCH MBEGIN MEND
   local -a match=() mbegin=() mend=()
+  local LC_ALL=C
   [[ "$ref" =~ '^[A-Za-z0-9][A-Za-z0-9._/-]{0,254}$' ]] || return 1
   [[ "$ref" != *..* && "$ref" != *//* && "$ref" != *'@{'* \
     && "$ref" != */.* && "$ref" != */ && "$ref" != *. \
@@ -394,6 +403,7 @@ _dev_actions_valid_path() {
   [[ -z "$action_path" ]] && return 0
   local MATCH MBEGIN MEND
   local -a match=() mbegin=() mend=()
+  local LC_ALL=C
   (( ${#action_path} <= 255 )) || return 1
   [[ "$action_path" =~ '^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$' ]] || return 1
   [[ "/$action_path/" != */./* && "/$action_path/" != */../* ]]
@@ -402,7 +412,15 @@ _dev_actions_valid_path() {
 _dev_actions_valid_sha() {
   local MATCH MBEGIN MEND
   local -a match=() mbegin=() mend=()
+  local LC_ALL=C
   [[ "${1-}" =~ '^[0-9a-f]{40}$' ]]
+}
+
+# REPLY: "owner/repository" without letter case, as GitHub compares names.
+# Folded in the C locale: a Turkish locale would fold I to a dotless i.
+_dev_actions_repo_key() {
+  local LC_ALL=C
+  REPLY="${1:l}/${2:l}"
 }
 
 # REPLY: a sortable "MMMMMM.mmmmmm.pppppp" key for a semantic version name.
@@ -427,13 +445,27 @@ _dev_actions_version_key() {
   REPLY="${(l:6::0:)major}.${(l:6::0:)minor}.${(l:6::0:)patch}"
 }
 
+# --- Interruptions ----------------------------------------------------------
+
+# Records a step that returned 130 or 143 in the caller's interrupted, because
+# a child can receive a signal without this shell receiving it. The first
+# interruption is kept.
+# Usage: _dev_actions_note_interruption <status>
+_dev_actions_note_interruption() {
+  (( interrupted )) && return 0
+  case "${1-}" in
+    130|143) interrupted=$1 ;;
+  esac
+}
+
 # --- Network queries --------------------------------------------------------
 
 # Lists the tags of one public github.com repository into <output-file>, with
 # stderr in <error-file>. No token is used: credential helpers and askpass
 # programs and headers are disabled. The query runs in a private empty
 # workspace, with private HOME, no inherited Git environment or configuration,
-# and a discovery ceiling. Its literal github.com HTTPS scope cannot be
+# and an unusable GIT_DIR, which keeps Git from finding a repository above the
+# workspace. Its literal github.com HTTPS scope cannot be
 # rewritten by caller configuration. The listing is capped at 16 MiB and the
 # HTTP low-speed window and whole-query deadline remain in force.
 # Usage: _dev_actions_list_tags <owner> <repo> <output-file> <error-file>
@@ -441,12 +473,11 @@ _dev_actions_list_tags() {
   emulate -L zsh
   local owner="$1" repo="$2" output_file="$3" error_file="$4"
   _dev_actions_valid_repository "$owner" "$repo" || return 2
-  local query_git=""
-  query_git=$(builtin whence -p git 2>/dev/null) || return 1
-  query_git="${query_git:A}"
-  [[ -f "$query_git" && -x "$query_git" ]] || return 1
+  local REPLY="" query_git=""
+  _dev_external_command git || return
+  query_git="$REPLY"
   local -a reply=() query_workspace=()
-  _dev_update_workspace_create || return 1
+  _dev_update_workspace_create || return $?
   query_workspace=("${reply[@]}")
   local -i query_status=0 cleanup_status=0
   {
@@ -461,9 +492,7 @@ _dev_actions_list_tags() {
       export HOME="${query_workspace[3]}" \
         XDG_CONFIG_HOME="${query_workspace[3]}" || exit 1
       export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_SYSTEM=/dev/null \
-        GIT_CONFIG_GLOBAL=/dev/null \
-        GIT_CEILING_DIRECTORIES="${query_workspace[3]}" \
-        GIT_DISCOVERY_ACROSS_FILESYSTEM=0 || exit 1
+        GIT_CONFIG_GLOBAL=/dev/null GIT_DIR=/dev/null || exit 1
       export GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="" \
         GCM_INTERACTIVE=never GIT_HTTP_LOW_SPEED_LIMIT=1 \
         GIT_HTTP_LOW_SPEED_TIME="$DEV_ACTIONS_TIMEOUT" || exit 1
@@ -487,16 +516,17 @@ _dev_actions_list_tags() {
 # tags.N.status below the caller's private transaction_dir. After a batch in
 # which a query timed out, later repositories are not queried, so an
 # unreachable github.com costs one deadline instead of one per repository;
-# their status file stays absent. Every started query is waited for, also
-# when a trapped interrupt returns from wait early.
+# their status file stays absent. An interrupted query also stops later
+# batches and is recorded in the caller's interrupted. Every started query is
+# waited for, also when a trapped interrupt returns from wait early.
 _dev_actions_query_repositories() {
   setopt LOCAL_OPTIONS NO_MONITOR
   local -a pids=()
-  local -i index=0 batch_start=0 total=${#repo_keys[@]} pid=0
+  local -i index=0 batch_start=0 total=${#repo_keys[@]} pid=0 timed_out=0
   local stem="" status_text="" current_key=""
   {
     while (( index < total )); do
-      (( interrupted )) && return 0
+      (( interrupted || timed_out )) && return 0
       batch_start=$(( index + 1 ))
       pids=()
       while (( index < total && ${#pids[@]} < _DEV_ACTIONS_JOBS )); do
@@ -523,7 +553,8 @@ _dev_actions_query_repositories() {
         stem="${transaction_dir}/tags.${pid}.status"
         status_text=""
         [[ -f "$stem" ]] && status_text=$(<"$stem") 2>/dev/null
-        [[ "$status_text" == 124 ]] && return 0
+        _dev_actions_note_interruption "$status_text"
+        [[ "$status_text" == 124 ]] && timed_out=1
       done
     done
   } always {
@@ -601,28 +632,39 @@ _dev_actions_record_tags() {
 
 # stdout: the epoch second a release was published, or its tag commit's
 # committer date when the tag has no release. Values come from bounded gh
-# api calls and must be plain integers.
-# Usage: _dev_actions_release_epoch <owner> <repo> <tag> <commit>
+# api calls and must be plain integers. A release can be much newer than its
+# commit, so only a 404 from GitHub, which gh reports as "gh: HTTP 404" or
+# "gh: <message> (HTTP 404)" in <error-file>, selects the commit date.
+# Usage: _dev_actions_release_epoch <owner> <repo> <tag> <commit> <error-file>
+# Status: 0 with the epoch; otherwise the failed call's status, or 1.
 _dev_actions_release_epoch() {
-  local owner="$1" repo="$2" tag_name="$3" commit="$4" epoch=""
+  local owner="$1" repo="$2" tag_name="$3" commit="$4" error_file="$5" epoch=""
+  local REPLY="" gh_program=""
+  local -a not_found=()
+  local -i query_status=0
   _dev_actions_valid_repository "$owner" "$repo" \
     && _dev_actions_valid_ref "$tag_name" \
     && _dev_actions_valid_sha "$commit" || return 1
+  _dev_external_command gh || return $?
+  gh_program="$REPLY"
 
   epoch=$(GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 \
-    _dev_run_with_timeout "$DEV_ACTIONS_TIMEOUT" gh api \
+    _dev_run_with_timeout "$DEV_ACTIONS_TIMEOUT" "$gh_program" api \
     --hostname github.com "repos/${owner}/${repo}/releases/tags/${tag_name}" \
-    --jq '.published_at | fromdateiso8601' </dev/null 2>/dev/null) \
-    || epoch=""
-  epoch="${epoch%%$'\n'*}"
-  if [[ "$epoch" != <-> || ${#epoch} -gt 12 ]]; then
+    --jq '.published_at | fromdateiso8601' </dev/null 2>"$error_file") \
+    || query_status=$?
+  (( query_status == 1 )) && not_found=(
+    ${(M)${(f)"$(<"$error_file")"}:#gh: (HTTP 404|* \(HTTP 404\))}
+  )
+  if (( ${#not_found} )); then
+    query_status=0
     epoch=$(GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 \
-      _dev_run_with_timeout "$DEV_ACTIONS_TIMEOUT" gh api \
+      _dev_run_with_timeout "$DEV_ACTIONS_TIMEOUT" "$gh_program" api \
       --hostname github.com "repos/${owner}/${repo}/commits/${commit}" \
       --jq '.commit.committer.date | fromdateiso8601' </dev/null 2>/dev/null) \
-      || epoch=""
-    epoch="${epoch%%$'\n'*}"
+      || query_status=$?
   fi
+  (( query_status == 0 )) || return $query_status
   [[ "$epoch" == <-> && ${#epoch} -le 12 ]] || return 1
   print -r -- "$epoch"
 }
@@ -630,8 +672,9 @@ _dev_actions_release_epoch() {
 # Applies the release-age cooldown to one candidate. Status 0 when it may be
 # adopted (also when the cooldown is 0 or gh cannot check it), 1 when it is
 # younger than DEV_ACTIONS_COOLDOWN_DAYS with its age in whole days in REPLY,
-# and 2 when gh is ready but the age could not be read. Uses the caller's
-# gh_state, cooldown_note_shown, and release_epochs.
+# and 2 when gh is ready but the age could not be read or a gh call was
+# interrupted, which the caller's interrupted then records. Also uses the
+# caller's gh_state, cooldown_note_shown, release_epochs, and transaction_dir.
 # Usage: _dev_actions_cooldown_allows <owner> <repo> <tag> <commit>
 _dev_actions_cooldown_allows() {
   local owner="$1" repo="$2" tag_name="$3" commit="$4"
@@ -640,11 +683,14 @@ _dev_actions_cooldown_allows() {
 
   if [[ "$gh_state" == unknown ]]; then
     gh_state=unavailable
-    if _dev_have_command gh \
-      && GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 \
-        _dev_run_with_timeout "$DEV_ACTIONS_TIMEOUT" gh auth status \
-        --hostname github.com </dev/null >/dev/null 2>&1; then
-      gh_state=ready
+    if _dev_external_command gh; then
+      local -i auth_status=0
+      GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 \
+        _dev_run_with_timeout "$DEV_ACTIONS_TIMEOUT" "$REPLY" auth status \
+        --hostname github.com </dev/null >/dev/null 2>&1 || auth_status=$?
+      _dev_actions_note_interruption "$auth_status"
+      (( interrupted )) && return 2
+      (( auth_status == 0 )) && gh_state=ready
     fi
   fi
   if [[ "$gh_state" != ready ]]; then
@@ -656,12 +702,17 @@ _dev_actions_cooldown_allows() {
     return 0
   fi
 
-  local cache_key="${owner:l}/${repo:l}|$tag_name" epoch=""
+  _dev_actions_repo_key "$owner" "$repo"
+  local cache_key="$REPLY|$tag_name" epoch=""
+  REPLY=""
   if (( ${+release_epochs[$cache_key]} )); then
     epoch="${release_epochs[$cache_key]}"
   else
-    epoch=$(_dev_actions_release_epoch \
-      "$owner" "$repo" "$tag_name" "$commit") || epoch="!"
+    local -i age_status=0
+    epoch=$(_dev_actions_release_epoch "$owner" "$repo" "$tag_name" \
+      "$commit" "${transaction_dir}/release.err") || age_status=$?
+    _dev_actions_note_interruption "$age_status"
+    (( age_status == 0 )) || epoch="!"
     release_epochs[$cache_key]="$epoch"
   fi
   [[ "$epoch" == <-> ]] || return 2
@@ -684,7 +735,10 @@ _dev_actions_cooldown_allows() {
 # Usage: _dev_actions_resolve <owner> <repo> <ref> <comment-version>
 _dev_actions_resolve() {
   local owner="$1" repo="$2" ref="$3" comment="$4"
-  local key="${owner:l}/${repo:l}" REPLY=""
+  local REPLY=""
+  _dev_actions_repo_key "$owner" "$repo"
+  local key="$REPLY"
+  REPLY=""
   local MATCH MBEGIN MEND
   local -a match=() mbegin=() mend=()
   reply=()
@@ -697,10 +751,12 @@ _dev_actions_resolve() {
 
   local current_name="" current_key="" floor_key="" in_use=""
   local current_display="$ref"
+  # Git accepts an object ID in either case and lists tags in lowercase.
+  local sha="${ref:l}"
   local -i pinned=0 current_major=-1
-  if _dev_actions_valid_sha "$ref"; then
+  if _dev_actions_valid_sha "$sha"; then
     pinned=1
-    current_display="${ref[1,7]}"
+    current_display="${sha[1,7]}"
     if [[ -n "$comment" ]] && _dev_actions_version_key "$comment" exact; then
       local tagged_name="" candidate_name
       for candidate_name in "$comment" "${comment#v}" "v${comment#v}"; do
@@ -714,27 +770,34 @@ _dev_actions_resolve() {
           "version comment $comment is not a release tag")
         return 0
       fi
-      if [[ "$ref" != "${tag_commit[$key|$tagged_name]}" \
-        && "$ref" != "${tag_object[$key|$tagged_name]}" ]]; then
+      if [[ "$sha" != "${tag_commit[$key|$tagged_name]}" \
+        && "$sha" != "${tag_object[$key|$tagged_name]}" ]]; then
         reply=(skipped "$current_display" "" "" "" \
           "pinned SHA does not match $tagged_name")
         return 0
       fi
       current_name="$tagged_name"
     else
-      current_name="${sha_version[$key|$ref]-}"
+      current_name="${sha_version[$key|$sha]-}"
       if [[ -z "$current_name" ]]; then
         reply=(skipped "$current_display" "" "" "" \
-          "pinned SHA matches no release tag and has no version comment")
+          "pinned SHA matches no release tag and has no exact version comment")
+        return 0
+      fi
+      # A comment such as v4 names a tag that moves on after the pin, so only
+      # the release that the SHA identifies can contradict it.
+      if [[ -n "$comment" && "${current_name#v}." != "${comment#v}."* ]]; then
+        reply=(skipped "$current_display" "" "" "" \
+          "pinned SHA is $current_name, not $comment")
         return 0
       fi
     fi
     _dev_actions_version_key "$current_name" exact
     current_key="$REPLY"
     floor_key="$current_key"
-    in_use="$ref"
+    in_use="$sha"
     current_display="$current_name"
-  elif [[ "$ref" =~ '^[0-9a-f]{7,39}$' ]]; then
+  elif [[ "$sha" =~ '^[0-9a-f]{7,39}$' ]]; then
     reply=(skipped "$ref" "" "" "" "abbreviated commit SHA is not resolved")
     return 0
   elif [[ "$ref" =~ '^v?[0-9]+(\.[0-9]+)*[-+]' ]]; then
@@ -832,32 +895,37 @@ _dev_actions_resolve() {
 # --- Validation tools -------------------------------------------------------
 
 # Runs one installed workflow validator on the changed files. Status 0 when it
-# passes, 1 when it reports findings, and 3 when it is not installed. With
-# `quiet`, the output is discarded; otherwise it is captured and replayed only
-# on failure.
+# passes, 1 when it reports findings, 3 when it is not installed, and 130 or
+# 143 when it was interrupted, which establishes no finding. With `quiet`, the
+# output is discarded; otherwise it is captured and replayed only on failure.
 # Usage: _dev_actions_validate <actionlint|zizmor> <quiet|shown> <file>...
 _dev_actions_validate() {
   local tool_name="$1" mode="$2"
   shift 2
   (( $# > 0 )) || return 0
-  _dev_have_command "$tool_name" || return 3
+  local REPLY=""
+  _dev_external_command "$tool_name" || return 3
+  local tool_program="$REPLY"
   local -a tool_arguments=()
   case "$tool_name" in
     actionlint) tool_arguments=(-no-color) ;;
     zizmor) tool_arguments=(--offline) ;;
     *) return 2 ;;
   esac
+  local -i validator_status=0
   if [[ "$mode" == quiet ]]; then
-    _dev_run_with_timeout 300 "$tool_name" "${tool_arguments[@]}" -- "$@" \
-      </dev/null >/dev/null 2>&1 && return 0
-    return 1
+    _dev_run_with_timeout 300 "$tool_program" "${tool_arguments[@]}" -- "$@" \
+      </dev/null >/dev/null 2>&1 || validator_status=$?
+  else
+    _dev_command_display "$tool_name" "${tool_arguments[@]}" "$@"
+    _dev_run_captured "$REPLY" \
+      _dev_run_with_timeout 300 "$tool_program" "${tool_arguments[@]}" -- "$@" \
+      || validator_status=$?
   fi
-  local REPLY
-  _dev_command_display "$tool_name" "${tool_arguments[@]}" "$@"
-  _dev_run_captured "$REPLY" \
-    _dev_run_with_timeout 300 "$tool_name" "${tool_arguments[@]}" -- "$@" \
-    && return 0
-  return 1
+  case "$validator_status" in
+    0|130|143) return $validator_status ;;
+    *) return 1 ;;
+  esac
 }
 
 # --- Rollback ---------------------------------------------------------------
@@ -956,7 +1024,8 @@ _dev_actions_collect_tags() {
   for reference in "${references[@]}"; do
     fields=("${(@ps:\t:)reference}")
     [[ "${fields[3]}" == remote ]] || continue
-    repo_key="${fields[4]:l}/${fields[5]:l}"
+    _dev_actions_repo_key "${fields[4]}" "${fields[5]}"
+    repo_key="$REPLY"
     (( ${+repo_owner[$repo_key]} )) && continue
     repo_owner[$repo_key]="${fields[4]}"
     repo_name[$repo_key]="${fields[5]}"
@@ -1018,6 +1087,7 @@ _dev_actions_collect_tags() {
 _dev_actions_plan_references() {
   local reference="" group_key="" relative_file="" action_display=""
   local action_path="" comment_version="" file_display="" action_value=""
+  local REPLY=""
   local -i file_index=0 line_number=0
   local -a fields=() resolved=()
   for reference in "${references[@]}"; do
@@ -1029,7 +1099,8 @@ _dev_actions_plan_references() {
     [[ "$action_path" == - ]] && action_path=""
     if [[ "${fields[3]}" == remote ]]; then
       action_display="${fields[4]}/${fields[5]}${action_path:+/$action_path}"
-      group_key="remote|${fields[4]:l}/${fields[5]:l}|${action_path}|${fields[7]}|${fields[8]}"
+      _dev_actions_repo_key "${fields[4]}" "${fields[5]}"
+      group_key="remote|$REPLY|${action_path}|${fields[7]}|${fields[8]}"
     else
       action_display="${fields[9]}"
       group_key="${fields[3]}|${fields[9]}"
@@ -1081,7 +1152,8 @@ _dev_actions_plan_references() {
 
 # Builds each changed file in the private workspace from a fingerprinted
 # snapshot whose digest must equal the scanned one, so the plan shown is
-# exactly what publication applies. Fills the change_* arrays.
+# exactly what publication applies. Fills the change_* arrays and records an
+# interrupted step in the caller's interrupted.
 _dev_actions_build_candidates() {
   local relative_file="" edits_file="" REPLY=""
   local -i file_index=0 change_index=0
@@ -1091,6 +1163,7 @@ _dev_actions_build_candidates() {
     change_files[change_index]="$relative_file"
     change_counts[change_index]="${file_edit_count[$file_index]}"
     _dev_update_file_fingerprint "${project_root}/${relative_file}" || {
+      _dev_actions_note_interruption "$?"
       _dev_error "Could not fingerprint ${relative_file}."
       return 1
     }
@@ -1104,6 +1177,7 @@ _dev_actions_build_candidates() {
     _dev_update_copy_snapshot "${project_root}/${relative_file}" \
       "${change_originals[change_index]}" \
       "${change_initial[change_index]}" || {
+      _dev_actions_note_interruption "$?"
       _dev_error "Could not snapshot ${relative_file} for planning."
       return 1
     }
@@ -1112,10 +1186,12 @@ _dev_actions_build_candidates() {
     print -rn -- "${file_edits[$file_index]}" >| "$edits_file" || return 1
     _dev_actions_python rewrite "${change_originals[change_index]}" \
       "${change_candidates[change_index]}" "$edits_file" || {
+      _dev_actions_note_interruption "$?"
       _dev_error "Could not build the updated ${relative_file} safely."
       return 1
     }
     _dev_update_file_fingerprint "${change_candidates[change_index]}" || {
+      _dev_actions_note_interruption "$?"
       _dev_error "Could not fingerprint the updated ${relative_file}."
       return 1
     }
@@ -1214,7 +1290,8 @@ _dev_actions_failure_verdict() {
 # original files; backs up and publishes each file; validates the published
 # files; and rolls every file back when a validator newly fails, publication
 # fails, or the run is interrupted. Reports the step result and returns the
-# command status.
+# command status; the caller maps a failure of an interrupted run to the
+# status in interrupted.
 _dev_actions_apply() {
   local relative_file="" current_project_identity="" REPLY=""
   local -i change_index=0
@@ -1240,6 +1317,7 @@ _dev_actions_apply() {
       && [[ "$REPLY" == "${change_original_fingerprints[change_index]}" ]] \
       && _dev_update_file_fingerprint "${project_root}/${relative_file}" \
       && [[ "$REPLY" == "${change_initial[change_index]}" ]] || {
+      _dev_actions_note_interruption "$?"
       _dev_error \
         "${relative_file} or its private plan changed after authorization; nothing was changed."
       return 1
@@ -1260,9 +1338,17 @@ _dev_actions_apply() {
     actionlint_before=0
     _dev_actions_validate actionlint quiet "${workflow_targets[@]}" \
       || actionlint_before=$?
+    _dev_actions_note_interruption "$actionlint_before"
   fi
-  _dev_actions_validate zizmor quiet "${validated_targets[@]}" \
-    || zizmor_before=$?
+  if (( ! interrupted )); then
+    _dev_actions_validate zizmor quiet "${validated_targets[@]}" \
+      || zizmor_before=$?
+    _dev_actions_note_interruption "$zizmor_before"
+  fi
+  if (( interrupted )); then
+    _dev_warn "Interrupted during validation; no file was modified."
+    return $interrupted
+  fi
 
   _dev_count_noun "${#change_files[@]}" file
   _dev_info "Backing up $REPLY..."
@@ -1271,6 +1357,7 @@ _dev_actions_apply() {
     reply=()
     _dev_update_prepare_file_backup "$relative_file" \
       "${change_initial[change_index]}" || {
+      _dev_actions_note_interruption "$?"
       _dev_error "Could not back up ${relative_file}; nothing was changed."
       return 1
     }
@@ -1289,7 +1376,9 @@ _dev_actions_apply() {
       "${change_candidates[change_index]}" \
       "${project_root}/${relative_file}" \
       "${change_initial[change_index]}" \
-      "${change_candidate_fingerprints[change_index]}" || publish_status=$?
+      "${change_candidate_fingerprints[change_index]}" target forward \
+      || publish_status=$?
+    _dev_actions_note_interruption "$publish_status"
     if (( publish_status == 3 )); then
       # The staged file is in place but could not be verified there. It joins
       # the published files with its staged identity, so the rollback below
@@ -1300,7 +1389,8 @@ _dev_actions_apply() {
       publish_failed=1
       break
     elif (( publish_status != 0 )); then
-      _dev_error "Could not publish ${relative_file} atomically."
+      (( interrupted )) \
+        || _dev_error "Could not publish ${relative_file} atomically."
       publish_failed=1
       break
     fi
@@ -1311,14 +1401,16 @@ _dev_actions_apply() {
   done
   (( interrupted )) && publish_failed=1
   if (( publish_failed )); then
+    local publish_detail="publication failed"
+    (( interrupted )) && publish_detail="publication interrupted"
     if (( ${#published_indexes[@]} > 0 )); then
       _dev_warn "Restoring the files already published by this run..."
       if ! _dev_actions_rollback; then
-        _dev_report_result failed "publication failed; rollback incomplete"
+        _dev_report_result failed "$publish_detail; rollback incomplete"
         return $(( interrupted ? interrupted : 1 ))
       fi
     fi
-    _dev_report_result failed "publication failed; files restored"
+    _dev_report_result failed "$publish_detail; files restored"
     return $(( interrupted ? interrupted : 1 ))
   fi
 
@@ -1341,6 +1433,8 @@ _dev_actions_apply() {
     after_status=0
     _dev_actions_validate "$tool_name" shown "${tool_targets[@]}" \
       || after_status=$?
+    _dev_actions_note_interruption "$after_status"
+    (( interrupted )) && break
     (( after_status == 0 )) && continue
     if (( before_status == 0 )); then
       validation_failures+=("$tool_name")
@@ -1420,7 +1514,7 @@ _dev_update_actions_usage() {
 #   Status:    0 on success, cancellation, or nothing to update; 1 when a
 #              reference could not be checked, validation or publication
 #              failed, or a validator reported findings; 2 on invalid
-#              arguments; the signal status after an interruption.
+#              arguments; 130 or 143 after an interruption.
 dev-update-actions() {
   emulate -L zsh
   _dev_validate_help_alone "$@" || return 2
@@ -1469,7 +1563,7 @@ dev-update-actions() {
     fi
   done
 
-  _dev_require_command git || return 1
+  _dev_require_command git || return $?
   _dev_require_python_toml "to fingerprint and rewrite workflow files" \
     || return $?
   zmodload -F zsh/datetime p:EPOCHSECONDS 2>/dev/null || {
@@ -1501,7 +1595,8 @@ dev-update-actions() {
     return 1
   fi
 
-  setopt LOCAL_OPTIONS LOCAL_TRAPS NO_MONITOR
+  # The reference counts are printed, so they must stay whole numbers.
+  setopt LOCAL_OPTIONS LOCAL_TRAPS NO_MONITOR NO_FORCE_FLOAT
   local -i interrupted=0
   trap 'interrupted=130' INT
   trap 'interrupted=143' TERM
@@ -1534,9 +1629,10 @@ dev-update-actions() {
     local -a absolute_files=("${project_root}/${^scanned_files[@]}")
     local scan_output=""
     scan_output=$(_dev_actions_python scan "${absolute_files[@]}") || {
+      _dev_actions_note_interruption "$?"
       _dev_error \
         "Could not read the workflow files safely (regular files up to 1 MiB)."
-      return 1
+      return $(( interrupted ? interrupted : 1 ))
     }
     _dev_actions_read_scan "$scan_output" || return 1
     if (( ${#references[@]} == 0 )); then
@@ -1545,7 +1641,7 @@ dev-update-actions() {
       return 0
     fi
 
-    _dev_update_workspace_create || return 1
+    _dev_update_workspace_create || return $(( interrupted ? interrupted : $? ))
     transaction_root="${reply[1]}"
     transaction_root_identity="${reply[2]}"
     transaction_dir="${reply[3]}"
@@ -1553,7 +1649,7 @@ dev-update-actions() {
 
     _dev_actions_collect_tags || return $?
     _dev_actions_plan_references || return $?
-    _dev_actions_build_candidates || return 1
+    _dev_actions_build_candidates || return $(( interrupted ? interrupted : 1 ))
     _dev_actions_print_plan
 
     local planned_label="" failed_label="" total_label=""
@@ -1622,8 +1718,7 @@ dev-update-actions() {
         ;;
     esac
 
-    _dev_actions_apply
-    return $?
+    _dev_actions_apply || return $(( interrupted ? interrupted : $? ))
   } always {
     if (( ${#published_indexes[@]} > 0 )); then
       _dev_warn "Restoring the files already published by this run..."

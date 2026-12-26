@@ -26,7 +26,11 @@ fi
 [[ "${1:-}" == -n && -e "$TX_AUTH" ]] || exit 98
 shift
 case "$*" in
-  'snap refresh'|'snap remove fixture --revision=11'|'apt-get clean'|'journalctl --vacuum-time=3d')
+  "$TEST_MOCK_BIN/snap refresh")
+    export TX_PRIVILEGED=1
+    exec "$@"
+    ;;
+  'snap remove fixture --revision=11'|'apt-get clean'|'journalctl --vacuum-time=3d')
     export TX_PRIVILEGED=1
     exec "$TEST_MOCK_BIN/$1" "${@:2}"
     ;;
@@ -90,6 +94,11 @@ _sys_capabilities_refresh() {
   esac
   return 0
 }
+# Root does not own the sandbox snap.
+_sys_update_resolve_trusted_program() {
+  [[ "$1" == snap ]] || return 97
+  REPLY="$TEST_MOCK_BIN/snap"
+}
 ZSH
 }
 teardown() { cleanup_sandbox; }
@@ -97,8 +106,10 @@ teardown() { cleanup_sandbox; }
 @test "sys privilege transactions: direct Snap refresh authenticates before a nonprompting mutation" {
   run run_zsh 'source "$TX_CONTEXT" || exit 90; update-snap --yes'
   [ "$status" -eq 0 ]
-  [ "$(cat "$TX_LOG")" = $'sudo -v\nsudo -n snap refresh\nmutate:snap:refresh' ]
-  [[ "$output" == *"Privileged operation: sudo -n snap refresh"*"AUTH_BOUNDARY"* ]]
+  [ "$(cat "$TX_LOG")" = "sudo -v
+sudo -n $TEST_MOCK_BIN/snap refresh
+mutate:snap:refresh" ]
+  [[ "$output" == *"Privileged operation: sudo -n $TEST_MOCK_BIN/snap refresh"*"AUTH_BOUNDARY"* ]]
 }
 
 @test "sys privilege transactions: Snap readiness is checked after authentication" {
@@ -140,7 +151,8 @@ teardown() { cleanup_sandbox; }
     update-snap --yes
   '
   [ "$status" -eq 0 ]
-  [ "$(cat "$TX_LOG")" = $'sudo -n snap refresh\nmutate:snap:refresh' ]
+  [ "$(cat "$TX_LOG")" = "sudo -n $TEST_MOCK_BIN/snap refresh
+mutate:snap:refresh" ]
 }
 
 @test "sys privilege transactions: AWS current selection is revalidated after authentication" {

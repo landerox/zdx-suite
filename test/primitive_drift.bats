@@ -48,7 +48,7 @@ assert_identical_bodies() {
 @test "primitive drift: the standalone System watchdog helpers are the core's" {
   local base=""
   for base in timeout_ps_listing timeout_tree_pids timeout_signal_tree \
-    timeout_claim timeout_job_running timeout_linger; do
+    timeout_claim timeout_discard timeout_job_running timeout_linger; do
     assert_identical_bodies "$base" "" zdx sys || return 1
   done
 }

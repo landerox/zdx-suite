@@ -133,6 +133,107 @@ SH
   [[ "$output" == *"Cleanup completed: 2 targets removed."* ]]
 }
 
+@test "dev cleanup revalidation: a target below a moved or unreadable parent is blocked, not absent" {
+  local change
+  export PARENT_CHANGE
+  for change in 'mv module renamed' 'chmod -- 000 module' 'chmod -- 000 module/deep'; do
+    # Root can search a directory of any mode.
+    [[ "$change" == mv* || "$(id -u)" -ne 0 ]] || continue
+    PARENT_CHANGE="$change"
+    mkdir -p "$DEV_PROJECT/module/deep"
+    printf 'plan\n' > "$DEV_PROJECT/module/deep/review.tfplan"
+    run run_zsh '
+      cd "$DEV_PROJECT" || return 90
+      _dev_confirm_outcome() { command ${=PARENT_CHANGE} || return 91; REPLY=confirmed; }
+      dev-clean-terraform
+    '
+    [ ! -d "$DEV_PROJECT/module" ] || chmod -- 700 "$DEV_PROJECT/module" "$DEV_PROJECT/module/deep"
+    [ ! -d "$DEV_PROJECT/renamed" ] || mv "$DEV_PROJECT/renamed" "$DEV_PROJECT/module"
+    [ "$(cat "$DEV_PROJECT/module/deep/review.tfplan")" = plan ]
+    [ "$status" -eq 1 ]
+    printf '%s\n' "$output" | grep -Eq \
+      '^  1 +✘ blocked +~/project/module/deep/review.tfplan +parent directory changed after planning$'
+    [[ "$output" != *"already absent"* ]]
+    [[ "$output" == *"Cleanup failed: 1 of 1 target failed."* ]]
+  done
+}
+
+@test "dev cleanup revalidation: a nested target removed by another process is still absent" {
+  mkdir -p "$DEV_PROJECT/module"
+  : > "$DEV_PROJECT/module/review.tfplan"
+  run run_zsh '
+    cd "$DEV_PROJECT" || return 90
+    _dev_confirm_outcome() { command rm module/review.tfplan || return 91; REPLY=confirmed; }
+    dev-clean-terraform
+  '
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"1 target already absent."* ]]
+}
+
+# --- Project evidence and repository boundaries -------------------------------
+
+@test "dev cleanup revalidation: a repository created above a target during confirmation keeps it" {
+  mkdir -p "$DEV_PROJECT/module" "$DEV_PROJECT/src/pkg/__pycache__" "$DEV_PROJECT/stay"
+  : > "$DEV_PROJECT/module/review.tfplan"
+  : > "$DEV_PROJECT/module/.DS_Store"
+  : > "$DEV_PROJECT/stay/other.tfplan"
+  : > "$DEV_PROJECT/root.pyc"
+
+  run run_zsh '
+    cd "$DEV_PROJECT" || return 90
+    _dev_confirm_outcome() {
+      command mkdir .git module/.git || return 91
+      # A linked worktree or submodule has a .git file.
+      print -r -- "gitdir: elsewhere" > src/.git || return 92
+      REPLY=confirmed
+    }
+    dev-clean-all
+  '
+
+  [ "$status" -eq 1 ]
+  [ -f "$DEV_PROJECT/module/review.tfplan" ]
+  [ -d "$DEV_PROJECT/src/pkg/__pycache__" ]
+  [ "$(printf '%s\n' "$output" | grep -Ec '✘ blocked .+ is inside a nested repository$')" -eq 2 ]
+  # The root is a repository itself, and OS junk is selected in nested ones.
+  [ ! -e "$DEV_PROJECT/module/.DS_Store" ]
+  [ ! -e "$DEV_PROJECT/stay/other.tfplan" ]
+  [ ! -e "$DEV_PROJECT/root.pyc" ]
+  [[ "$output" == *"Cleanup completed with partial failures: 2 of 5 targets failed."* ]]
+}
+
+@test "dev cleanup revalidation: output whose project marker disappears during confirmation is kept" {
+  export MARKER_CHANGE
+  local route blocked
+  # Each route: the markers present, the change, and the blocked target count.
+  for route in \
+    'dbt_project.yml|mv dbt_project.yml renamed.yml|3' \
+    'dbt_project.yml|ln -sf elsewhere.yml dbt_project.yml|3' \
+    'Cargo.toml|mv Cargo.toml renamed.toml|1' \
+    'Cargo.toml dbt_project.yml|mv Cargo.toml renamed.toml|0'; do
+    rm -rf "$DEV_PROJECT"
+    mkdir -p "$DEV_PROJECT/target" "$DEV_PROJECT/dbt_packages" "$DEV_PROJECT/logs"
+    : > "$DEV_PROJECT/logs/dbt.log"
+    local marker
+    for marker in ${route%%|*}; do : > "$DEV_PROJECT/$marker"; done
+    MARKER_CHANGE="${route#*|}"
+    MARKER_CHANGE="${MARKER_CHANGE%|*}" blocked="${route##*|}"
+    run run_zsh '
+      cd "$DEV_PROJECT" || return 90
+      _dev_confirm_outcome() { command ${=MARKER_CHANGE} || return 91; REPLY=confirmed; }
+      dev-clean-all
+    '
+    [ "$(printf '%s\n' "$output" | grep -Ec '✘ blocked .+ no longer has its project marker$')" -eq "$blocked" ]
+    if ((blocked)); then
+      [ "$status" -eq 1 ]
+      [ -d "$DEV_PROJECT/target" ]
+      [[ "$output" == *"Cleanup failed: $blocked of $blocked target"* ]]
+    else
+      [ "$status" -eq 0 ]
+      [ ! -e "$DEV_PROJECT/target" ]
+    fi
+  done
+}
+
 # --- The suite's own state directories ----------------------------------------
 
 @test "dev cleanup revalidation: a recovery copy below build survives the following cleanup" {
@@ -186,6 +287,80 @@ SH
   [ -d "$DEV_PROJECT/__pycache__/.pytest_cache" ]
 }
 
+@test "dev cleanup revalidation: what lies inside a bare repository is not planned" {
+  mkdir -p "$DEV_PROJECT/module/objects" "$DEV_PROJECT/module/refs" \
+    "$DEV_PROJECT/module/hooks/__pycache__"
+  printf 'ref: refs/heads/main\n' > "$DEV_PROJECT/module/HEAD"
+  : > "$DEV_PROJECT/module/review.tfplan"
+  : > "$DEV_PROJECT/module/.DS_Store"
+
+  run run_zsh 'cd "$DEV_PROJECT" && dev-clean-all --yes'
+
+  [ "$status" -eq 0 ]
+  [ -f "$DEV_PROJECT/module/review.tfplan" ]
+  [ -d "$DEV_PROJECT/module/hooks/__pycache__" ]
+  [ ! -e "$DEV_PROJECT/module/.DS_Store" ]
+  [[ "$output" == *"Removal plan (1 target)"* ]]
+}
+
+@test "dev cleanup revalidation: inside a repository's own data no project artifact is planned" {
+  git init --bare --quiet "$HOME/bare.git"
+  git -C "$DEV_PROJECT" init --quiet
+  local data
+  # A branch or tag is a file that can carry the name of an artifact.
+  for data in "$HOME/bare.git" "$DEV_PROJECT/.git"; do
+    mkdir -p "$data/refs/heads/build" "$data/refs/tags"
+    : > "$data/refs/heads/build/one"
+    : > "$data/refs/tags/release.tfplan"
+    : > "$data/.DS_Store"
+  done
+  # A worktree below a bare repository is a project like any other.
+  mkdir -p "$HOME/bare.git/main/__pycache__"
+  printf 'gitdir: %s\n' "$HOME/bare.git/worktrees/main" > "$HOME/bare.git/main/.git"
+
+  local root expected
+  while IFS='|' read -r root expected; do
+    run run_zsh 'cd "$HOME/'"$root"'" && dev-clean-all --yes'
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"$expected"* ]] || { printf '%s: %s\n' "$root" "$output"; false; }
+  done <<'CASES'
+bare.git/refs/heads|holds the data of a Git repository, so no project artifact is planned.
+project/.git/refs|holds the data of a Git repository, so no project artifact is planned.
+bare.git|Removal plan (1 target)
+project/.git|Removal plan (1 target)
+bare.git/main|Removal plan (1 target)
+CASES
+
+  for data in "$HOME/bare.git" "$DEV_PROJECT/.git"; do
+    [ -f "$data/refs/heads/build/one" ]
+    [ -f "$data/refs/tags/release.tfplan" ]
+    [ ! -e "$data/.DS_Store" ]
+  done
+  [ ! -e "$HOME/bare.git/main/__pycache__" ]
+}
+
+@test "dev cleanup revalidation: a bare repository created above a target during confirmation keeps it" {
+  mkdir -p "$DEV_PROJECT/module"
+  : > "$DEV_PROJECT/module/review.tfplan"
+  : > "$DEV_PROJECT/module/.DS_Store"
+
+  run run_zsh '
+    cd "$DEV_PROJECT" || return 90
+    _dev_confirm_outcome() {
+      command mkdir module/objects module/refs || return 91
+      print -r -- "ref: refs/heads/main" > module/HEAD || return 92
+      REPLY=confirmed
+    }
+    dev-clean-all
+  '
+
+  [ "$status" -eq 1 ]
+  [ -f "$DEV_PROJECT/module/review.tfplan" ]
+  [[ "$output" == *"is inside a nested repository"* ]]
+  # OS junk stays eligible inside repositories.
+  [ ! -e "$DEV_PROJECT/module/.DS_Store" ]
+}
+
 @test "dev cleanup revalidation: reports below dist and report directory contents are kept" {
   export DEV_REPORT_DIR=dist/reports
   mkdir -p "$DEV_PROJECT/dist/reports/__pycache__" "$DEV_PROJECT/dist/wheels" \
@@ -235,6 +410,51 @@ SH
   [ ! -e "$DEV_PROJECT/pkg/__pycache__" ]
   [[ "$output" == *"Skipping a target that contains the backup directory (DEV_BACKUP_DIR): build"* ]]
   [[ "$output" != *"Unable to inspect the Developer state directories"* ]]
+}
+
+@test "dev cleanup revalidation: a state directory that cannot be looked up stops the cleanup before a plan" {
+  [ "$(id -u)" -ne 0 ] || skip "root can search every directory"
+  mkdir -p "$DEV_PROJECT/build" "$DEV_PROJECT/locked/private" "$DEV_PROJECT/pkg/__pycache__"
+  printf 'backup\n' > "$DEV_PROJECT/build/pyproject.bak"
+  ln -s ../build "$DEV_PROJECT/locked/alias"
+  ln -s locked/alias "$DEV_PROJECT/chained"
+
+  export DEV_BACKUP_DIR
+  for DEV_BACKUP_DIR in locked/private locked/alias locked/alias/copies chained chained/copies; do
+    chmod -- 000 "$DEV_PROJECT/locked"
+    run run_zsh 'cd "$DEV_PROJECT" && dev-clean-py --yes'
+    chmod -- 700 "$DEV_PROJECT/locked"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"Unable to inspect the Developer state directories."* ]]
+    [[ "$output" != *"Removal plan"* ]]
+    [ "$(cat "$DEV_PROJECT/build/pyproject.bak")" = backup ]
+    [ -d "$DEV_PROJECT/pkg/__pycache__" ]
+  done
+
+  # The same directory can stop answering while the prompt is open.
+  export DEV_BACKUP_DIR=locked/alias
+  run run_zsh '
+    cd "$DEV_PROJECT" || return 90
+    _dev_confirm_outcome() { command chmod -- 000 locked || return 91; REPLY=confirmed; }
+    dev-clean-py
+  '
+  chmod -- 700 "$DEV_PROJECT/locked"
+  [ "$status" -eq 1 ]
+  [ -d "$DEV_PROJECT/pkg/__pycache__" ]
+  [[ "$output" == *"could not be completely checked for protected data"* ]]
+}
+
+@test "dev cleanup revalidation: a state directory that is proven absent does not stop the cleanup" {
+  : > "$DEV_PROJECT/notes"
+  ln -s nowhere/else "$DEV_PROJECT/dangling"
+
+  export DEV_BACKUP_DIR
+  for DEV_BACKUP_DIR in missing/copies dangling dangling/copies notes notes/copies; do
+    mkdir -p "$DEV_PROJECT/pkg/__pycache__"
+    run run_zsh 'cd "$DEV_PROJECT" && dev-clean-py --yes'
+    [ "$status" -eq 0 ]
+    [ ! -e "$DEV_PROJECT/pkg/__pycache__" ]
+  done
 }
 
 @test "dev cleanup revalidation: state guards cover only directories below the cleanup root" {

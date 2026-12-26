@@ -734,3 +734,35 @@ teardown() {
   run diff -u "$eager_file" "$lazy_file"
   [ "$status" -eq 0 ]
 }
+
+@test "dev interface: the multi-task summary ignores the caller's array indexing" {
+  export DEV_SELECT_AND_FAIL='
+    fzf() {
+      local row
+      for row in "${(@f)$(command cat)}"; do
+        [[ "$row" == *"|dev-run-ruff|"* || "$row" == *"|dev-run-tests|"* \
+          || "$row" == *"|dev-run-markdownlint|"* ]] && print -r -- "$row"
+      done
+      return 0
+    }
+    _dev_dispatch() { [[ "$1" == dev-run-ruff ]] || return 3; }
+    setopt KSH_ARRAYS
+    dev-menu --multi
+  '
+
+  run run_zsh 'eval "$DEV_SELECT_AND_FAIL"'
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"2 of 3 tasks failed."* ]]
+  [[ "$output" == *"dev-menu dev-run-tests"* && "$output" == *"dev-menu dev-run-markdownlint"* ]]
+
+  # The suite's own fallbacks, without the core.
+  run zsh -f -c '
+    emulate -R zsh
+    source "$TEST_SUITE_ROOT/functions/dev-menu.zsh" || exit 90
+    eval "$DEV_SELECT_AND_FAIL"
+  '
+  [ "$status" -eq 1 ]
+  [[ "$output" != *"bad math"* ]]
+  [[ "$output" == *"dev-run-tests"*"failed"* ]]
+  [[ "$output" == *"dev-menu dev-run-tests"* && "$output" == *"dev-menu dev-run-markdownlint"* ]]
+}

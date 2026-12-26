@@ -63,10 +63,11 @@ _dev_write_directory_identity() {
   zmodload -F zsh/stat b:zstat 2>/dev/null || return 1
   local -A metadata=()
   zstat -H metadata -- "$target_path" 2>/dev/null || return 1
-  if (( (metadata[mode] & 8#22) != 0 \
-    && (metadata[mode] & 8#1000) == 0 )); then
+  if (( (metadata[mode] & 8#1000) == 0 )) \
+    && ! _dev_owner_only_write "${metadata[uid]}" "${metadata[gid]}" \
+      "${metadata[mode]}"; then
     _dev_error \
-      "Refusing a group/world-writable $label without sticky-bit protection: ${target_path:a}"
+      "Refusing a $label that other users can write: ${(V)${target_path:a}}. To restrict it: chmod -- go-w ${(V)${(q-)${target_path:a}}}"
     _dev_drvfs_mode_hint "$target_path"
     return 1
   fi
@@ -108,9 +109,12 @@ _dev_owned_file_identity() {
 # The descriptor and pathname must still agree after the bounded read.
 _dev_file_checksum() {
   emulate -L zsh
+  # A descriptor number must not print as a float.
+  unsetopt force_float
   local IFS=$' \t\n\0'
-  local target_path="$1" label="$2" policy="$3"
+  local target_path="$1" label="$2" policy="$3" checksum_program=""
   REPLY=""
+  checksum_program=$(builtin whence -p -- cksum 2>/dev/null) || return 1
   zmodload -F zsh/stat b:zstat 2>/dev/null \
     && zmodload -F zsh/system b:sysopen 2>/dev/null || return 1
   local -A before=() opened=() after=() named=()
@@ -122,7 +126,7 @@ _dev_file_checksum() {
   if [[ "$policy" == private ]]; then
     (( before[nlink] == 1 && (before[mode] & 8#77) == 0 )) || return 1
   fi
-  sysopen -r -o nofollow,nonblock,cloexec -u input_fd \
+  sysopen -r -o "$_DEV_OPEN_OPTIONS" -u input_fd \
     -- "$target_path" 2>/dev/null || return 1
   {
     zstat -H opened -f "$(( input_fd ))" 2>/dev/null || return 1
@@ -130,7 +134,8 @@ _dev_file_checksum() {
     for field in device inode uid mode nlink size mtime ctime; do
       [[ "${opened[$field]}" == "${before[$field]}" ]] || return 1
     done
-    checksum=$(_dev_run_with_timeout 15 cksum <&$(( input_fd )) 2>/dev/null) \
+    checksum=$(_dev_run_with_timeout 15 "$checksum_program" \
+      <&$(( input_fd )) 2>/dev/null) \
       || checksum_status=$?
     (( checksum_status == 130 || checksum_status == 143 )) \
       && return "$checksum_status"
@@ -323,7 +328,16 @@ _dev_state_link_publish() {
   local temp_file="$1"
   local target_file="$2"
   [[ -e "$target_file" || -L "$target_file" ]] && return 1
-  if ! command ln -- "$temp_file" "$target_file" 2>/dev/null; then
+  local -i link_status=0
+  _dev_catch_interrupt command ln -- "$temp_file" "$target_file" 2>/dev/null \
+    || link_status=$?
+  if (( link_status == 130 || link_status == 143 )); then
+    # A signal can also stop ln once the link exists.
+    [[ ! "$target_file" -ef "$temp_file" ]] \
+      || _dev_state_link_finish "$temp_file" 2>/dev/null || :
+    return $link_status
+  fi
+  if (( link_status )); then
     [[ -e "$target_file" || -L "$target_file" ]] && return 1
     return 2
   fi
@@ -338,6 +352,20 @@ _dev_state_link_publish() {
     command rm -f -- "$stray_link" 2>/dev/null
   fi
   return 1
+}
+
+# Removes the private name of a file that is already published under another
+# one. A signal can stop rm, so a second attempt leaves no copy behind; status
+# 130 or 143 still reports a signal in either attempt.
+# Usage: _dev_state_link_finish <temporary-file>
+_dev_state_link_finish() {
+  local -i first_status=0 second_status=0
+  _dev_catch_interrupt command rm -f -- "$1" || first_status=$?
+  (( first_status )) || return 0
+  _dev_catch_interrupt command rm -f -- "$1" 2>/dev/null || second_status=$?
+  (( first_status == 130 || first_status == 143 )) && return $first_status
+  (( second_status == 130 || second_status == 143 )) && return $second_status
+  return $(( second_status ? first_status : 0 ))
 }
 
 # Explains a publication that stopped at status 2 of _dev_state_link_publish.
@@ -374,6 +402,13 @@ _dev_state_resolve() {
   local resolved="${configured:A}"
   local project_root="${PWD:A}"
   local home_root="${HOME:A}"
+
+  # Callers capture this path, and command substitution drops trailing
+  # newlines, which would turn a validated path into a different one.
+  if [[ "$configured" == *[[:cntrl:]]* || "$resolved" == *[[:cntrl:]]* ]]; then
+    _dev_error "$label directory must not contain control characters: ${(V)configured}"
+    return 1
+  fi
 
   if [[ -z "$resolved" || "$resolved" == "/" ]]; then
     _dev_error "Refusing to use the filesystem root as the $label directory."
@@ -468,8 +503,9 @@ _dev_state_prepare() {
   local -i created=0
   if [[ ! -d "$resolved" ]]; then
     ( umask 077; command mkdir -p -- "$resolved" ) 2>/dev/null || {
+      local -i create_status=$?
       _dev_error "Could not create the $label directory: $resolved"
-      return 1
+      return $(( create_status == 130 || create_status == 143 ? create_status : 1 ))
     }
     created=1
   fi
@@ -479,8 +515,9 @@ _dev_state_prepare() {
     _dev_directory_identity "$resolved" "$label directory"
   ) || return 1
   command chmod -- 700 "$resolved" 2>/dev/null || {
+    local -i restrict_status=$?
     _dev_error "Could not restrict permissions on $resolved"
-    return 1
+    return $(( restrict_status == 130 || restrict_status == 143 ? restrict_status : 1 ))
   }
 
   local identity_after_chmod
@@ -514,8 +551,9 @@ _dev_report_dir_path() {
 _dev_state_timestamp() {
   local timestamp
   timestamp=$(command date +%Y%m%d_%H%M%S 2>/dev/null) || {
+    local -i date_status=$?
     _dev_error "Could not generate a state timestamp."
-    return 1
+    return $(( date_status == 130 || date_status == 143 ? date_status : 1 ))
   }
 
   local date_part="${timestamp%%_*}"
@@ -618,22 +656,24 @@ _dev_backup_project_file() {
   fi
 
   local backup_dir directory_identity
-  backup_dir=$(_dev_backup_dir_path) || return 1
+  backup_dir=$(_dev_backup_dir_path) || return
   directory_identity=$(
     _dev_state_directory_identity "$backup_dir" "backup"
   ) || return 1
 
   local timestamp
   timestamp=$(_dev_state_timestamp) || {
+    local -i timestamp_status=$?
     _dev_error "Could not generate a backup timestamp."
-    return 1
+    return $timestamp_status
   }
 
   local temp_file=""
   temp_file=$(command mktemp \
     "${backup_dir}/.${backup_stem}.XXXXXX" 2>/dev/null) || {
+    local -i create_status=$?
     _dev_error "Could not create a temporary backup."
-    return 1
+    return $(( create_status == 130 || create_status == 143 ? create_status : 1 ))
   }
 
   local published_file=""
@@ -648,22 +688,27 @@ _dev_backup_project_file() {
     _dev_state_assert_directory_identity \
       "$backup_dir" "backup" "$directory_identity" || return 1
     command chmod -- 600 "$temp_file" 2>/dev/null || {
+      local -i restrict_status=$?
       _dev_error "Could not make the temporary backup owner-only."
-      return 1
+      return $(( restrict_status == 130 || restrict_status == 143 ? restrict_status : 1 ))
     }
     local source_identity_before source_identity_after
     source_identity_before=$(
       _dev_owned_file_identity "$source_path" "$relative_path"
     ) || return 1
     command cp -- "$source_path" "$temp_file" 2>/dev/null || {
+      local -i copy_status=$?
       _dev_error "Could not copy ${relative_path} into the backup directory."
-      return 1
+      return $(( copy_status == 130 || copy_status == 143 ? copy_status : 1 ))
     }
     source_identity_after=$(
       _dev_owned_file_identity "$source_path" "$relative_path"
     ) || return 1
+    local -i compare_status=0
+    command cmp -s -- "$source_path" "$temp_file" || compare_status=$?
+    (( compare_status == 130 || compare_status == 143 )) && return $compare_status
     if [[ "$source_identity_after" != "$source_identity_before" ]] \
-      || ! command cmp -s -- "$source_path" "$temp_file"; then
+      || (( compare_status )); then
       _dev_error "${relative_path} changed while its backup was being created."
       return 1
     fi
@@ -692,8 +737,11 @@ _dev_backup_project_file() {
       link_status=0
       _dev_state_link_publish "$temp_file" "$published_file" \
         || link_status=$?
+      (( link_status == 130 || link_status == 143 )) && return $link_status
       if (( link_status == 0 )); then
-        command rm -f -- "$temp_file" || {
+        _dev_state_link_finish "$temp_file" || {
+          local -i finalize_status=$?
+          (( finalize_status == 130 || finalize_status == 143 )) && return $finalize_status
           _dev_error "Could not finalize the backup publication."
           return 1
         }
@@ -752,7 +800,10 @@ _dev_backup_project_file() {
           _dev_warn "Left an unverified stale backup in place: $candidate"
           continue
         fi
-        if ! command rm -f -- "$candidate" 2>/dev/null; then
+        local -i prune_status=0
+        command rm -f -- "$candidate" 2>/dev/null || prune_status=$?
+        (( prune_status == 130 || prune_status == 143 )) && return $prune_status
+        if (( prune_status )); then
           retained=$(( retained + 1 ))
           _dev_warn "Could not prune old backup: $candidate"
           continue

@@ -167,13 +167,19 @@ dev-run-audit() {
   local -i exit_code=$?
   (( exit_code == 130 || exit_code == 143 )) && return "$exit_code"
 
-  if (( exit_code == 0 )); then
-    _dev_success "No known vulnerabilities found."
-  else
-    _dev_warn "Vulnerabilities detected (exit status: $exit_code)."
-    (( fix )) || _dev_info \
-      "Run 'dev-run-audit --fix' to attempt automatic remediation."
-  fi
+  # pip-audit returns 1 for findings and also when it cannot finish, such as
+  # without network access. Only its own report tells the two apart.
+  case "$exit_code:$fix" in
+    0:0) _dev_success "No known vulnerabilities found." ;;
+    0:1) _dev_success "No known vulnerabilities remain." ;;
+    1:*)
+      _dev_warn \
+        "pip-audit found vulnerabilities or could not finish (exit status: 1)."
+      (( fix )) || _dev_info \
+        "If its report lists vulnerable packages, run 'dev-run-audit --fix' to attempt automatic remediation."
+      ;;
+    *) _dev_error "pip-audit failed (exit status: $exit_code)." ;;
+  esac
   return $exit_code
 }
 
@@ -240,14 +246,17 @@ dev-run-bandit() {
       "${batch[@]}"
     batch_status=$?
     (( batch_status == 130 || batch_status == 143 )) && return $batch_status
-    (( batch_status != 0 && exit_code == 0 )) && exit_code=$batch_status
+    # A batch that Bandit could not scan outranks findings in another batch.
+    (( batch_status > exit_code )) && exit_code=$batch_status
     offset=$(( offset + 64 ))
   done
 
   if (( exit_code == 0 )); then
     _dev_success "Bandit: no security issues found."
+  elif (( exit_code == 1 )); then
+    _dev_warn "Bandit found issues (exit status: 1)."
   else
-    _dev_warn "Bandit found issues (exit status: $exit_code)."
+    _dev_error "Bandit failed (exit status: $exit_code)."
   fi
   return $exit_code
 }

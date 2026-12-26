@@ -209,6 +209,21 @@ _start_row_reopens_below() {
   [ "$(<"$START_ROW_CALLS")" -eq 1 ]
 }
 
+@test "menu start row: the telemetry menu starts on an action and treats its section alike" {
+  export MOCK_FZF_SELECT='── Telemetry Analytics ──'
+  run run_zsh 'sys-telemetry'
+  [ "$status" -eq 0 ]
+  [ "$(<"$START_ROW_CALLS")" -eq 2 ]
+  grep -Fxq -- '--bind=load:pos(2),change:first' "$START_ROW_ARGS.1"
+  grep -Fxq -- '--bind=load:pos(2),change:first' "$START_ROW_ARGS.2"
+
+  rm -f "$START_ROW_CALLS"
+  export MOCK_FZF_START_ROW=0
+  run run_zsh 'sys-telemetry'
+  [ "$status" -eq 0 ]
+  [ "$(<"$START_ROW_CALLS")" -eq 1 ]
+}
+
 @test "menu start row: marked section rows never reopen the multi-select menu" {
   export MOCK_FZF_SELECT='── Tests ──'
   run run_zsh 'cd "$HOME/project" || exit 1; dev-menu --multi'

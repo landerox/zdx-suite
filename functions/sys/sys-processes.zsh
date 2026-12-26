@@ -79,13 +79,14 @@ _sys_processes_validate_signal_target() {
 }
 
 _sys_processes_backend() {
-  local process_backend
+  local process_backend REPLY
+  local -a reply=()
   process_backend=$(_sys_capability_value process_backend) || return 1
 
   case "$process_backend" in
     procps|bsd-ps)
-      if ! command -v ps &>/dev/null; then
-        _sys_error "The selected process backend requires ps."
+      if ! _sys_tool_program ps; then
+        _sys_error "The selected process backend requires ps${reply[1]:+, not a ${reply[1]}}."
         return 1
       fi
       print -r -- "$process_backend"
@@ -111,14 +112,16 @@ _sys_processes_collect_records() {
   process_backend=$(_sys_processes_backend) || return $?
 
   local process_output fields=""
+  # -ww: ps must not cut the command at COLUMNS or at the terminal width, or it
+  # would differ from the untruncated name that the fingerprint reads.
   case "$process_backend" in
     procps)
       fields=pid=,uid=,pcpu=,pmem=
       (( include_start )) && fields+=,lstart=
       fields+=,comm=
       process_output=$(
-        _sys_run_with_timeout 5 env LC_ALL=C \
-          ps -eo "$fields" --sort=-pcpu 2>/dev/null
+        LC_ALL=C _sys_run_native_probe 5 1048576 \
+          ps -ww -eo "$fields" --sort=-pcpu 2>/dev/null
       ) || return $?
       ;;
     bsd-ps)
@@ -127,8 +130,8 @@ _sys_processes_collect_records() {
       (( include_start )) && fields+=,lstart=
       fields+=,comm=
       process_output=$(
-        _sys_run_with_timeout 5 env LC_ALL=C \
-          ps -axro "$fields" 2>/dev/null
+        LC_ALL=C _sys_run_native_probe 5 1048576 \
+          ps -ww -axro "$fields" 2>/dev/null
       ) || return $?
       ;;
   esac
@@ -179,19 +182,19 @@ _sys_processes_fingerprint() {
 
   local process_uid start_value command_name final_start
   process_uid=$(
-    _sys_run_with_timeout 3 env LC_ALL=C ps -p "$pid" -o uid= 2>/dev/null
+    LC_ALL=C _sys_run_native_probe 3 65536 ps -p "$pid" -o uid= 2>/dev/null
   ) || return $?
   process_uid="${process_uid//[[:space:]]/}"
   _sys_processes_uid_valid "$process_uid" || return 1
 
   start_value=$(
-    _sys_run_with_timeout 3 env LC_ALL=C ps -p "$pid" -o lstart= 2>/dev/null
+    LC_ALL=C _sys_run_native_probe 3 65536 ps -p "$pid" -o lstart= 2>/dev/null
   ) || return $?
   command_name=$(
-    _sys_run_with_timeout 3 env LC_ALL=C ps -p "$pid" -o comm= 2>/dev/null
+    LC_ALL=C _sys_run_native_probe 3 65536 ps -ww -p "$pid" -o comm= 2>/dev/null
   ) || return $?
   final_start=$(
-    _sys_run_with_timeout 3 env LC_ALL=C ps -p "$pid" -o lstart= 2>/dev/null
+    LC_ALL=C _sys_run_native_probe 3 65536 ps -p "$pid" -o lstart= 2>/dev/null
   ) || return $?
 
   # Split on Zsh's default separators whatever the caller's IFS is, so the
@@ -314,6 +317,7 @@ _sys_processes_terminate() {
   }
   _sys_processes_validate_signal_target "$pid" || return $?
 
+  _sys_capabilities_refresh_for_command || return 1
   local fingerprint="$selected_fingerprint"
   if [[ -n "$fingerprint" ]]; then
     _sys_processes_validate_fingerprint "$fingerprint" || return 2
@@ -358,7 +362,10 @@ _sys_processes_terminate() {
 
 _sys_processes_interactive() {
   local REPLY
-  if ! command -v fzf &>/dev/null; then
+  _sys_capabilities_refresh_for_command || return 1
+  # The action of the selected row reuses this snapshot.
+  local -i _SYS_DISPATCH_CAPABILITIES_FRESH=1
+  if ! _sys_tool_available fzf; then
     _sys_error "fzf is required for the interactive process browser."
     _sys_dim "Run sys-processes --list to inspect records without a picker."
     return 1
@@ -443,16 +450,6 @@ _sys_processes_interactive() {
       _sys_processes_terminate "$pid" 1 0 "$selected_fingerprint"
       ;;
     "")
-      local fingerprint
-      fingerprint=$(_sys_processes_fingerprint "$pid") || {
-        _sys_action_failure "$?" "The selected process no longer exists."
-        return $?
-      }
-      _sys_processes_validate_fingerprint "$fingerprint" || return 1
-      local -a fingerprint_fields=("${(@ps:\t:)fingerprint}")
-      process_uid="${fingerprint_fields[3]}"
-      local start_value="${fingerprint_fields[4]}"
-      command_name="${fingerprint_fields[5]}"
       _sys_header "Process Details"
       _sys_label "PID:" "$pid"
       _sys_label "UID:" "$process_uid"
@@ -488,6 +485,7 @@ sys-processes() {
         _sys_error "--list must be the only argument."
         return 2
       }
+      _sys_capabilities_refresh_for_command || return 1
       local records_output
       records_output=$(_sys_processes_records) || return $?
       if [[ -n "$records_output" ]]; then

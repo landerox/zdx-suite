@@ -77,6 +77,68 @@ teardown() {
   done
 }
 
+@test "dev entry: aggregates run overrides with the caller options and keep their own" {
+  local mode
+  : >"$DEV_PROJECT/run.sh"
+  for mode in checks preview run; do
+    export RUN_MODE="$mode"
+    run run_zsh '
+      cd "$DEV_PROJECT" || return 90
+      seen() {
+        print -r -- "$* ${options[shwordsplit]}/${options[ksharrays]}/${options[nullglob]}/${options[monitor]}" \
+          >>"$HOME/$RUN_MODE"
+      }
+      functions[report]="${functions[_dev_print_step_summary]}"
+      _dev_print_step_summary() { seen summary; report "$@"; }
+      dev-run-shellcheck() { seen shellcheck "$#"; setopt NULL_GLOB; return 17; }
+      update-uv-system() { seen uv "$#"; setopt NULL_GLOB; }
+      dev-clean-all() { seen clean "$1"; setopt NULL_GLOB; return 17; }
+      setopt SH_WORD_SPLIT KSH_ARRAYS
+      case "$RUN_MODE" in
+        checks) dev-run-all-checks ;;
+        preview) dev-update-all --dry-run ;;
+        run) dev-update-all --yes ;;
+      esac
+      local -i rc=$?
+      seen caller
+      return $rc
+    '
+    printf '%s\n' "$output" >"$HOME/$mode.output"
+    [ "$status" -eq 1 ]
+    grep -q 'failed.*status 17' "$HOME/$mode.output"
+  done
+  [ "$(cat "$HOME/checks")" = $'shellcheck 0 on/on/off/off\nsummary off/off/off/off\ncaller on/on/off/off' ]
+  [ "$(cat "$HOME/preview")" = $'clean --dry-run on/on/off/off\nsummary off/off/off/off\ncaller on/on/off/off' ]
+  [ "$(cat "$HOME/run")" = $'uv 0 on/on/off/off\nclean --yes on/on/off/off\nsummary off/off/off/off\ncaller on/on/off/off' ]
+}
+
+@test "dev entry: a caller's local named options does not reach the aggregates" {
+  : >"$DEV_PROJECT/run.sh"
+  run run_zsh '
+    cd "$DEV_PROJECT" || return 90
+    dev-run-shellcheck() {
+      [[ -o shwordsplit && -o ksharrays && ! -o nullglob ]] || return 91
+      print -r -- shellcheck >> "$HOME/seen"
+    }
+    dev-clean-all() {
+      [[ -o shwordsplit && -o ksharrays && ! -o nullglob ]] || return 92
+      print -r -- "clean $1" >> "$HOME/seen"
+    }
+    # Wrappers often collect their arguments under this name.
+    collect() { local command="$1"; shift; local -a options=("$@"); "$command" "${options[@]}"; }
+    setopt SH_WORD_SPLIT KSH_ARRAYS
+    local command=""
+    for command in dev-run-all-checks dev-update-all; do
+      collect "$command" --help 2> "$HOME/err" || { cat "$HOME/err"; exit 93; }
+      grep -Fq "Usage: $command" "$HOME/err" || exit 94
+    done
+    collect dev-run-all-checks > /dev/null 2>&1 || exit 95
+    collect dev-update-all --dry-run > /dev/null 2>&1 || exit 96
+  '
+  [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; false; }
+  [ "$(cat "$HOME/seen")" = $'shellcheck\nclean --dry-run' ]
+}
+
 @test "dev entry: forged load flags and ALL_EXPORT cannot strand a new shell without definitions" {
   run env _DEV_MENU_SOURCED=1 _DEV_COMMON_SOURCED=1 _DEV_CLEAN_SOURCED=1 \
     _DEV_UPDATE_PYTHON_SOURCED=1 zsh -f -c '

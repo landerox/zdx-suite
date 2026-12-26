@@ -370,6 +370,15 @@ f506_snap_plan_row() {
   f506_has 'Snap cleanup completed: 2 disabled revisions removed.'
 }
 
+@test "sys cleanup results: Snap records keep their fields under the caller's IFS" {
+  f506_case snap-ifs
+  f506_observe 'local IFS=:; clean-snaps --yes'
+  f506_status 0
+  f506_assert_numbered_plan snap 2
+  [ ! -s "$F506_CASE_DIR/revisions.state" ]
+  f506_has 'Snap cleanup completed: 2 disabled revisions removed.'
+}
+
 f506_telemetry_file() {
   mkdir -p "$HOME/.config/zdx" || return 1
   # The clear owner validates file metadata, not record-schema parsing.
@@ -465,4 +474,22 @@ f506_telemetry_file() {
   f506_lacks 'completed: 2'
   f506_has 'Snap cleanup could not complete: 1 of 2 disabled revisions refused before removal.'
   grep -Fxq called "$F506_CASE_DIR/partial.actual"
+}
+
+@test "sys cleanup results: a Turkish locale reads an uppercase cleanup mode" {
+  has_util_linux_script || skip "util-linux script is unavailable"
+  use_zsh_locale tr_TR
+  cat > "$HOME/clean.zsh" <<ZSH
+emulate -R zsh
+$TEST_ZSH_LOCALE
+source "$TEST_SUITE_ROOT/functions/sys-menu.zsh" || exit 98
+_sys_clean_system_main() { print -r -- "mode:\$1" > "$HOME/mode" }
+NO_COLOR=1 clean-system --dry-run
+ZSH
+  export SHELL=/bin/sh
+
+  run script -qefc "zsh -f '$HOME/clean.zsh'" /dev/null <<< QUICK
+
+  [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; false; }
+  [ "$(cat "$HOME/mode")" = mode:quick ]
 }

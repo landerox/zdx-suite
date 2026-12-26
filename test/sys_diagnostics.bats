@@ -183,7 +183,7 @@ SYS_INFO_HOST='
   _sys_diag_cpu_record() { printf "8\tTest CPU\n"; }
   _sys_diag_runtime_record() { printf "90061\t1.00\t2.50\t3\n"; }
   _sys_diag_disk_record() { printf "/dev/test\t100000\t50000\t50000\t50\n"; }
-  _sys_diag_package_records() { printf "APT packages\t42\nSnap packages\t3\n"; }
+  _sys_diag_package_records() { printf "APT packages\t42\nBrew casks\tunknown\nSnap packages\t3\n"; }
   _sys_tool_available() { [[ "$1" == (git|jq|npm|pipx) ]]; }
   _sys_diag_tool_version() { [[ "$1" == git ]] && print -r -- "2.45.0"; }
   unset ZSH
@@ -246,6 +246,7 @@ EOF
     printf '\n'
     printf '  %-19s%s\n' \
       "APT packages:" "42" \
+      "Brew casks:" "unavailable" \
       "Snap packages:" "3" \
       "NPM global:" "2" \
       "pipx packages:" "unavailable"
@@ -300,7 +301,8 @@ EOF
     and .tools == {starship: null, git: "2.45.0", python: null, uv: null,
       node: null, rust: null, go: null, docker: null, gcloud: null,
       terraform: null, opentofu: null, kubectl: null, helm: null}
-    and .packages == {apt: 42, snap: 3, npm_global: 2, pipx: null}
+    and .packages == {apt: 42, brew_casks: null, snap: 3, npm_global: 2,
+      pipx: null}
   ' "$HOME/wsl.json"
   jq -e '.wsl == null and .os.environment == "native"' "$HOME/native.json"
   [ ! -e "$HOME/interop" ]
@@ -756,7 +758,7 @@ EOF
   run run_zsh '
     local measured_ms
     local -i measure_rc
-    measured_ms=$(_sys_diag_measure_startup_once)
+    measured_ms=$(_sys_diag_measure_startup_once "$(whence -p zsh)")
     measure_rc=$?
     (( measure_rc == 0 )) || {
       print -r -- "measurement returned status $measure_rc"
@@ -822,10 +824,37 @@ phase2-profile-work() {
 phase2-profile-work
 EOF
 
-  run run_zsh '_sys_diag_profile_startup'
+  run run_zsh '_sys_diag_profile_startup "$(whence -p zsh)"'
 
   [ "$status" -eq 0 ]
   [[ "$output" == *"phase2-profile-work"* ]]
+}
+
+@test "sys diagnostics: a daemon that the startup file leaves running does not hold the profile" {
+  # The daemon ends when the test releases it, or after about ten seconds.
+  cat > "$HOME/.zshrc" <<'EOF'
+startup-profile-work() { :; }
+startup-profile-work
+(
+  integer tries=0
+  until [[ -e "$HOME/release" ]] || (( ++tries > 100 )); do sleep 0.1; done
+  print -r -- late output
+  : > "$HOME/daemon.done"
+) &
+EOF
+  run run_zsh '
+    local profile=""
+    local -i profile_rc=0 tries=0
+    profile=$(_sys_diag_profile_startup "$(whence -p zsh)") || profile_rc=$?
+    [[ ! -e "$HOME/daemon.done" ]] || exit 80
+    : > "$HOME/release"
+    until [[ -e "$HOME/daemon.done" ]] || (( ++tries > 50 )); do sleep 0.1; done
+    print -r -- "$profile"
+    exit $profile_rc
+  '
+  [ "$status" -eq 0 ]
+  [[ "$output" == *startup-profile-work* ]]
+  [[ "$output" != *"late output"* ]]
 }
 
 @test "sys diagnostics: startup returns failure when every sample times out" {
@@ -843,11 +872,11 @@ EOF
   run run_zsh '
     TMPDIR="$HOME/timeouts"
     mkdir -p "$TMPDIR"
-    command() {
-      if [[ "$1" == "-v" && ( "$2" == "timeout" || "$2" == "gtimeout" ) ]]; then
+    whence() {
+      if [[ "$1" == -p && "${@[-1]}" == (timeout|gtimeout) ]]; then
         return 1
       fi
-      builtin command "$@"
+      builtin whence "$@"
     }
 
     _sys_run_with_timeout 1 zsh -f -c "emulate -R zsh; sleep 5"
@@ -864,11 +893,11 @@ EOF
   run run_zsh '
     TMPDIR="$HOME/timeouts"
     mkdir -p "$TMPDIR"
-    command() {
-      if [[ "$1" == "-v" && ( "$2" == "timeout" || "$2" == "gtimeout" ) ]]; then
+    whence() {
+      if [[ "$1" == -p && "${@[-1]}" == (timeout|gtimeout) ]]; then
         return 1
       fi
-      builtin command "$@"
+      builtin whence "$@"
     }
 
     zmodload zsh/zselect || return 97
@@ -971,6 +1000,18 @@ EOF
   [ "$status" -eq 1 ]
   [ ! -s "$HOME/dashboard.stdout" ]
   grep -q "exceeds the configured read limit" "$HOME/dashboard.stderr"
+
+  # An empty value selects the default; any other value outside the range fails.
+  local limit
+  run run_zsh 'SYS_TELEMETRY_MAX_READ_BYTES="" sys-telemetry --dashboard'
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Total Runs:"*1* ]]
+  for limit in 0 134217729 5m; do
+    export LIMIT="$limit"
+    run run_zsh 'SYS_TELEMETRY_MAX_READ_BYTES="$LIMIT" sys-telemetry --dashboard'
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"SYS_TELEMETRY_MAX_READ_BYTES must be between 1 and 134217728."* ]]
+  done
 }
 
 @test "sys diagnostics: telemetry browser never passes raw JSON to fzf" {
@@ -1051,4 +1092,30 @@ MOCK
 
   [ "$status" -eq 0 ]
   [[ "$output" == *"3 Oh My Zsh plugins detected"* ]]
+}
+
+@test "sys diagnostics: a comma-radix locale keeps a dot in byte sizes" {
+  use_zsh_locale de_DE
+  run run_zsh "$TEST_ZSH_LOCALE"'
+    _sys_diag_format_bytes 1610612736
+    print
+    _sys_diag_format_bytes 512
+  '
+  [ "$status" -eq 0 ]
+  [ "$output" = $'1.5 GiB\n512 B' ]
+}
+
+@test "sys diagnostics: a Turkish locale names the environment with ASCII capitals" {
+  use_zsh_locale tr_TR
+  write_sys_info_tool_mocks
+  run run_zsh "$TEST_ZSH_LOCALE$SYS_INFO_HOST"'
+    functions[_fixture_refresh]="${functions[_sys_capabilities_refresh]}"
+    _sys_capabilities_refresh() {
+      _fixture_refresh
+      _SYS_CAPABILITIES[environment]=native
+    }
+    NO_COLOR=1 sys-info >"$HOME/out" 2>"$HOME/err"
+  '
+  [ "$status" -eq 0 ]
+  grep -Eq '^  Environment: +NATIVE$' "$HOME/err"
 }

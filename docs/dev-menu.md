@@ -63,7 +63,9 @@ A known route receives one timing label from its dispatcher arm, including
 when its parser prints help or returns status `2`. A direct command has no
 dispatcher timer. Menu preparation ends before calling a public function,
 so an override sees the caller's shell options on every route, including
-interactive and batch selections.
+interactive and batch selections. `dev-update-all` and `dev-run-all-checks`
+run each step with the caller's options too, but an option that an override
+changes there lasts only until its step ends.
 A dispatcher calls the selected function without first checking its tools.
 The function parses its arguments, then checks the files, project state and
 tools it needs at the point of use. Menu annotations are advisory. A missing
@@ -112,20 +114,25 @@ selecting a section closes the single-select menu with status `0`. A batch
 ignores marked section rows.
 
 The top-level menu, `--multi` and interactive confirmation run fzf in the
-terminal foreground. `_dev_fzf_capture` calls the core `_zdx_picker_capture`
-or its generated standalone copy, `_dev_picker_capture`. Both use
-`--write-limit` and capture at most 64 KiB of selection output in a private
-file below a validated temporary root. A file-size limit applies while fzf
-writes. The reader checks identity and size again, preserves fzf's status
-and discards selection data on failure. Cleanup checks the exact identity
-before removing the result file.
+terminal foreground. An fzf that any user can write counts as missing, and so
+does a Windows fzf on WSL: the menu says so and a confirmation asks for a line.
+`_dev_fzf_capture` calls the core
+`_zdx_picker_capture` or its generated standalone copy, `_dev_picker_capture`.
+Both use `--write-limit` and capture at most 64 KiB of selection output in a
+private file below a validated temporary root. A file-size limit applies while
+fzf writes. The reader checks identity and size again, preserves fzf's status
+and discards selection data on failure. Cleanup checks the exact identity before
+removing the result file.
 
 Menu helpers reject pipe, LF, CR and NUL characters in the three record
 fields. The single-select menu refuses a selection outside the invocation's
 row snapshot. A batch warns and skips a row outside that snapshot.
 
 The menu checks each executable or path at most once per rendering. The
-cache expires with the snapshot. Rendering never parses TOML, starts Python
+cache expires with the snapshot. Apart from the fzf picker, a tool counts as
+installed only when its program is on `PATH`: a shell function or alias of the
+same name does not count, in the menu, in backend selection or in ownership
+steps. Rendering never parses TOML, starts Python
 or runs a project tool. A command with no warning can still fail its own
 checks after selection.
 
@@ -161,8 +168,13 @@ loads. `dev-menu <command> [arguments...]` works in either configuration.
 Both are read-only by default. `--report` additionally writes a private,
 atomically published Markdown report. Project metadata parsing refuses
 `pyproject.toml` above 2 MiB or a combined direct-dependency inventory above
-1,000 entries. An interrupted metadata, environment or network probe
-returns `130` or `143` before a partial report can be published.
+1,000 entries. An interrupted metadata, environment, lock, hook or network
+probe returns `130` or `143` before a partial report can be published, and a
+report stopped while it is saved keeps that status. Neither command reads the
+caller's standard input. Health puts a deadline on every
+environment, lock, hook, tool version and network probe. A lock check still
+running after 60 seconds counts as an issue, as does a hook query still running
+after 5 seconds: the hooks are then reported as not checked.
 
 Any `pyproject.toml`, `.venv`, `uv.lock`, `.python-version` or discovered
 Python source activates all Python health checks. With none of these markers,
@@ -196,7 +208,7 @@ change the Python verdict. A requested report that fails to save returns
 | `dev-run-all-checks` | May rewrite through configured hooks |
 | `dev-run-hooks` | Yes — hooks can install environments and rewrite files. The installed project runner cannot sync implicitly. Caller arguments replace the default `--all-files` in `pre-commit run --all-files` |
 | `dev-check-types` | No — runs `ty check` and/or `pyright` through private runners that take no arguments |
-| `dev-run-ruff` | No — fixing/output flags are refused and `RUFF_OUTPUT_FILE` is removed from its environment |
+| `dev-run-ruff` | No — fixing, suppression and output flags are refused, project `fix` and `fix-only` settings are overridden and `RUFF_OUTPUT_FILE` is removed from its environment |
 | `dev-run-ruff-format` | Yes, by design |
 | `dev-run-shellcheck` | No |
 | `dev-run-markdownlint` | Only with the explicit `--fix` flag |
@@ -245,7 +257,9 @@ ZDX reports that outcome and returns `0`.
 A gate returning `130` or `143` stops later gates, marks them as not run and
 passes the interruption status back to the caller. `dev-check-types` also
 preserves that status. ShellCheck and Bandit stop their file batches
-immediately on either status.
+immediately on either status. An interrupted project file search ends its
+gate the same way before a backend starts. `dev-run-all-checks` starts no gate
+when its own search is interrupted.
 
 An input-free Ruff, ShellCheck, Markdownlint, TFLint, test, or Bandit gate
 returns zero with a skipped outcome. Aggregates and menu batches count those
@@ -291,9 +305,13 @@ value or followed by another option returns `2` before any probe. An empty
 
 Read-only gate parsers reject backend flags known to enable source or state
 rewrites, such as Ruff `--fix` and TFLint `--fix`, including the forbidden
-letter inside a clustered short option such as Ruff `-eo`. Ruff receives only
-the caller's paths when supplied and defaults to the current directory
-otherwise. `dev-check-types`
+letter inside a clustered short option such as Ruff `-eo`. Ruff reads every
+word after `--` as a file name, so the screen ends there. Both Ruff commands
+pass the caller's inputs on as given, including a stub, a notebook, a pruned
+path or `-` for standard input. Without inputs they use the current directory
+and skip a project that has no `.py` files. An option's value, as in
+`--output-format concise`, and a `--` with nothing after it are not inputs;
+`--stdin-filename` is, because Ruff then reads standard input. `dev-check-types`
 accepts no arguments, so no caller option can reach its type checkers.
 
 Quality gates, tests, and configured hooks are explicit local trust
@@ -340,7 +358,8 @@ with status `1` even when conventional test files exist.
    and returns `1`.
 
 `dev-run-coverage` accepts `--html` and `--fail-under N` or `--fail-under=N`.
-The threshold must be an integer from `0` through `100`. After checking for
+The threshold must be an integer from `0` through `100` and overrides the
+project's configured `fail_under`, including with `0`. After checking for
 standalone help, it forwards other arguments to pytest unchanged. With
 the standalone `coverage` backend, an interrupted `coverage run` (status
 `130` or `143`) returns immediately without starting `coverage report` or
@@ -359,7 +378,14 @@ project's `.venv` and refuses global binaries, unsynchronized dependencies,
 overlays and ephemeral runners. `dev-run-bandit` checks source code and
 accepts `--high-only` to select high severity and high confidence. A declared
 Bandit must be available in the project environment. An undeclared Bandit
-may use a global binary or opt-in `uvx`.
+may use a global binary or opt-in `uvx`. Both commands write the tool's own
+report to stdout and every ZDX message to stderr, except under
+`dev-run-all-checks`, which captures the report like other tool output.
+
+Only status `1` can mean findings. For Bandit it always does. pip-audit also
+returns `1` when it cannot finish, for example without network access, so ZDX
+reports both possibilities and suggests `--fix` only if the report lists
+vulnerable packages. Any other failing status is reported as a failed run.
 
 `dev-run-audit --fix` records the identity of the project directory, `.venv`,
 `.venv/bin`, the `.venv/bin/python` entry and the interpreter file that entry
@@ -383,8 +409,8 @@ runs. Non-interactive use requires `--fix --yes`. `--yes` (alias `-y`) without
 | `dev-update-precommit` | remote-code | After authorization, syncs packages, validates frozen revisions, installs hook environments, publishes the configuration, reinstalls Git hooks and runs applicable file-stage hooks. |
 | `dev-update-actions` | mutating | Reviews eligible workflow and composite action references, requests authorization, backs up each changed file, publishes commit pins and validates the result. See [GitHub Actions updates](#github-actions-updates). |
 | `dev-update-python` | mutating | Upgrades the user-wide uv-managed CPython installation for the minor selected by the project. It leaves the project environment in place. |
-| `dev-update-terraform` | read-only | Identifies tfenv or a host package manager and reports the update procedure. It never runs `tfenv install latest`. |
-| `dev-update-tflint` | read-only | Verifies Homebrew ownership or prints the manual verification procedure. |
+| `dev-update-terraform` | read-only | Identifies tfenv or a host package manager and reports the update procedure. It never runs `tfenv install latest`. An interrupted ownership query returns `130` or `143`. |
+| `dev-update-tflint` | read-only | Verifies Homebrew ownership or prints the manual verification procedure. An interrupted ownership query returns `130` or `143`. |
 
 `dev-update-deps` accepts `--dry-run`, `--yes`, `--verbose` and at most one
 distinct filter from `--major-only`, `--minor-only` and `--patch-only`.
@@ -396,14 +422,20 @@ toolchain step in `dev-update-all`.
 Specifier planning binds each change to an actual dependency string in
 `project.dependencies`, `project.optional-dependencies`, or
 `dependency-groups`. It matches normalized package names and handles several
-requirements on one line, literal quotes, extras, and repeated declarations.
-Comments, descriptions, unrelated tool settings, whitespace, and newline style
-are preserved. Compound constraints and environment markers remain unchanged.
+requirements on one line, literal quotes, extras, parentheses around one
+bound, and repeated declarations. Comments, descriptions, unrelated tool
+settings, whitespace, and newline style are preserved. Compound constraints and
+environment markers remain unchanged.
 An unorderable version is skipped and an existing newer minimum is never
 downgraded. The parsed candidate must match only the intended dependency
 changes before publication.
 At most 64 matching strings per package may be examined to bind source spans.
-An excess is a planning failure before any live project-file change.
+A package whose requirements cannot be planned, because of that excess or
+because its operator or version cannot be rewritten in place (for example
+through a TOML escape), stops the plan before any live project-file change:
+`dev-update-deps` applies no package and `dev-update-precommit` runs no further
+step. Only a failed PyPI query leaves the other packages eligible. Each changed
+declaration counts as one specifier.
 
 Terraform and TFLint inspections check the resolved active executable. APT
 or Homebrew cannot claim a different binary earlier in `PATH`. A tfenv claim
@@ -435,7 +467,7 @@ descriptor. Without either directory the command reports `skipped` and returns
 
 **Parsing.** A line-based parser tracks workflow jobs and steps and composite
 `runs.steps` containers. It recognizes their `uses:` keys, including `- uses:`,
-single or double quoted values and trailing comments. Simple block-container
+single or double quoted keys and values, and trailing comments. Simple block-container
 anchor declarations retain their context without expanding aliases. Nested
 input/environment values remain data, and block scalars such as `run: |` are
 skipped. Scalar list items and unsupported mapping values keep their indented
@@ -462,14 +494,17 @@ reaches a URL, a `git` argument, or a `gh api` path. An invalid reference is
 listed in the plan, never queried or rewritten, and does not change the exit
 status.
 
-**Current version.** A pinned reference has 40 hexadecimal digits. ZDX reads its version
-from a trailing comment such as `# v4.2.2`, `# 4.2.2`, or
-`# tag=v4.2.2`, and that tag's commit (or its tag object, for an annotated
-tag) must equal the pinned SHA. A pinned SHA without a version comment is
-identified by the highest stable tag that points to it. A mismatched SHA, a
-comment that names no tag, an unidentifiable SHA, an abbreviated SHA, and a
-prerelease ref such as `@v5.1.0-rc.1` are skipped with that reason rather than
-guessed or downgraded. For an unpinned reference, a
+**Current version.** A pinned reference has 40 hexadecimal digits, in either
+letter case. ZDX reads its version from a trailing comment such as `# v4.2.2`,
+`# 4.2.2`, or `# tag=v4.2.2`, and that tag's commit (or its tag object, for an
+annotated tag) must equal the pinned SHA. Without such an exact version, the
+SHA is identified by the highest stable tag that points to it. A comment such
+as `# v4` or `# v4.2` names a tag that usually moves on after the pin, so the
+SHA need not equal its current target. It is a mismatch only when the version
+it identifies contradicts the comment, such as `v4.0.0` beside `# v5`. A
+mismatched SHA, a comment that names no tag, an unidentifiable SHA, an
+abbreviated SHA, and a prerelease ref such as `@v5.1.0-rc.1` are skipped with
+that reason rather than guessed or downgraded. For an unpinned reference, a
 version-shaped ref (`v4`, `v4.2`, `v4.2.2`, `4.2.2`) is the current version
 and its major, and anything else, such as `main`, is a branch with no current
 version.
@@ -508,7 +543,9 @@ names the held-back one. A version already in use, such as the release a
 moving `@v4` tag points to, needs no check. Without `gh`, or when it is not
 authenticated, the command says once that release ages were not checked and
 proceeds. If authenticated `gh` cannot read a required age, ZDX leaves that reference
-unchanged and returns `1`.
+unchanged and returns `1`. Only a 404 answer means that a tag has no release.
+After a timeout, another error, or a malformed date the age stays unread,
+because a commit can be much older than its release.
 
 **Pinning.** Every updated reference becomes
 `owner/repo[/path]@<40-hex commit SHA> # <tag>`, where the tag is the release
@@ -566,7 +603,10 @@ while applying changes for other actions. The command returns `1` with
 `completed with partial failures: F of T action references failed.` and the
 retry command. After a batch in which a query timed out, later repositories
 are not queried and are reported as `not queried after a github.com timeout`,
-so an unreachable network costs one deadline rather than one per action.
+so an unreachable network costs one deadline rather than one per action. An
+interrupted tag query, age lookup, or validator stops the command, restores
+published files, and preserves `130` or `143` even if the shell received no
+signal.
 
 ### Destructive maintenance
 
@@ -600,7 +640,7 @@ the evidence each child collected.
 
 | Step | Result |
 | --- | --- |
-| Host toolchain | The System owner's uv result, such as `current: 0.12.22` |
+| Host toolchain | The System owner's uv result, such as `current: 0.12.22`, or `skipped` for a uv from another installer |
 | Dependency specifiers | `updated` lists the changed specifiers. A preview reports `planned` with the count. `current` means all versions were compared or explicitly states how many packages were skipped. A query failure yields `failed`. |
 | Lockfile refresh | A `Package · Previous · Locked` table shows changed versions. `current` requires a comparison. If either reading failed, `done: locked versions not compared` confirms only that uv completed both commands. |
 | Pre-commit hooks | The `Hook repository · Revision · Result · Detail` table distinguishes `current` and `updated` revisions from skipped revisions kept after rejecting a proposal. |
@@ -682,8 +722,8 @@ lists result, elapsed time and details for every step, including blocked,
 skipped and unstarted work. Failed steps include a cause and a direct retry
 command. The host toolchain uses `sys-menu update-uv-system` and other steps
 use `dev-menu`. A retry preserves preview mode or asks for authorization
-again. A failure or blocked step returns `1`. With other completed or
-inapplicable steps, the timer reports a partial failure.
+again. A failure or blocked step returns `1`. If another planned step did not
+fail, the timer reports a partial failure. Inapplicable steps do not count.
 
 The dependency updater reports `_DEV_UPDATE_DEPS_OUTCOME` as `unchanged`,
 `restored`, `inconsistent`, `locked` or `applied`. A failed lock or
@@ -759,9 +799,14 @@ The following rules govern the project files ZDX publishes.
    The guard permits changes only
    to revision lines, requires changed targets to be immutable Git object IDs,
    and retains an existing immutable revision when the proposed tag is older,
-   incomparable, or moved to another object. An initial mutable non-version
+   incomparable, or moved to another object. Autoupdate proposes the ID of an
+   annotated tag itself. When only that ID differs, ZDX reads the proposed tag
+   from the hook repository, within `DEV_PYPI_TIMEOUT` and 4 KiB of output, and
+   reports a revision pinned to its commit as `current`.
+   An initial mutable non-version
    reference can be frozen only when its exact original label appears in the
-   frozen provenance comment. Before atomic publication, the command validates
+   frozen provenance comment. A version comment beside a branch or tag is no
+   evidence of its version. Before atomic publication, the command validates
    the candidate and installs every planned hook environment (including hooks
    assigned only to `commit-msg` or `pre-push`). After publication and Git
    hook installation, it runs every applicable file-stage hook against all
@@ -784,9 +829,10 @@ or rolled back.
 remain external-tool effects. Their owners may have changed them before
 returning a failure.
 
-Both update workspaces and PyPI caches validate the canonical ancestor
-chain, including on revalidation. Ancestors must belong to the current user
-or root. Any group- or world-writable ancestor must be root-owned and sticky.
+Picker captures, update workspaces and PyPI caches validate the canonical
+ancestor chain, including on revalidation. Ancestors must belong to the
+current user or root. An ancestor that [other users can
+write](development.md#write-access) must be root-owned and sticky.
 Parallel workers use their actual process IDs to distinguish cleanup paths,
 check for an absent quarantine destination and verify the inode after moving
 it. A competing process under the same user ID can still race the final
@@ -811,7 +857,7 @@ A sticky bit alone cannot make a user-owned shared directory safe.
 
 `dev-update-python` reads `.venv/pyvenv.cfg` through one descriptor per
 observation. It requires a regular, owner-controlled file with one hard link,
-at most 64 KiB and no group or other write permission. The environment must
+of at most 64 KiB, that no other user can write. The environment must
 explicitly record `implementation = CPython`. A file created by
 `python -m venv` can lack this field. The command explains the missing
 metadata and suggests an environment created with uv or virtualenv.
@@ -896,8 +942,12 @@ the [engineering contract](development.md) through the following steps.
    `node_modules`, `vendor`, `vendored`, installed-package trees
    (`site-packages`, `dist-packages`, `.tox`, `.nox`) of any virtual
    environment. Artifact categories also prune nested repository roots
-   discovered from `.git` file or directory markers. The OS junk scan visits
-   those worktrees at any depth, including in `dev-clean-all` and the cleanup
+   discovered from `.git` file or directory markers, and the plan leaves out
+   what lies inside a bare repository with any other name, which has no marker.
+   When the root itself belongs to a repository's own data, as `.git` and a bare
+   repository do, ZDX warns and plans only OS junk, because a branch or tag
+   there can have the name of an artifact, such as `build`.
+   The OS junk scan visits both at any depth, including in `dev-clean-all` and the cleanup
    step of `dev-update-all`. A directory target that contains such a nested
    repository is skipped with a warning, except `.terraform/` and the dbt
    category's root `dbt_packages/`, whose module and package caches
@@ -924,9 +974,10 @@ the [engineering contract](development.md) through the following steps.
    once it exists, by its device and inode and those of its parent
    directories up to the root, so another spelling of the same directory,
    such as a symlinked path, is covered too. A file candidate named
-   `*.duckdb*` or `duckdb_temp*` is skipped with a warning. An existing state
-   directory that cannot be inspected stops the command with status `1`
-   before a plan is shown.
+   `*.duckdb*` or `duckdb_temp*` is skipped with a warning. A state directory
+   that cannot be inspected stops the command with status `1` before a plan is
+   shown. So does one that cannot be looked up because a directory on its path,
+   or on the path of a link to it, denies access.
 3. **Freeze each target.** Every candidate becomes a literal path relative to
    the original working-directory anchor plus its device, inode, and type.
    The device and inode of every directory between that anchor and a nested
@@ -950,12 +1001,16 @@ the [engineering contract](development.md) through the following steps.
 8. **Revalidate and report per target.** Before each relative `rm`, ZDX
    rechecks the target, each intervening directory and the frozen root.
    It checks the root again after removal. Moving, replacing or symlinking
-   a parent blocks targets below it. A failed root check after a removal
+   a parent, or making it unsearchable, blocks targets below it. A missing
+   target counts as already absent only below unchanged parents or after this
+   plan removed one of them. A failed root check after a removal
    still reports the observed effect.
    The directory scan and target identity check repeat before removal.
    Newly discovered DuckDB data blocks deletion. A new repository also
-   blocks it except in the two generated clone caches described above.
-   ZDX rechecks protected filenames and current state paths. A blocked
+   blocks it except in the two generated clone caches described above. A
+   repository that appears in a directory above a target blocks that target,
+   except OS junk. dbt and Cargo output is blocked once its project marker is
+   gone. ZDX rechecks protected filenames and current state paths. A blocked
    target includes the reason. AppleDouble files must retain their signature
    on the reviewed device and inode.
    An interrupted contents scan or `rm` returning `130` or `143` stops
@@ -1116,13 +1171,24 @@ and execute code from a package index. ZDX uses these fallbacks only when
 | `_dev_node_tool_runner` | For Markdownlint, try `./node_modules/.bin/<tool>`, the installed binary and then `npx`. |
 | `_dev_project_python_tool_runner` | Require a module importable through `.venv/bin/python -I -m`. |
 
+The runners skip shell aliases and functions, and run the absolute path they
+checked. On WSL they skip a Windows launcher in `node_modules/.bin` as well as
+on `PATH`. `dev-update-deps`, `dev-update-lock`, `dev-update-precommit` and
+`dev-update-python` resolve `uv` the same way once, before they ask for
+approval, and `dev-run-tflint` does so for `tflint`. The same lookup serves
+`uv` and `git` in `dev-check-health`, `shellcheck` in `dev-run-shellcheck`, and
+`gh`, `actionlint` and `zizmor` in `dev-update-actions`. The protected-data
+check of a cleanup (`find`) and the state and project checksums (`cksum`) also
+run the absolute path that `PATH` gives. A function without an installed program
+counts as a missing tool.
+
 Declared Python gates never use `uv run` because even `--frozen --no-sync`
 can discover a global executable when a project dependency is missing.
 The interpreter must report the exact non-symlink `.venv` as `sys.prefix`
 and a different `sys.base_prefix`. The module and its `__main__.py` must
 resolve in that environment. A script in `.venv/bin` must name the exact
-project interpreter in its shebang. A missing declared tool gets the
-`uv sync --all-groups` remedy.
+project interpreter in its shebang. On WSL, one that is a Windows program is
+not used. A missing declared tool gets the `uv sync --all-groups` remedy.
 
 Installed-package inventories such as pip-audit require the project module.
 They ignore the ephemeral runner setting. Both qualification and execution
@@ -1153,7 +1219,8 @@ The macOS placeholder check compares file identity, so an alias of
 lookup, project prefix check and `xcode-select` query has a five-second
 deadline. The same bound applies to project module and wrapper qualification
 and health version probes. A timed-out candidate cannot supply output to
-the next attempt. An interrupted probe stops tool selection.
+the next attempt. An interrupted probe stops tool selection with `130` or
+`143`, including the placeholder check and the preview checksums.
 Menu availability uses the same name order without starting Python.
 
 Pre-commit dry runs apply the stricter passive trust, offline-finder and CLT
@@ -1190,7 +1257,8 @@ The [state helpers](../functions/dev/dev-state.zsh) enforce these rules.
 
 - Choose a dedicated directory strictly below the project or HOME. The
   filesystem root, project root and HOME itself are ineligible. ZDX rejects
-  `..` components and symlinks, including the final directory.
+  control characters, `..` components and symlinks, including the final
+  directory.
 - The directory must belong to the current user, use mode `700` and retain
   the same device and inode. Read-only access requires this mode. Before
   writing, ZDX can repair an owner-controlled directory to mode `700` and
@@ -1302,7 +1370,8 @@ curl the host ships (curl before 8.4.0 applies `--max-filesize` only to a
 declared length). `--max-filesize` still refuses a larger declared length
 before the download, and the reader still rejects a larger file. The calling
 shell's limits do not change, and a host that cannot apply the limit fails
-the query. PyPI still
+the query. A package whose prefetch failed
+is not queried again in the same run. PyPI still
 supplies network metadata rather than a cryptographic attestation of the
 package release. The cache controls do not change that trust boundary.
 
@@ -1343,7 +1412,7 @@ is available.
 
 | Area | Linux | WSL | macOS |
 | --- | --- | --- | --- |
-| Tool detection | A tool on `PATH` is available | A program that resolves to `/mnt/<drive>/`, such as npm's extension-less `markdownlint` or `npx` launcher on the appended Windows `PATH`, is a Windows launcher and counts as missing, with a hint to install a Linux build | `/usr/bin/git` and `/usr/bin/python3` count as missing, and are never run, while `xcode-select -p` reports no developer directory. Running these Command Line Tools placeholders can open an installation dialog |
+| Tool detection | A tool on `PATH` is available | A program that resolves to `/mnt/<drive>/` or ends in `.exe`, such as npm's extension-less `markdownlint` or `npx` launcher on the appended Windows `PATH`, is a Windows launcher and counts as missing, with a hint to install a Linux build | `/usr/bin/git` and `/usr/bin/python3` count as missing, and are never run, while `xcode-select -p` reports no developer directory. Running these Command Line Tools placeholders can open an installation dialog |
 | Metadata interpreter | The [resolution order](#metadata-interpreter) | Same as Linux | Skip the placeholder `python3` and limit uv to its own installations when it is present |
 | Private state and workspaces | Owner, mode, link-count, and identity checks | Refused on a Windows drive without DrvFs metadata. Work in a clone under the Linux home, or add `options = "metadata,umask=22,fmask=11"` under `[automount]` in `/etc/wsl.conf` and run `wsl.exe --shutdown` | Same ownership and mode checks as Linux. `TMPDIR` below `/var/folders` resolves through the root-owned `/var` alias |
 | PyPI probe advice | `ping -c1 -M do -s 1364`, `/etc/resolv.conf` | Check the `eth0` MTU on WSL2 or the Windows VPN adapter on WSL1 | `ping -D -s 1364 -c1`, `scutil --dns` |
@@ -1391,11 +1460,11 @@ normalized metadata representation or live upstream acceptance.
 | --- | --- |
 | `dev.bats` | Shell and Markdown gates including the opt-in `npx` runner, the multi-gate result table, and the no-applicable-gate no-op |
 | `dev_alignment.bats` | Parser-before-probe ordering, project-bound runners, batch metadata, fzf errors, empty and bounded configuration, project-probe exclusions, loader safety, completion grammar, health project markers and declared dbt gates, and OpenTofu detection with the TFLint `.tofu` and `.tofu.json` warning |
-| `dev_checks_selection.bats` | TFLint initialization bound to the configuration TFLint reads (option spellings, the variable, default files in order, the review shown before the prompt, the file passed to initialization, refusal of an unreadable or oversized file and of any change before initialization), Terraform JSON inputs for the direct and aggregate gate, pytest configuration resolved in pytest's order before conventional filenames, discovery without a metadata interpreter, and coverage reports withheld after an interruption |
+| `dev_checks_selection.bats` | TFLint initialization bound to the configuration TFLint reads (option spellings, the variable, default files in order, the review shown before the prompt, the file passed to initialization, refusal of an unreadable or oversized file and of any change before initialization), Terraform JSON inputs for the direct and aggregate gate, pytest configuration resolved in pytest's order before conventional filenames, discovery without a metadata interpreter, coverage reports withheld after an interruption, and an explicit coverage threshold of zero |
 | `dev_cleanup_junk.bats` | Windows and macOS inventories, four-byte AppleDouble checks, nested worktrees, protected directories, malformed or out-of-scope discovery records, unusual names, reviewed and empty plans, target limits, interruption during discovery, combined cleanup, completion and maintenance retries |
 | `dev_cleanup_safety.bats` | Root and target replacement, per-removal revalidation, generated and nested-repository exclusions, bounded depth, stale Terraform cleanup, dbt evidence, surviving DuckDB data, and dbt package clones |
 | `dev_cleanup_output.bats` | Numbered plans beyond 25 targets, literal paths, display quoting, dry runs, declined confirmation, partial results, absent targets and stopped roots |
-| `dev_cleanup_revalidation.bats` | Parent identity changes, protected state aliases, DuckDB data and interruption of removal with later targets left unstarted |
+| `dev_cleanup_revalidation.bats` | Parent identity changes, targets below a moved or unreadable parent, repositories and project markers that change during confirmation, protected state aliases, state directories that cannot be looked up, DuckDB data and interruption of removal with later targets left unstarted |
 | `dev_contract.bats` | The frozen 26-command fixture, five-way surface parity, dispatcher coverage, absence of retired names and aliases, cancellation, timing label, exact no-argument grammar, and invalid-argument statuses |
 | `dev_entry_routing.bats` | Invalid routes and canonical timers, shell option scope, non-exported load guards, unsafe compiled companions, incomplete loads, CR rejection and JSON stack detection |
 | `dev_gate_metadata.bats` | Configuration-only Pyright in direct and aggregate plans, pytest configuration inspection that refuses links and substituted bounded reads, and outdated rows that drop uv's headers while keeping a distribution named `package` |
@@ -1407,19 +1476,19 @@ normalized metadata representation or live upstream acceptance.
 | `dev_output.bats` | Captured gate replay and retry commands, locked-version evidence, the hook revision table, the System owner's host toolchain result, and verbose-only policy notes |
 | `dev_precommit_preview_trust.bats` | Refusal of unsafe preview interpreters and uv, valid interpreter links, offline uv discovery, changed inputs, Apple placeholders and aggregate preview checks |
 | `dev_precommit_trust.bats` | Direct and aggregate authorization, refusal without a terminal, dry runs, declines, input fingerprints, hidden URL credentials, execution scope, completion, menu and batch exclusions |
-| `dev_security_safety.bats` | Local-only audit inventory, audit remediation authorization, the project, environment and interpreter identities recorded before validation and compared after confirmation (a recreated or linked environment, a replaced interpreter, and a replaced project directory refused without running the replacement), requalification before the single remediation run, and bounded/pruned Bandit discovery |
+| `dev_security_safety.bats` | Local-only audit inventory, audit remediation authorization, the project, environment and interpreter identities recorded before validation and compared after confirmation (a recreated or linked environment, a replaced interpreter, and a replaced project directory refused without running the replacement), requalification before the single remediation run, failed runs told apart from findings, and bounded/pruned Bandit discovery |
 | `dev_state_prompt_results.bats` | Own reports excluded from Markdown gates, literal custom-directory pruning without state preparation or repair during discovery, report section spacing, current-shell confirmation for every consumer with its accept, decline, unavailable, and `--yes` policies, hook trust bound to unchanged inputs, a private diff without Git or a pager, and picker errors and interrupts propagated from confirmations before mutation |
 | `dev_update_safety.bats` | Aggregate scope, independent failures, hook authorization and execution, ownership delegation, unsafe temporary roots refused before Python or PyPI probes, revalidation before allocation, runtime upgrades and stderr-only diagnostics |
 | `dev_update_dispatch.bats` | Missing uv isolated from Terraform inspection and cleanup, child-specific dependency enforcement, and parser-before-probe maintenance routing |
-| `dev_update_interruptions.bats` | Interrupted metadata and PyPI probes, health reports, coverage selection, prefetch and parser failures, failed HTTP 200 transfers and cancellation before host maintenance or publication |
+| `dev_update_interruptions.bats` | Interrupted metadata and PyPI probes, project file searches, health reports, coverage selection, prefetch and parser failures, failed HTTP 200 transfers and cancellation before host maintenance or publication |
 | `dev_update_recovery.bats` | Validated partial hook updates, refused unsafe or interrupted candidates, failed environment installation, independent package and Git backends, scoped native HTTP stall limits, inapplicable dry-run steps, and direct retry guidance |
 | `dev_update_rollback.bats` | Refusal of concurrent edits, verification before rollback, recovery after pruning, preserved interruptions, exact backup destinations, bounded input reads, FIFO refusal, reported version evidence and caller match state |
-| `dev_update_actions.bats` | Workflow and composite discovery, tag resolution, pinning, cooldown, plans, authorization, backups, format preservation, validation, rollback, isolated HTTPS queries, timeout handling, menu and aggregate routing |
+| `dev_update_actions.bats` | Workflow and composite discovery, tag resolution, pinning, cooldown, plans, authorization, backups, format preservation, validation, rollback, isolated HTTPS queries, timeout and interruption handling, menu and aggregate routing |
 | `dev_action_context.bats` | Real `uses:` keys versus input data with LF and CRLF, unchanged files after dry runs, declines and query errors, and no query for data-only files |
 | `dev_update_specifiers.bats` | Parsed dependency-span rewriting, normalized names and repeated declarations, preserved unrelated TOML and formatting, no downgrades, bounded span matching, dry-run behavior, and failed query output |
-| `dev_update_transaction_boundaries.bats` | Input bounds, publication failures, interrupted renames and locks, backup recovery, protected diff output, isolated tag queries, temporary root revalidation, parallel cleanup and concurrent hook edits |
+| `dev_update_transaction_boundaries.bats` | Input bounds, publication failures, interrupted renames, locks and pre-commit stages, backup recovery, protected diff output, isolated tag queries, temporary root revalidation, parallel cleanup and concurrent hook edits |
 | `dev_platform.bats` | Metadata lookup, Python 3.15 and `tomllib`, isolated parsing, WSL launchers, DrvFs, Apple placeholders, PyPI advice, Homebrew prefixes, hard-link failure and platform-specific menu hints |
-| `dev_probe_bounds.bats` | Bounded pin reads, PATH fallback, Python 3.15 menu availability, discarded timeout output, Apple shim aliases, read-only state aliases and spinner frames |
+| `dev_probe_bounds.bats` | Bounded pin reads, health probes with a deadline that leave the caller's input unread, PATH fallback, Python 3.15 menu availability, discarded timeout output, Apple shim aliases, read-only state aliases and spinner frames |
 | `dev_python_update_plan.bats` | uv and virtualenv metadata, conflicting versions, release levels, post-confirmation identity checks, missing project files, standalone help and before-and-after CPython evidence |
 | `dev_remote_limits.bats` | The PyPI response limit held while the body is written for a response of undeclared length, the exact 20 MiB boundary, a caller's lower soft and hard file-size limit kept, and unchanged limits and traps in the calling shell |
 

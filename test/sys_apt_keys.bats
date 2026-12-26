@@ -1,8 +1,10 @@
 #!/usr/bin/env bats
 # shellcheck disable=SC2016,SC2030,SC2031
 
+# Usage: apt_inventory_refuses_renewal [<zsh-preamble>]
 apt_inventory_refuses_renewal() {
-  run run_apt_keys_zsh 'update-apt --yes'
+  run run_apt_keys_zsh "${1:-}
+    update-apt --yes"
   [ "$status" -eq 1 ] || { printf '%s\n' "$output" >&2; false; }
   [ ! -s "$APT_KEY_CURL_LOG" ]
   [ -z "$(install_calls)" ]
@@ -22,6 +24,16 @@ apt_inventory_refuses_renewal() {
     "$APT_KEY_ROOT/keyrings/other.gpg" "$APT_KEY_KEYRING" \
     > "$APT_KEY_ROOT/sources.list.d/other.sources"
   apt_inventory_refuses_renewal
+}
+
+@test "sys APT key scope: a caller's IFS cannot hide a foreign consumer" {
+  rm -- "$APT_KEY_SOURCE"
+  printf 'Types: deb\nURIs: https://cli.github.com/packages\nSuites: stable\nSigned-By: %s\n' \
+    "$APT_KEY_KEYRING" > "$APT_KEY_ROOT/sources.list.d/github.sources"
+  printf 'Types: deb deb-src\nURIs: https://apt.example.invalid\nSuites: stable\nSigned-By: %s\n' \
+    "$APT_KEY_KEYRING" > "$APT_KEY_ROOT/sources.list.d/other.sources"
+  apt_inventory_refuses_renewal "IFS=\$'\n'"
+  [[ "$output" == *"Its keyring is shared with another publisher's repository"* ]]
 }
 
 @test "sys APT key scope: an unreadable source prevents automatic renewal" {
@@ -484,6 +496,109 @@ assert_no_key_workspace() {
   assert_no_key_workspace
 }
 
+@test "sys APT keys: a source disabled with any word APT accepts is never renewed" {
+  local word
+  rm -- "$APT_KEY_SOURCE"
+  printf 'fixture old-expired\n' > "$APT_KEY_KEYRING"
+  export APT_KEY_ACCEPT_MARKER="old-expired"
+  for word in off Without disable perhaps; do
+    printf 'Enabled: %s\nTypes: deb\nURIs: https://cli.github.com/packages\nSuites: stable\nSigned-By: %s\n' \
+      "$word" "$APT_KEY_KEYRING" > "$APT_KEY_ROOT/sources.list.d/github.sources"
+    run run_apt_keys_zsh 'update-apt --yes'
+    [ "$status" -eq 0 ]
+    # APT reads an unknown word as enabled.
+    [[ "$word" != perhaps ]] || break
+    [ ! -s "$APT_KEY_CURL_LOG" ]
+    [ "$(cat "$APT_KEY_KEYRING")" = "fixture old-expired" ]
+  done
+  [ "$(cat "$APT_KEY_KEYRING")" = $'binary\nold-expired new-ghcli' ]
+}
+
+# Renews the expired keyring before the only refresh, which fetches the
+# repository and then fails with the given APT output lines.
+apt_failed_verification() {
+  : > "$APT_KEY_LOG"
+  printf 'fixture old-expired\n' > "$APT_KEY_KEYRING"
+  { printf 'Get:2 %s InRelease [3917 B]\n' "$APT_KEY_REPOSITORY"
+    printf '%s\n' "$@"; } > "$APT_KEY_FAILURE_FILE"
+  export APT_KEY_ACCEPT_MARKER=""
+  run run_apt_keys_zsh 'update-apt --yes'
+  [ "$status" -eq 1 ] || { printf '%s\n' "$output" >&2; false; }
+  [ "$(cat "$APT_KEY_LOG")" = $'simulate\nupdate' ]
+  [[ "$output" == *"APT index update failed."* ]]
+}
+
+@test "sys APT keys: a rejected Release file restores the previous keyring and is diagnosed" {
+  apt_failed_verification \
+    'E: Release file for https://cli.github.com/packages/dists/stable/InRelease is expired (invalid since 2d 3h 15min 12s). Updates for this repository will not be applied.'
+  [ "$(cat "$APT_KEY_KEYRING")" = "fixture old-expired" ]
+  [[ "$output" != *"Renewed the GitHub CLI signing key"* ]]
+  [[ "$output" == *"the previous keyring was restored."* ]]
+  [[ "$output" == *"https://cli.github.com/packages stable"*"release file expired"* ]]
+
+  apt_failed_verification \
+    'E: Release file for https://cli.github.com/packages/dists/stable/InRelease is not valid yet (invalid for another 3h 15min 12s). Updates for this repository will not be applied.'
+  [ "$(cat "$APT_KEY_KEYRING")" = "fixture old-expired" ]
+  [[ "$output" == *"https://cli.github.com/packages stable"*"release file not valid yet"* ]]
+
+  apt_failed_verification \
+    "N: Repository 'http://archive.ubuntu.com/ubuntu noble InRelease' changed its 'Version' value from '24.04' to '24.10'" \
+    "E: Repository 'https://cli.github.com/packages stable InRelease' changed its 'Origin' value from 'gh' to 'other'"
+  [ "$(cat "$APT_KEY_KEYRING")" = "fixture old-expired" ]
+  [[ "$output" == *"1 repository could not be refreshed"* ]]
+  [[ "$output" == *"https://cli.github.com/packages stable"*"release metadata changed"* ]]
+}
+
+@test "sys APT keys: a failure that names no repository restores the previous keyring" {
+  local problem
+  for problem in '' 'E: Sub-process returned an error code'; do
+    apt_failed_verification ${problem:+"$problem"} \
+      'E: Some index files failed to download. They have been ignored, or old ones used instead.'
+    [ "$(cat "$APT_KEY_KEYRING")" = "fixture old-expired" ]
+    [[ "$output" != *"Renewed the GitHub CLI signing key"* ]]
+    [[ "$output" == *"the previous keyring was restored."* ]]
+  done
+}
+
+@test "sys APT keys: a failure of another repository keeps the verified key" {
+  apt_failed_verification \
+    'Err:3 https://cli.github.com/packages-next stable InRelease' \
+    '  404  Not Found [IP: 192.0.2.1 443]' \
+    'E: Failed to fetch https://cli.github.com/packages-next/dists/stable/InRelease  404  Not Found [IP: 192.0.2.1 443]' \
+    'E: Some index files failed to download. They have been ignored, or old ones used instead.'
+  [ "$(cat "$APT_KEY_KEYRING")" = $'binary\nold-expired new-ghcli' ]
+  [[ "$output" == *"✔ Renewed the GitHub CLI signing key (7F38 BBB5 … 6231 3325)"* ]]
+
+  # APT keeps old indexes with a mere warning, so its Err: line decides too.
+  apt_failed_verification \
+    "Err:2 $APT_KEY_REPOSITORY InRelease" \
+    'Err:3 https://apt.example.invalid stable Release' \
+    '  404  Not Found [IP: 192.0.2.1 443]' \
+    "E: The repository 'https://apt.example.invalid stable Release' does not have a Release file."
+  [ "$(cat "$APT_KEY_KEYRING")" = "fixture old-expired" ]
+  [[ "$output" == *"the previous keyring was restored."* ]]
+}
+
+@test "sys APT keys: a failure of another suite at the same address keeps the verified key" {
+  local problem
+  for problem in \
+    "E: The repository 'https://cli.github.com/packages unstable Release' does not have a Release file." \
+    "E: The repository 'https://cli.github.com/packages/ unstable Release' does not have a Release file." \
+    'E: Failed to fetch https://cli.github.com/packages/dists/unstable/InRelease  404  Not Found [IP: 192.0.2.1 443]'; do
+    apt_failed_verification \
+      'Err:3 https://cli.github.com/packages unstable Release' \
+      '  404  Not Found [IP: 192.0.2.1 443]' "$problem"
+    [ "$(cat "$APT_KEY_KEYRING")" = $'binary\nold-expired new-ghcli' ]
+    [[ "$output" == *"✔ Renewed the GitHub CLI signing key (7F38 BBB5 … 6231 3325)"* ]]
+  done
+
+  # The address alone does not tell which of its suites failed.
+  apt_failed_verification \
+    'E: Failed to fetch https://cli.github.com/packages/InRelease  404  Not Found [IP: 192.0.2.1 443]'
+  [ "$(cat "$APT_KEY_KEYRING")" = "fixture old-expired" ]
+  [[ "$output" == *"the previous keyring was restored."* ]]
+}
+
 @test "sys APT keys: an unknown repository gets plain guidance and no download" {
   printf 'fixture unknown\n' > "$APT_KEY_ROOT/keyrings/example.gpg"
   printf 'deb [signed-by=%s] https://apt.example.org/debian stable main\n' \
@@ -580,11 +695,15 @@ EOF
   [[ "$output" == *"Automatic key renewal is off (SYS_APT_KEY_RENEWAL=0); it covers GitHub CLI,"* ]]
   [[ "$output" == *"APT index update failed."* ]]
 
-  export SYS_APT_KEY_RENEWAL=maybe
-  run run_apt_keys_zsh 'update-apt --yes'
-  [ "$status" -eq 2 ]
-  [[ "$output" == *"SYS_APT_KEY_RENEWAL must be exactly 0 or 1."* ]]
-  [ "$(cat "$APT_KEY_LOG")" = $'simulate\nupdate\nsimulate' ]
+  local value
+  for value in maybe ''; do
+    export SYS_APT_KEY_RENEWAL="$value"
+    run run_apt_keys_zsh 'update-apt --yes'
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"SYS_APT_KEY_RENEWAL must be exactly 0 or 1."* ]]
+    # APT did not run again, not even for the simulation.
+    [ "$(cat "$APT_KEY_LOG")" = $'simulate\nupdate' ]
+  done
 }
 
 @test "sys APT keys: a dry run names the keys it would renew without downloading or installing" {
@@ -710,6 +829,21 @@ https://ppa.launchpadcontent.net/git-core/ppa/ubuntu|-" ]
 
   [ "$status" -eq 0 ]
   [ "$output" = $'key\tsigning key not installed (Missing key 7F38BBB59D064DBCB3D84D725612B36462313325)' ]
+}
+
+@test "sys APT keys: a failure diagnosis keeps the caller's match arrays" {
+  printf '%s\n' 'Err:6 https://user:secret@private.example/apt focal InRelease' \
+    '  The following signatures were invalid: EXPKEYSIG 0123456789ABCDEF Example' \
+    > "$APT_KEY_FAILURE_FILE"
+  run run_apt_keys_zsh '
+    match=(old) mbegin=(11) mend=(12)
+    update-apt --yes
+    print -r -- "apt=$? match=$match mbegin=$mbegin mend=$mend"
+  '
+
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"not with ZDX: https://private.example/apt focal needs key 0123456789ABCDEF."* ]]
+  [[ "$output" == *"apt=1 match=old mbegin=11 mend=12" ]]
 }
 
 apt_inventory_interrupt_case() {

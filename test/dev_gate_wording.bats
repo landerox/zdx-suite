@@ -178,4 +178,8 @@ teardown() {
   [ "$status" -eq 0 ]
   [[ "$output" == *"Terraform"*"2 files (*.tf, *.tf.json)"* ]]
   [[ "$output" == *"OpenTofu"*"2 files (*.tofu, *.tofu.json)"* ]]
+  local integer_output="$output"
+  run run_zsh 'cd "$DEV_PROJECT" && setopt force_float && _dev_health_project_markers 0'
+  [ "$status" -eq 0 ]
+  [ "$output" = "$integer_output" ]
 }

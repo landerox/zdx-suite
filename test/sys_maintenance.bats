@@ -470,6 +470,16 @@ run_maintenance_zsh() {
             ;;
         esac
       }
+    else
+      # Root does not own the sandbox mocks of the native backends. Tests of
+      # that rule restore the real resolver from _maint_trusted_program.
+      functions[_maint_trusted_program]=\"\${functions[_sys_update_resolve_trusted_program]}\"
+      _sys_update_resolve_trusted_program() {
+        case \"\$1\" in
+          pacman|zypper|apk|snap|softwareupdate) REPLY=\"\$TEST_MOCK_BIN/\$1\" ;;
+          *) _maint_trusted_program \"\$@\" ;;
+        esac
+      }
     fi
     $command_text
   "
@@ -718,6 +728,7 @@ expected_dpkg_audit_call() {
   [[ "$output" == *"Privileged operation: sudo -n apt-get full-upgrade -y"* ]]
   [[ "$output" == *"Privileged operation: sudo -n apt-get autoremove -y"* ]]
   [[ "$output" != *"Full invocation:"* ]]
+  [[ "$output" != *"Operations: refresh indexes"* ]]
   [[ "$output" != *"XDG_CACHE_HOME=/nonexistent"* ]]
 }
 
@@ -728,10 +739,14 @@ expected_dpkg_audit_call() {
   run run_maintenance_zsh '
     _sys_apt_plan_blocker() { REPLY=""; }
     _sys_apt_dpkg_state_clean() { return 0; }
-    update-apt --yes --verbose
+    update-apt --yes --verbose || return $?
+    print -r -- "after=${ZDX_VERBOSE-unset}"
   ' apt
 
   [ "$status" -eq 0 ]
+  # The flag turns on the shared verbose mode for this run only.
+  [[ "$output" == *"Operations: refresh indexes, full-upgrade packages, then autoremove."* ]]
+  [[ "$output" == *"after=unset" ]]
   [ "$(grep -c -- 'Full invocation:' <<< "$output")" -eq 3 ]
   [[ "$output" == *"XDG_CACHE_HOME=/nonexistent"* ]]
   [[ "$output" == *"DPkg::Lock::Timeout=0"* ]]
@@ -1446,23 +1461,27 @@ EOF
 }
 
 @test "sys maintenance: malformed APT takeover configuration fails closed" {
-  run run_maintenance_zsh '
-    SYS_APT_AUTOMATIC_TAKEOVER=yes
-    _sys_package_manager_busy() {
-      print -r -- "unexpected-generic-busy:$1" >> "$MAINT_PROBE_LOG"
-      return 97
-    }
+  local entry value
+  for entry in _sys_apt_plan_blocker 'update-apt --yes'; do
+    for value in yes ''; do
+      export SYS_APT_AUTOMATIC_TAKEOVER="$value"
+      run run_maintenance_zsh '
+        _sys_package_manager_busy() {
+          print -r -- "unexpected-generic-busy:$1" >> "$MAINT_PROBE_LOG"
+          return 97
+        }
 
-    _sys_apt_plan_blocker
-  ' apt
+        '"$entry"'
+      ' apt
 
-  [ "$status" -eq 2 ]
-  [[ "$output" == *"must be exactly 0 or 1"* ]]
-  if grep -q '^unexpected-generic-busy:' "$MAINT_PROBE_LOG"; then
-    return 1
-  fi
-  [ ! -s "$MAINT_MUTATION_LOG" ]
-  assert_no_privilege_network_or_signal
+      [ "$status" -eq 2 ]
+      [[ "$output" == *"must be exactly 0 or 1"* ]]
+      # Neither a busy check nor the APT simulation ran.
+      [ ! -s "$MAINT_PROBE_LOG" ]
+      [ ! -s "$MAINT_MUTATION_LOG" ]
+      assert_no_privilege_network_or_signal
+    done
+  done
 }
 
 @test "sys maintenance: exact unattended fingerprint remains eligible for takeover" {
@@ -1488,6 +1507,24 @@ EOF
   if grep -q '^unexpected-generic-busy:' "$MAINT_PROBE_LOG"; then
     return 1
   fi
+  assert_no_privilege_network_or_signal
+}
+
+@test "sys maintenance: an ineligible automatic updater leaves no takeover fingerprint" {
+  export APT_AUTOMATIC_FINGERPRINT=$'unattended-upgrade\t4242\t0\t998877\tunattended-upgr\tapt-daily.service\t/usr/bin/unattended-upgrade'
+  export MOCK_APT_CONFIG_MODE=false
+
+  run run_maintenance_zsh '
+    _sys_apt_unattended_fingerprint() {
+      REPLY="$APT_AUTOMATIC_FINGERPRINT"
+    }
+    _sys_apt_plan_blocker || return $?
+    print -r -- "fingerprint=<$REPLY>"
+  ' apt
+
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"no signal is planned"* ]]
+  [[ "$output" == *"fingerprint=<>"* ]]
   assert_no_privilege_network_or_signal
 }
 
@@ -1937,15 +1974,112 @@ EOF
     "_sys_step_applies _sys_update_platform_packages" apt
 
   [ "$status" -eq 1 ]
+
+  # A shell function with the name of a backend is not a package manager. The
+  # host can have the real one.
+  rm -f "${TEST_MOCK_BIN:?}/zypper"
+  run run_maintenance_zsh '
+    path=("$TEST_MOCK_BIN")
+    zypper() { print -r -- "zypper-function $*" >> "$MAINT_MUTATION_LOG"; }
+    _sys_step_applies _sys_update_platform_packages && return 97
+    _sys_update_platform_packages 1
+  ' zypper
+
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"The detected package backend is no longer available: zypper"* ]]
+  [ ! -s "$MAINT_MUTATION_LOG" ]
   [ ! -s "$MAINT_PLATFORM_LOG" ]
   assert_no_privilege_network_or_signal
+}
+
+@test "sys maintenance: a package manager that root does not own is blocked" {
+  cp "$TEST_MOCK_BIN/pacman" "$TEST_MOCK_BIN/snap"
+  chmod -- 0777 "$TEST_MOCK_BIN/pacman"
+  local backend
+  for backend in pacman zypper apk softwareupdate snap; do
+    export MAINT_BACKEND="$backend"
+    run run_maintenance_zsh '
+      functions[_sys_update_resolve_trusted_program]="${functions[_maint_trusted_program]}"
+      _sys_snap_ready() { return 0; }
+      local -a step=(_sys_update_platform_packages 1)
+      [[ "$MAINT_BACKEND" == snap ]] && step=(update-snap --yes)
+      _sys_step_applies "${step[1]}" && print -r -- "applies"
+      _sys_step_exec "${step[@]}"
+      print -r -- "step:$?:${reply[1]}:${reply[2]}"
+    ' "$backend"
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"applies"* ]]
+    [[ "$output" == *"The active $backend executable is not a trusted root-owned program."* ]]
+    [[ "$output" == *"step:1:blocked:untrusted $backend executable"* ]]
+  done
+  [ ! -s "$MAINT_PLATFORM_LOG" ]
+  assert_no_privilege_network_or_signal
+}
+
+@test "sys maintenance: a Pacman listing that could not run never starts the update" {
+  printf '#!/bin/sh\nexit 1\n' > "$TEST_TEMP_DIR/mktemp"
+  chmod -- 755 "$TEST_TEMP_DIR/mktemp"
+  local failure
+  for failure in none reader watchdog; do
+    export LISTING_FAILURE="$failure"
+    : > "$MAINT_PLATFORM_LOG"
+    [ "$failure" != watchdog ] || cp "$TEST_TEMP_DIR/mktemp" "$TEST_MOCK_BIN/mktemp"
+    run run_maintenance_zsh '
+      case "$LISTING_FAILURE" in
+        reader)
+          zmodload() { [[ "$*" != *zsh/datetime* ]] && builtin zmodload "$@"; }
+          ;;
+        watchdog)
+          whence() { [[ "$*" != "-p -- "(timeout|gtimeout) ]] && builtin whence "$@"; }
+          ;;
+      esac
+      _sys_resolve_privilege_prefix() { reply=(); }
+      _sys_update_platform_packages 1
+    ' pacman
+
+    if [ "$failure" = none ]; then
+      # The record of a listing that worked, for comparison.
+      [ "$status" -eq 0 ]
+      [ "$(cat "$MAINT_PLATFORM_LOG")" = $'pacman -Qu\npacman -Syu --noconfirm' ]
+      continue
+    fi
+    [ "$status" -eq 1 ] || { printf '%s: %s\n' "$failure" "$output"; false; }
+    [[ "$output" == *"Pacman could not calculate an update plan."* ]]
+    ! grep -Fq -- -Syu "$MAINT_PLATFORM_LOG" || false
+  done
+  assert_no_privilege_network_or_signal
+}
+
+@test "sys maintenance: root runs the program that PATH selects through a link and .." {
+  local root="$TEST_TEMP_DIR/root" directory
+  mkdir -p "$root/tools/v1" "$root/tools/bin" "$root/opt/bin"
+  root=$(cd "$root" && pwd -P)
+  ln -s "$root/tools/v1" "$root/opt/live"
+  # The text opt/live/../bin reads as opt/bin, which holds another program.
+  for directory in "$root/tools/bin" "$root/opt/bin"; do
+    cp "$TEST_MOCK_BIN/pacman" "$directory/pacman"
+  done
+  export MAINT_ROOT="$root"
+  run run_maintenance_zsh '
+    zstat() {
+      [[ "$2" == (program|directory)_state ]] || { builtin zstat "$@"; return; }
+      set -A "$2" uid 0 mode 0
+    }
+    path=("$MAINT_ROOT/opt/live/../bin" $path)
+    _maint_trusted_program pacman || return 91
+    print -r -- "${REPLY#$MAINT_ROOT/}"
+  ' pacman
+
+  [ "$status" -eq 0 ]
+  [ "$output" = tools/bin/pacman ]
 }
 
 @test "sys maintenance: native package mutation receives closed stdin" {
   run run_maintenance_zsh '
     _sys_run_with_timeout() {
       [[ "$1" == 60 \
-        && "$2" == "pacman" \
+        && "$2" == "$TEST_MOCK_BIN/pacman" \
         && "$3" == "-Qu" \
         && $# -eq 3 ]] || return 97
       print -r -- "zdx-example 1.0 -> 1.1"
@@ -1959,7 +2093,7 @@ EOF
           >> "$MAINT_MUTATION_LOG"
         return 97
       fi
-      [[ "${(j: :)@}" == "pacman -Syu --noconfirm" ]] || return 97
+      [[ "${(j: :)@}" == "$TEST_MOCK_BIN/pacman -Syu --noconfirm" ]] || return 97
       print -r -- "stdin:closed:pacman" >> "$MAINT_MUTATION_LOG"
     }
 
@@ -1970,6 +2104,165 @@ EOF
   [ "$(cat "$MAINT_MUTATION_LOG")" = "stdin:closed:pacman" ]
   [[ "$output" == *"Native pacman package update completed"* ]]
   assert_no_privilege_network_or_signal
+}
+
+@test "sys maintenance: Snap runs under its own name when it links to the snapd binary" {
+  # One binary is the daemon or the client, depending on the name that runs it.
+  local root="$TEST_TEMP_DIR/root"
+  mkdir -p "$root/bin" "$root/lib/snapd"
+  cat <<'EOF' > "$root/lib/snapd/snapd"
+#!/usr/bin/env bash
+printf '%s %s\n' "${0##*/}" "$*" >> "$MAINT_PLATFORM_LOG"
+[[ "$*" != 'refresh --list' ]] \
+  || printf '%s\n' 'Name Version Rev Size Publisher Notes' 'fixture 2.0 12 1MB fixture -'
+EOF
+  chmod -- 755 "$root/lib/snapd/snapd"
+  ln -s ../lib/snapd/snapd "$root/bin/snap"
+  root=$(cd "$root" && pwd -P)
+  export MAINT_ROOT="$root" MAINT_FOREIGN="" MOCK_SUDO_ALLOW="__validate__,snap"
+  local review='
+    functions[_sys_update_resolve_trusted_program]="${functions[_maint_trusted_program]}"
+    _sys_snap_ready() { return 0; }
+    # Root owns everything but MAINT_FOREIGN.
+    zstat() {
+      [[ "$2" == (program|directory)_state ]] || { builtin zstat "$@"; return; }
+      set -A "$2" uid 0 mode 0
+      [[ "$3" != "$MAINT_FOREIGN" ]] || set -A "$2" uid 1000 mode 0
+    }
+    path=("$MAINT_ROOT/bin" $path)
+    update-snap --yes
+  '
+  run run_maintenance_zsh "$review"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$MAINT_PLATFORM_LOG")" = $'snap refresh --list\nsnap list --all\nsnap refresh' ]
+  [[ "$output" == *"Privileged operation: "*"$root/bin/snap refresh"* ]]
+
+  # Neither directory may belong to another user, and no third one may take
+  # part in the way to the file.
+  : > "$MAINT_PLATFORM_LOG"
+  local foreign
+  for foreign in "$root/bin" "$root/lib/snapd" detour; do
+    export MAINT_FOREIGN="$foreign"
+    if [[ "$foreign" == detour ]]; then
+      ln -s ../lib/snapd/snapd "$root/lib/current"
+      ln -sf ../lib/current "$root/bin/snap"
+    fi
+    run run_maintenance_zsh "$review"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"The active snap executable is not a trusted root-owned program."* ]]
+    [ ! -s "$MAINT_PLATFORM_LOG" ]
+  done
+}
+
+@test "sys maintenance: an interrupted native package preview stops the aggregate" {
+  printf '#!/usr/bin/env bash\nprintf "pipx %%s\\n" "$*" >> "$MAINT_MUTATION_LOG"\n' \
+    > "$TEST_MOCK_BIN/pipx"
+  chmod +x "$TEST_MOCK_BIN/pipx"
+
+  # DNF is interrupted in its version probe, its DNF4 preview and its DNF5
+  # configuration probe.
+  local row backend dnf_version code
+  for row in dnf 'dnf|4.21.1' 'dnf|dnf5 version 5.2.13.1' \
+    pacman zypper apk softwareupdate; do
+    IFS='|' read -r backend dnf_version <<< "$row"
+    for code in 130 143; do
+      cat <<EOF > "$TEST_MOCK_BIN/$backend"
+#!/usr/bin/env bash
+if [[ -n "$dnf_version" && "\$*" == --version ]]; then
+  printf '%s\n' '$dnf_version'
+  exit 0
+fi
+exit $code
+EOF
+      run run_maintenance_zsh '
+        _sys_dnf_resolve_trusted_program() {
+          case "$1" in
+            env) REPLY=/usr/bin/env ;;
+            dnf) REPLY="$TEST_MOCK_BIN/dnf" ;;
+            *) return 97 ;;
+          esac
+        }
+        _sys_step_applies() {
+          [[ "$1" == (_sys_update_platform_packages|update-pipx) ]]
+        }
+        _sys_update_preauthenticate() { REPLY=0; }
+        update-system --yes
+      ' "$backend"
+
+      [ "$status" -eq "$code" ] || { printf '%s\n' "$row" "$output"; false; }
+      [ ! -s "$MAINT_MUTATION_LOG" ]
+    done
+  done
+  assert_no_privilege_network_or_signal
+}
+
+@test "sys maintenance: a package list without end is a failed plan" {
+  local row backend list_status message
+  for row in "pacman|1|Pacman could not calculate an update plan." \
+    "zypper|0|Zypper could not calculate an update plan." \
+    "apk|0|APK could not calculate an update plan."; do
+    IFS='|' read -r backend list_status message <<< "$row"
+    export LIST_STATUS="$list_status"
+    run run_maintenance_zsh '
+      _sys_run_with_timeout() {
+        repeat 80; do print -rn -- "${(l:65536::x:)}"; done
+        return "$LIST_STATUS"
+      }
+      _sys_update_platform_packages 1
+    ' "$backend"
+
+    [ "$status" -eq 1 ] || { printf '%s\n' "$row" "${output:0:2000}"; false; }
+    [[ "$output" == *"$message"* ]]
+    [[ "$output" != *xxxx* && "$output" != *"no pending package records"* ]]
+  done
+  assert_no_privilege_network_or_signal
+}
+
+@test "sys maintenance: Zypper's statuses above 100 keep their meaning" {
+  cat <<'EOF' > "$TEST_MOCK_BIN/zypper"
+#!/usr/bin/env bash
+printf 'zypper %s\n' "$*" >> "$MAINT_PLATFORM_LOG"
+case "$*" in
+  '--non-interactive list-updates') exit "$MOCK_ZYPPER_LIST_STATUS" ;;
+  '--non-interactive update -y') exit "$MOCK_ZYPPER_UPDATE_STATUS" ;;
+esac
+EOF
+  export MOCK_SUDO_ALLOW=zypper
+
+  # list status | update status | step status | outcome and detail | message
+  local rows=(
+    "100|102|0|done:zypper upgrade completed, reboot required|A system reboot is required to finish applying package updates."
+    "106|103|0|done:zypper upgrade completed, patches remain|Zypper updated itself. Run this update again to install the remaining patches."
+    "0|105|130|interrupted:|"
+    "0|106|106|failed:|Zypper skipped a repository that it could not refresh, so this update is incomplete. Check it with: zypper refresh"
+    "0|107|107|failed:|Zypper installed the updates, but a package script failed. See /var/log/zypp/history."
+    "0|8|8|failed:|The zypper package update failed."
+    "105|0|130|interrupted:|"
+  )
+  local row list_status update_status step_status result message
+  for row in "${rows[@]}"; do
+    IFS='|' read -r list_status update_status step_status result message <<< "$row"
+    export MOCK_ZYPPER_LIST_STATUS="$list_status"
+    export MOCK_ZYPPER_UPDATE_STATUS="$update_status"
+    : > "$MAINT_PLATFORM_LOG"
+    run run_maintenance_zsh '
+      _sys_step_exec _sys_update_platform_packages 1
+      print -r -- "step:$?:${reply[1]}:${reply[2]}"
+    ' zypper
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"step:$step_status:$result"* ]] \
+      || { printf '%s\n' "$row" "$output"; false; }
+    [[ "$output" == *"$message"* ]]
+    if (( list_status == 105 )); then
+      [ "$(cat "$MAINT_PLATFORM_LOG")" = "zypper --non-interactive list-updates" ]
+    fi
+    if (( list_status == 106 )); then
+      [[ "$output" == *"Zypper skipped a repository that it could not read; the records below are incomplete."* ]]
+    else
+      [[ "$output" != *"records below are incomplete"* ]]
+    fi
+  done
 }
 
 @test "sys maintenance: DNF version parsing accepts only canonical major records" {
@@ -2658,7 +2951,7 @@ EOF
     [ ! -s "$MOCK_SUDO_LOG" ]
   else
     [ "$(cat "$MOCK_SUDO_LOG")" = \
-      "sudo softwareupdate --install --no-scan ZDX\\ Example-1.1" ]
+      "sudo $TEST_MOCK_BIN/softwareupdate --install --no-scan ZDX\\ Example-1.1" ]
   fi
   [ "$(command -v softwareupdate)" = \
     "$TEST_MOCK_BIN/softwareupdate" ]
@@ -2667,6 +2960,27 @@ EOF
   [ ! -s "$MAINT_NETWORK_LOG" ]
   [ ! -s "$MAINT_SHELL_LOG" ]
   [ ! -s "$MAINT_SIGNAL_LOG" ]
+}
+
+@test "sys maintenance: softwareupdate lists and installs with the one validated program" {
+  mkdir "$TEST_TEMP_DIR/validated"
+  mv "$TEST_MOCK_BIN/softwareupdate" "$TEST_TEMP_DIR/validated/softwareupdate"
+  # PATH finds another program under the same name.
+  printf '#!/usr/bin/env bash\nprintf "unvalidated %%s\\n" "$*" >> "$MAINT_PLATFORM_LOG"\n' \
+    > "$TEST_MOCK_BIN/softwareupdate"
+  chmod +x "$TEST_MOCK_BIN/softwareupdate"
+  export MOCK_SUDO_ALLOW="softwareupdate"
+
+  run run_maintenance_zsh '
+    _sys_update_resolve_trusted_program() {
+      REPLY="$TEST_TEMP_DIR/validated/$1"
+    }
+    _sys_update_platform_packages 1
+  ' brew unavailable darwin
+
+  [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; false; }
+  [ "$(cat "$MAINT_PLATFORM_LOG")" = \
+    $'softwareupdate --list\nsoftwareupdate --install --no-scan ZDX\\ Example-1.1' ]
 }
 
 @test "sys maintenance: softwareupdate with nothing listed is current without privilege" {
@@ -2729,7 +3043,7 @@ EOF
   ' brew unavailable darwin
 
   [ "$status" -eq 0 ]
-  [[ "$output" == *"step:0:updated:2 updates installed (Command Line Tools for Xcode-16.0, Safari18.1SonomaAuto-18.1); 1 update left for a restart (System Settings)"* ]]
+  [[ "$output" == *"step:0:done:2 updates installed (Command Line Tools for Xcode-16.0, Safari18.1SonomaAuto-18.1); 1 update left for a restart (System Settings)"* ]]
   [[ "$output" == *"⚠ Updates that need a restart were not installed: macOS Sequoia 15.1-24B83."* ]]
   local expected_install
   expected_install='softwareupdate --install --no-scan Command\ Line\ Tools\ for\ Xcode-16.0 Safari18.1SonomaAuto-18.1'
@@ -2738,7 +3052,7 @@ EOF
   if (( EUID == 0 )); then
     [ ! -s "$MOCK_SUDO_LOG" ]
   else
-    [ "$(cat "$MOCK_SUDO_LOG")" = "sudo $expected_install" ]
+    [ "$(cat "$MOCK_SUDO_LOG")" = "sudo $TEST_MOCK_BIN/$expected_install" ]
   fi
   ! grep -Eq -- 'macOS Sequoia|--all|--restart| -R|--user|--stdinpass' \
     "$MAINT_PLATFORM_LOG" "$MOCK_SUDO_LOG" || false
@@ -2872,11 +3186,13 @@ EOF
     else
       unset APK_WAIT
     fi
-    privileged_program="$backend"
-    [[ "$backend" == "dnf" ]] \
-      && privileged_program="$TEST_MOCK_BIN/dnf"
+    privileged_program="$TEST_MOCK_BIN/$backend"
 
     run run_maintenance_zsh '
+      dnf pacman zypper apk softwareupdate() {
+        print -r -- "unexpected-function:$0" >> "$MAINT_SHELL_LOG"
+        return 97
+      }
       _sys_dnf_resolve_trusted_program() {
         [[ "$1" == "dnf" ]] || return 97
         REPLY="$TEST_MOCK_BIN/dnf"
@@ -2894,7 +3210,7 @@ EOF
     [ "$status" -eq 0 ]
     [[ "$output" == *"Backend:"*"$backend"* ]]
     if [[ "$backend" == softwareupdate ]]; then
-      [[ "$output" == *"✔ [1/1] Native packages — updated: 1 update installed (ZDX Example-1.1)"* ]]
+      [[ "$output" == *"✔ [1/1] Native packages — done: 1 update installed (ZDX Example-1.1)"* ]]
     else
       [[ "$output" == *"✔ [1/1] Native packages — done: $backend upgrade completed"* ]]
     fi
@@ -3453,6 +3769,49 @@ EOF
   [ ! -s "$MAINT_SHELL_LOG" ]
 }
 
+@test "sys maintenance: only a refresher that acknowledges its stop ends cleanly" {
+  (( EUID != 0 )) || skip "sudo refresher is not used as root"
+  run run_maintenance_zsh '
+    zmodload zsh/system || return 99
+    local last_record=""
+    local -i stop_rc=0
+    # Every worker reports ready and then ends the status pipe.
+    _sys_update_sudo_keepalive_worker() {
+      print -r -- "zdx-sudo-keepalive-ready ${sysparams[pid]} ok"
+      [[ -z "$last_record" ]] \
+        || print -r -- "${last_record/PID/${sysparams[pid]}}"
+    }
+    for last_record in "" \
+      "zdx-sudo-keepalive-ready PID ok" "zdx-sudo-keepalive-stopped 1 ok" \
+      "zdx-sudo-keepalive-stopped PID ok"; do
+      _sys_update_start_sudo_keepalive 1 || return 98
+      stop_rc=0
+      _sys_update_stop_sudo_keepalive "$REPLY" || stop_rc=$?
+      print -r -- "stop:$stop_rc:$last_record"
+    done
+  '
+
+  [ "$status" -eq 0 ]
+  [ "$output" = $'stop:1:\nstop:1:zdx-sudo-keepalive-ready PID ok\nstop:1:zdx-sudo-keepalive-stopped 1 ok\nstop:0:zdx-sudo-keepalive-stopped PID ok' ]
+}
+
+@test "sys maintenance: an aggregate with a sudo refresher keeps the reply array of its caller" {
+  (( EUID != 0 )) || skip "sudo refresher is not used as root"
+  export MOCK_SUDO_ALLOW="__validate__"
+  run run_maintenance_zsh '
+    _sys_step_applies() { [[ "$1" == update-snap ]]; }
+    _sys_update_preauthenticate() { REPLY=1; }
+    update-snap() { return 0; }
+    reply=(caller values)
+    update-system --yes || return $?
+    print -r -- "reply:${(j:,:)reply}"
+  ' apt
+
+  [ "$status" -eq 0 ]
+  [ "$(cat "$MOCK_SUDO_LOG")" = "sudo -n -v" ]
+  [[ "$output" == *"reply:caller,values"* ]]
+}
+
 @test "sys maintenance: a refresher that cannot renew the timestamp warns at start" {
   (( EUID != 0 )) || skip "sudo refresher is not used as root"
   export KEEPALIVE_WORKER_PID_FILE="$TEST_TEMP_DIR/keepalive-worker.pid"
@@ -3795,7 +4154,7 @@ EOF
   assert_no_privilege_network_or_signal
 
   # Without a validated temporary root there is no fallback, so Homebrew is
-  # refused instead of running with a prompt it could not show.
+  # refused before its first read, and the refusal names the root.
   : > "$MAINT_MUTATION_LOG"
   mkdir -p "$TEST_TEMP_DIR/shared-tmp"
   chmod 777 "$TEST_TEMP_DIR/shared-tmp"
@@ -3805,7 +4164,7 @@ EOF
   ' brew unavailable darwin
 
   [ "$status" -eq 1 ]
-  [[ "$output" == *"Homebrew executable failed identity and checksum validation"* ]]
+  [[ "$output" == *"TMPDIR must be an owner-private or root-owned sticky directory"* ]]
   [ ! -s "$MAINT_MUTATION_LOG" ]
 
   # A later temporary-root change must still reach the askpass refusal after
@@ -3902,6 +4261,32 @@ EOF
   assert_no_privilege_network_or_signal
 }
 
+@test "sys maintenance: the update-brew review runs under the policy of its phases" {
+  mkdir -p "$HOME/homebrew"
+  cat <<'EOF' > "$TEST_MOCK_BIN/brew"
+#!/usr/bin/env bash
+printf '%s | curl=%s analytics=%s hints=%s askpass=%s\n' "$*" \
+  "${HOMEBREW_CURL_RETRIES-unset}" "${HOMEBREW_NO_ANALYTICS-unset}" \
+  "${HOMEBREW_NO_ENV_HINTS-unset}" "${SUDO_ASKPASS-unset}" \
+  >> "$MAINT_MUTATION_LOG"
+case "$*" in
+  --version) printf 'Homebrew 6.0.0\n' ;;
+  --prefix) printf '%s/homebrew\n' "$HOME" ;;
+esac
+EOF
+  chmod +x "$TEST_MOCK_BIN/brew"
+  export SUDO_ASKPASS="$TEST_TEMP_DIR/host-askpass"
+
+  run run_maintenance_zsh 'update-brew --dry-run' brew unavailable darwin
+
+  [ "$status" -eq 0 ]
+  [ "$(cut -d '|' -f 1 "$MAINT_MUTATION_LOG")" = \
+    $'--version \n--prefix \nautoremove --dry-run \ncleanup --dry-run ' ]
+  [ "$(cut -d '|' -f 2 "$MAINT_MUTATION_LOG" | sort -u)" = \
+    " curl=0 analytics=1 hints=1 askpass=unset" ]
+  assert_no_privilege_network_or_signal
+}
+
 @test "sys maintenance: Homebrew-owned AWS and Starship upgrades use no-ask" {
   export MAINT_OWNED_BREW_PREFIX="$HOME/homebrew"
   mkdir -p "$MAINT_OWNED_BREW_PREFIX/Cellar/awscli/2.15.0/libexec/bin" \
@@ -3990,6 +4375,9 @@ printf 'user-uv:%s | retries=%s\n' \
 [[ "$*" == "self update" ]]
 EOF
   chmod +x "$HOME/.local/bin/uv"
+  # The standalone installer's receipt for the copy in ~/.local/bin.
+  mkdir -p "$HOME/.config/uv"
+  printf '{"install_prefix":"%s"}\n' "$HOME/.local/bin" > "$HOME/.config/uv/uv-receipt.json"
 
   run run_maintenance_zsh '
     PATH="$HOME/.local/bin:$MOCK_UV_BREW_PREFIX/bin:$PATH"
@@ -4059,6 +4447,8 @@ EOF
 @test "sys maintenance: retry-controlled logged updates bypass an env function" {
   export MAINT_UV_NONOWNER_PREFIX="$TEST_TEMP_DIR/unrelated-homebrew"
   mkdir -m 700 "$MAINT_UV_NONOWNER_PREFIX"
+  mkdir -p "$HOME/.config/uv"
+  printf '{"install_prefix":"%s"}\n' "$TEST_MOCK_BIN" > "$HOME/.config/uv/uv-receipt.json"
   local controlled_tool
   for controlled_tool in uv pipx rustup; do
     cat <<'EOF' > "$TEST_MOCK_BIN/$controlled_tool"
@@ -4274,7 +4664,7 @@ EOF
   export WINDOWS_BIN="$windows_bin"
   mkdir -p "$windows_bin"
   local tool
-  for tool in gcloud pipx rustup; do
+  for tool in gcloud pipx rustup brew; do
     printf '#!/usr/bin/env bash\nprintf "windows-%s %%s\\n" "$*" >> "$MAINT_MUTATION_LOG"\n' \
       "$tool" > "$windows_bin/$tool"
     chmod 777 "$windows_bin/$tool"
@@ -4286,12 +4676,13 @@ EOF
     _sys_wsl_drive_root() { REPLY="$TEST_TEMP_DIR/mnt"; }
     PATH="$TEST_MOCK_BIN:$WINDOWS_BIN"
     local step
-    for step in update-gcloud update-pipx update-rust; do
+    for step in update-gcloud update-pipx update-rust update-brew; do
       _sys_step_applies "$step" && print -r -- "applies:$step"
     done
     update-gcloud || return 96
     update-pipx || return 95
     update-rust || return 94
+    update-brew --yes || return 93
     _sys_tool_program gcloud
     print -r -- "resolver:$?:${reply[1]}"
   '
@@ -4301,28 +4692,54 @@ EOF
   [[ "$output" == *"gcloud resolves to a Windows executable"* ]]
   [[ "$output" == *"pipx resolves to a Windows executable"* ]]
   [[ "$output" == *"rustup resolves to a Windows executable"* ]]
+  [[ "$output" == *"Homebrew resolves to a Windows executable"* ]]
   [[ "$output" == *"resolver:3:Windows executable"* ]]
   [ ! -s "$MAINT_MUTATION_LOG" ]
   assert_no_privilege_network_or_signal
 }
 
 @test "sys maintenance: a world-writable tool executable is refused as blocked" {
-  cat <<'EOF' > "$TEST_MOCK_BIN/gcloud"
+  local tool
+  for tool in gcloud brew; do
+    cat <<'EOF' > "$TEST_MOCK_BIN/$tool"
 #!/usr/bin/env bash
-printf 'gcloud %s\n' "$*" >> "$MAINT_MUTATION_LOG"
+printf '%s %s\n' "${0##*/}" "$*" >> "$MAINT_MUTATION_LOG"
 EOF
-  chmod 777 "$TEST_MOCK_BIN/gcloud"
+    chmod 777 "$TEST_MOCK_BIN/$tool"
+  done
 
   run run_maintenance_zsh '
     _sys_step_applies update-gcloud && print -r -- "applies:update-gcloud"
     _sys_step_exec update-gcloud
     print -r -- "step:$?:${reply[1]}:${reply[2]}"
+    _sys_step_applies update-brew && print -r -- "applies:update-brew"
+    _sys_step_exec update-brew --yes
+    print -r -- "brew-step:$?:${reply[1]}:${reply[2]}"
   '
 
   [ "$status" -eq 0 ]
   [[ "$output" == *"applies:update-gcloud"* ]]
   [[ "$output" == *"Refusing the world-writable gcloud executable"* ]]
   [[ "$output" == *"step:1:blocked:world-writable executable"* ]]
+  [[ "$output" == *"applies:update-brew"* ]]
+  [[ "$output" == *"Refusing the world-writable Homebrew executable"* ]]
+  [[ "$output" == *"brew-step:1:blocked:world-writable executable"* ]]
+  [ ! -s "$MAINT_MUTATION_LOG" ]
+  assert_no_privilege_network_or_signal
+}
+
+@test "sys maintenance: a brew shell function is not an installed Homebrew" {
+  rm -f "${TEST_MOCK_BIN:?}/brew"
+  run run_maintenance_zsh '
+    PATH="$TEST_MOCK_BIN:/usr/bin:/bin"
+    brew() { print -r -- "brew-function $*" >> "$MAINT_MUTATION_LOG"; }
+    _sys_step_applies update-brew && print -r -- "applies:update-brew"
+    update-brew --yes
+  '
+
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"applies:"* ]]
+  [[ "$output" == *"Homebrew not installed, skipping."* ]]
   [ ! -s "$MAINT_MUTATION_LOG" ]
   assert_no_privilege_network_or_signal
 }
@@ -5038,6 +5455,9 @@ EOF
 }
 
 @test "sys maintenance: cleanup mode wording names only targets this platform has" {
+  # The host can lack Homebrew.
+  printf '#!/usr/bin/env bash\nexit 97\n' > "$TEST_MOCK_BIN/brew"
+  chmod +x "$TEST_MOCK_BIN/brew"
   run run_maintenance_zsh '
     local REPLY
     _sys_clean_mode_summary quick && print -r -- "quick:$REPLY"
@@ -5045,7 +5465,8 @@ EOF
   ' brew unavailable darwin
 
   [ "$status" -eq 0 ]
-  [[ "$output" == *"quick:package and language caches, superseded tool versions, and the user temporary cache"* ]]
+  [[ "$output" == *"quick:package, language and Cargo registry caches, superseded tool versions, and the user temporary cache"* ]]
+  [[ "$output" == *"deep:Homebrew cleanup, rustup downloads, and the Go module cache"* ]]
   [[ "$output" != *"journal"* && "$output" != *"thumbnails"* ]]
 
   run run_maintenance_zsh '
@@ -5054,7 +5475,7 @@ EOF
   ' apt systemd linux
 
   [ "$status" -eq 0 ]
-  [[ "$output" == *"quick:package and language caches, superseded tool versions, old journal logs, thumbnails, and the user temporary cache"* ]]
+  [[ "$output" == *"quick:package, language and Cargo registry caches, superseded tool versions, old journal logs, thumbnails, and the user temporary cache"* ]]
 }
 
 @test "sys maintenance: a Homebrew failure does not cancel later updates" {
@@ -5133,8 +5554,7 @@ EOF
 
   run run_maintenance_zsh '
     export ZSH="$MAINT_OMZ_REPO"
-    functions[_sys_test_original_git_revalidate]=\
-      "${functions[_sys_update_git_revalidate]}"
+    functions[_sys_test_original_git_revalidate]="${functions[_sys_update_git_revalidate]}"
     typeset -gi _SYS_TEST_REVALIDATION_CALLS=0
     _sys_update_git_revalidate() {
       if (( _SYS_TEST_REVALIDATION_CALLS++ == 0 )); then
@@ -5596,6 +6016,7 @@ EOF
   export WRITABLE_LOCK_DIRECTORY="$writable_directory"
   export LINKED_LOCK_DIRECTORY="$linked_directory"
 
+  use_test_accounts shared
   run run_zsh '
     _sys_update_lock_directory_safe "$SAFE_LOCK_DIRECTORY" || return $?
     print -r -- "safe:$REPLY"
@@ -5610,6 +6031,15 @@ EOF
   [ "$output" = "safe:$safe_directory" ]
   [ ! -s "$MAINT_MUTATION_LOG" ]
   assert_no_privilege_network_or_signal
+
+  # Nobody else belongs to a private group, so its write bit changes nothing.
+  use_test_accounts private
+  run run_zsh '
+    _sys_update_lock_directory_safe "$WRITABLE_LOCK_DIRECTORY" || return $?
+    print -r -- "safe:$REPLY"
+  '
+  [ "$status" -eq 0 ]
+  [ "$output" = "safe:$writable_directory" ]
 }
 
 @test "sys maintenance: an unsafe precreated aggregate lock is never followed or replaced" {
@@ -6294,6 +6724,41 @@ EOF_JOURNAL
   [ "$status" -eq 0 ]
   [[ "$output" == *"Current journal size: 377.0M"* ]]
   [ ! -s "$MAINT_MUTATION_LOG" ]
+}
+
+@test "sys maintenance: an interrupted journal size query ends clean-journal with its status" {
+  cat <<'EOF_JOURNAL' > "$TEST_MOCK_BIN/journalctl"
+#!/usr/bin/env bash
+case "$*" in
+  --disk-usage)
+    printf '%s\n' 'Archived and active journals take up 1.2G in the file system.'
+    [[ "$JOURNAL_INTERRUPT_AFTER" == vacuum && ! -s "$MAINT_MUTATION_LOG" ]] \
+      || exit "$JOURNAL_STATUS"
+    ;;
+  --vacuum-time=3d) printf 'journalctl %s\n' "$*" >> "$MAINT_MUTATION_LOG" ;;
+  *) exit 97 ;;
+esac
+EOF_JOURNAL
+  chmod +x "$TEST_MOCK_BIN/journalctl"
+  export MOCK_SUDO_ALLOW="__validate__,journalctl" JOURNAL_STATUS
+
+  for JOURNAL_STATUS in 130 143; do
+    export JOURNAL_INTERRUPT_AFTER=plan
+    run run_maintenance_zsh 'clean-journal --yes' unavailable systemd
+    [ "$status" -eq "$JOURNAL_STATUS" ]
+    [ ! -s "$MAINT_MUTATION_LOG" ]
+    [ ! -s "$MOCK_SUDO_LOG" ]
+
+    # The vacuum is complete by then, so its result is still reported.
+    export JOURNAL_INTERRUPT_AFTER=vacuum
+    run run_maintenance_zsh 'clean-journal --yes' unavailable systemd
+    [ "$status" -eq "$JOURNAL_STATUS" ]
+    [ "$(cat "$MAINT_MUTATION_LOG")" = "journalctl --vacuum-time=3d" ]
+    [[ "$output" == *"Current journal size: 1.2G"* ]]
+    [[ "$output" == *"Journal cleaned. Now: unknown"* ]]
+    : > "$MAINT_MUTATION_LOG"
+    : > "$MOCK_SUDO_LOG"
+  done
 }
 
 @test "sys maintenance: the active fzf executable decides Git versus APT ownership" {

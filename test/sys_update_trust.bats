@@ -100,7 +100,10 @@ run_trust_zsh() {
 @test "sys trust: aggregate sends passive previews to all three reviewed owners" {
   run run_trust_zsh '
     sys-menu --help >/dev/null 2>&1
-    _sys_step_exec() { print -r -- "$*" >>"$HOME/previews"; reply=(planned "" 0); }
+    local name
+    for name in update-brew update-awscli update-starship; do
+      functions[$name]="print -r -- \"$name \$*\" >>\"\$HOME/previews\""
+    done
     _sys_update_run_previews 0 0 0 "Brew;update-brew" "AWS;update-awscli" "Starship;update-starship"
   '
   [ "$status" -eq 0 ]
@@ -256,6 +259,7 @@ run_trust_zsh() {
 }
 
 @test "sys trust: group-writable active executables fail closed" {
+  use_test_accounts shared
   chmod -- 775 "$HOME/brew/bin/aws" "$HOME/brew/bin/starship"
   run run_trust_zsh '
     update-awscli --yes; local aws_rc=$?
@@ -264,6 +268,18 @@ run_trust_zsh() {
   '
   [ "$status" -eq 0 ]
   [ ! -e "$HOME/mutations" ]
+}
+
+@test "sys trust: executables installed under umask 002 are updated when the group is private" {
+  use_test_accounts private
+  chmod -R -- g+w "$HOME/brew" "$TEST_MOCK_BIN"
+  [ "$(file_mode "$HOME/brew/bin")" = 775 ]
+  run run_trust_zsh '
+    update-awscli --yes || return 11
+    update-starship --yes || return 12
+  '
+  [ "$status" -eq 0 ]
+  [ "$(cat "$HOME/mutations")" = $'brew upgrade --no-ask awscli\nbrew upgrade --no-ask starship' ]
 }
 
 @test "sys trust: checksum binds content even if identity observations are held equal" {
@@ -278,6 +294,18 @@ run_trust_zsh() {
   '
   [ "$status" -eq 0 ]
   [ ! -e "$HOME/mutations" ]
+}
+
+@test "sys trust: a caller with FORCE_FLOAT can still bind an executable and a keyring to their content" {
+  printf 'key\n' > "$HOME/demo.gpg"
+  run run_trust_zsh '
+    setopt force_float
+    _sys_update_program_fingerprint "$TEST_MOCK_BIN/brew" || return 20
+    [[ "$REPLY" == *"|"[0-9a-f]* ]] || return 21
+    _sys_apt_key_file_state "$HOME/demo.gpg" || return 22
+    [[ "$REPLY" == <->:<->[[:space:]][0-9a-f]* && -o force_float ]]
+  '
+  [ "$status" -eq 0 ]
 }
 
 @test "sys trust: missing checksum provider blocks installed delegation" {

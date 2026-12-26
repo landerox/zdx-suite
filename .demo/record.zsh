@@ -75,7 +75,7 @@ _zdx_demo_record() {
   emulate -L zsh
   setopt localtraps
   umask 077
-  local source_root="$1" tour="${2:-health}" tape system_action
+  local source_root="$1" tour="${2-health}" tape system_action
   local tool resolved browser="${ZDX_DEMO_BROWSER:-}"
   local runtime='' identity='' result=0 codec destination normalized
   local publication='' stage='' previous='' locale=C.UTF-8 REPLY=''
@@ -177,7 +177,7 @@ _zdx_demo_record() {
       return 1
     }
     clean_environment=(
-      "PATH=$runtime/bin:/usr/bin:/bin" "HOME=$runtime/home"
+      "PATH=$runtime/bin:/usr/bin:/bin:/usr/sbin:/sbin" "HOME=$runtime/home"
       "ZDOTDIR=$runtime/zdotdir" "TMPDIR=$runtime/tmp"
       "XDG_CONFIG_HOME=$runtime/config" "XDG_DATA_HOME=$runtime/data"
       "XDG_CACHE_HOME=$runtime/cache" "XDG_STATE_HOME=$runtime/state"

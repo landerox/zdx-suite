@@ -41,7 +41,8 @@ fi
 if (( ! ${+functions[zdx]} || ! ${+functions[zdx-menu]} \
   || ! ${+functions[sys-menu]} || ! ${+functions[dev-menu]} )); then
   print -u2 -r -- "zdx-suite.plugin.zsh: functions.zsh loaded incompletely"
-  unset _zdx_plugin_dir _zdx_plugin_source_rc
+  # Without its commands the core has not loaded; let a retry source it again.
+  unset _zdx_plugin_dir _zdx_plugin_source_rc _ZDX_FUNCTIONS_SOURCED
   return 1
 fi
 
@@ -66,10 +67,12 @@ fi
     || ! -O "$_zdx_completion_dir" \
     || "${_zdx_completion_dir:A}" != "$_zdx_completion_dir" ]] \
     || (( (_zdx_completion_dir_state[mode] & 8#170000) != 8#040000 \
-      || _zdx_completion_dir_state[uid] != EUID \
-      || (_zdx_completion_dir_state[mode] & 8#22) != 0 )); then
+      || _zdx_completion_dir_state[uid] != EUID )) \
+    || ! _zdx_owner_only_write "${_zdx_completion_dir_state[uid]}" \
+      "${_zdx_completion_dir_state[gid]}" \
+      "${_zdx_completion_dir_state[mode]}"; then
     print -u2 -r -- \
-      "zdx-suite.plugin.zsh: refusing an unsafe completions directory"
+      "zdx-suite.plugin.zsh: refusing an unsafe completions directory: ${(V)_zdx_completion_dir} must be a directory of yours that no other user can write. To restrict the checkout: chmod -R -- go-w ${(V)${(q-)_zdx_plugin_dir}}"
     unset _zdx_plugin_dir _zdx_plugin_source_rc _zdx_completion_dir
     unset _zdx_completion_dir_state
     return 1 2>/dev/null || exit 1
@@ -81,13 +84,17 @@ fi
 
   _zdx_register_completion_file() {
     emulate -L zsh
+    # The completion text is parsed below; no user alias may change it.
+    unsetopt aliases
     local MATCH="" MBEGIN=0 MEND=0
     local -a match=() mbegin=() mend=()
     local completion_file="$1"
     local completion_name="${completion_file:t}"
     local -A completion_state=()
-    [[ "$completion_name" =~ '^_[a-z][a-z0-9-]*$' \
-      && -f "$completion_file" && ! -L "$completion_file" \
+    # Names are ASCII; Turkish collation leaves i outside [a-z].
+    () { local LC_ALL=C; [[ "$completion_name" =~ '^_[a-z][a-z0-9-]*$' ]] } \
+      || return 1
+    [[ -f "$completion_file" && ! -L "$completion_file" \
       && -O "$completion_file" && -r "$completion_file" \
       && "${completion_file:A}" == "$completion_file" \
       && "${completion_file:A:h}" == "$_zdx_completion_dir" ]] \
@@ -95,9 +102,10 @@ fi
       && (( (completion_state[mode] & 8#170000) == 8#100000 \
         && completion_state[uid] == EUID \
         && completion_state[nlink] == 1 \
-        && (completion_state[mode] & 8#22) == 0 \
         && completion_state[size] >= 1 \
-        && completion_state[size] <= 1024 * 1024 )) || return 1
+        && completion_state[size] <= 1024 * 1024 )) \
+      && _zdx_owner_only_write "${completion_state[uid]}" \
+        "${completion_state[gid]}" "${completion_state[mode]}" || return 1
 
     local declaration=""
     IFS= read -r declaration < "$completion_file" || return 1
@@ -108,9 +116,12 @@ fi
     )
     (( ${#completion_commands[@]} > 0 )) || return 1
     local completion_command=""
-    for completion_command in "${completion_commands[@]}"; do
-      [[ "$completion_command" =~ '^[a-z][a-z0-9-]*$' ]] || return 1
-    done
+    () {
+      local LC_ALL=C
+      for completion_command in "${completion_commands[@]}"; do
+        [[ "$completion_command" =~ '^[a-z][a-z0-9-]*$' ]] || return 1
+      done
+    } || return 1
 
     # Bind this verified text even if fpath already contains another copy,
     # a compiled digest, or a function from a previous partial registration.

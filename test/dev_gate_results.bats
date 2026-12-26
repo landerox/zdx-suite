@@ -270,6 +270,25 @@ f514_count() {
   done
 }
 
+@test "dev gate results: a caller with FORCE_FLOAT still gets passed and skipped results" {
+  mkdir -p "$HOME/project"
+  : > "$HOME/project/README.md"
+  : > "$HOME/project/main.tf"
+  printf '#!%s\nexit 0\n' "$BASH" > "$TEST_MOCK_BIN/markdownlint"
+  chmod -- 755 "$TEST_MOCK_BIN/markdownlint"
+  run run_zsh '
+    cd "$HOME/project" || return 91
+    setopt force_float
+    dev-run-tflint() { _dev_report_result skipped "no Terraform files" "Nothing to lint."; }
+    dev-run-all-checks || return 92
+    [[ -o force_float ]]
+  '
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"[1/2] TFLint — skipped: no Terraform files"* ]]
+  [[ "$output" == *"[2/2] Markdownlint — passed"* ]]
+  [[ "$output" == *"1 check passed; 1 check skipped."* ]]
+}
+
 @test "dev gate results: Bandit batches stop on an actual later or first interruption" {
   local name first later count i expected calls
   local -a scenes=('late-int 1 130 65 130 2' 'late-term 1 143 65 143 2'
@@ -315,6 +334,37 @@ f514_count() {
         [[ "$argument" == ./module-*.py && -f "$cell/project/$argument" ]] || return 1
       done
     done
+  done
+}
+
+@test "dev gate results: findings in one batch never hide a tool that fails in another" {
+  local spec tool command_name title number
+  export BATCH_CODES BATCH_CALLS="$HOME/batch.calls" BATCH_COMMAND
+  mkdir "$HOME/batches"
+  for ((number = 1; number <= 65; number++)); do
+    : > "$HOME/batches/module_$number.py"
+    : > "$HOME/batches/page_$number.md"
+  done
+  for spec in 'bandit dev-run-bandit Bandit' 'markdownlint dev-run-markdownlint Markdownlint'; do
+    read -r tool command_name title <<< "$spec"
+    f514_write_script "$TEST_MOCK_BIN/$tool" <<'BASH'
+printf x >> "$BATCH_CALLS"
+read -r -a codes <<< "$BATCH_CODES"
+exit "${codes[$(($(wc -c < "$BATCH_CALLS") - 1))]}"
+BASH
+    for BATCH_CODES in '1 2' '2 1'; do
+      : > "$BATCH_CALLS"
+      BATCH_COMMAND="$command_name"
+      run run_zsh 'cd "$HOME/batches" && "$BATCH_COMMAND"'
+      [ "$(wc -c < "$BATCH_CALLS")" -eq 2 ]
+      [ "$status" -eq 2 ]
+      [[ "$output" == *"$title failed (exit status: 2)."* ]]
+    done
+    BATCH_CODES='1 0'
+    : > "$BATCH_CALLS"
+    run run_zsh 'cd "$HOME/batches" && "$BATCH_COMMAND"'
+    [ "$status" -eq 1 ]
+    [[ "$output" != *" failed (exit status"* ]]
   done
 }
 

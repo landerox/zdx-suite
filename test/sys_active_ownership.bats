@@ -28,6 +28,7 @@ case "$tool:$*" in
   'go:env GOMODCACHE') printf '%s\n' "$HOME/.cache/go/pkg/mod" ;;
   'cargo:install --list') printf 'starship v1.20.0:\n' ;;
   'brew:upgrade --no-ask awscli'|'brew:upgrade --no-ask starship' ) ;;
+  'brew:cleanup --prune=all') ;;
   'cargo:install --locked starship')
     printf '%s\n' "${CARGO_NET_RETRY-unset}" > "$HOME/cargo-retry"
     ;;
@@ -141,6 +142,22 @@ ownership_failure() {
   [[ "$output" == *"owner"* ]]
 }
 
+@test "sys active ownership: a checkout never claims an fzf that its update does not publish" {
+  ownership_git_checkout "$HOME/.fzf"
+  mkdir -p "$HOME/.fzf/target"
+  cp "$HOME/tool-program" "$HOME/.fzf/target/fzf"
+  chmod -- 700 "$HOME/.fzf/target/fzf"
+  run run_zsh '
+    source "$HOME/ownership-context.zsh" || exit 90
+    path=("$HOME/.fzf/target" "$HOME/.fzf/bin" $path)
+    _sys_update_fzf_applies && exit 91
+    update-fzf --yes
+  '
+  [ "$status" -eq 0 ] || ownership_failure
+  [ ! -s "$OWN_PULL_LOG" ]
+  [[ "$output" == *"its installation owner could not be determined"* ]]
+}
+
 @test "sys active ownership: an unsafe inactive fzf checkout cannot block the active one" {
   ownership_git_checkout "$HOME/inactive-fzf"
   ln -s "$HOME/inactive-fzf" "$HOME/.fzf"
@@ -179,6 +196,27 @@ ownership_failure() {
   [ "$status" -eq 1 ] || ownership_failure
   run grep -F 'brew upgrade' "$OWN_LOG"
   [ "$status" -eq 1 ]
+}
+
+@test "sys active ownership: Snap owns only the AWS CLI that its own launcher starts" {
+  # The inventory lists the AWS snap in both cases.
+  printf '#!%s\n[[ "${0##*/} $*" == "snap list aws-cli" ]]\n' "$BASH" > "$TEST_MOCK_BIN/snap"
+  run run_zsh 'source "$HOME/ownership-context.zsh" || exit 90; update-awscli --yes'
+  [ "$status" -eq 1 ] || ownership_failure
+  [[ "$output" == *"Automatic AWS CLI bundle installation is disabled."* ]]
+  [[ "$output" != *"managed by Snap"* ]]
+
+  # Snap links each command, and each alias of one, to its own executable.
+  mkdir -p "$HOME/snap/bin"
+  ln -s "$TEST_MOCK_BIN/snap" "$HOME/snap/bin/aws-cli.aws"
+  ln -s aws-cli.aws "$HOME/snap/bin/aws"
+  run run_zsh '
+    source "$HOME/ownership-context.zsh" || exit 90
+    path=("$HOME/snap/bin" $path)
+    update-awscli --yes
+  '
+  [ "$status" -eq 0 ] || ownership_failure
+  [[ "$output" == *"AWS CLI is managed by Snap; run update-snap instead."* ]]
 }
 
 @test "sys active ownership: inactive Homebrew Starship formula never owns an independent executable" {
@@ -242,6 +280,46 @@ ownership_failure() {
       chmod -- 700 "$TEST_MOCK_BIN/$tool"
     done
   done
+}
+
+@test "sys active ownership: cleanup neither plans nor runs a refused Homebrew" {
+  local mode
+  for mode in permissions windows; do
+    if [ "$mode" = permissions ]; then
+      chmod -- 777 "$TEST_MOCK_BIN/brew"
+      export OWN_WSL_TOOL=""
+    else
+      chmod -- 700 "$TEST_MOCK_BIN/brew"
+      export OWN_WSL_TOOL=brew
+    fi
+    run run_zsh '
+      source "$HOME/ownership-context.zsh" || exit 90
+      _sys_clean_plan deep
+      _sys_clean_mode_summary deep-extra
+      print -r -- "adds $REPLY"
+    '
+    [ "$status" -eq 0 ] || ownership_failure
+    [[ "$output" == *"adds "* && "$output" != *Homebrew* ]] || ownership_failure
+
+    # A Homebrew that is refused only after the plan is not run either.
+    run run_zsh '
+      source "$HOME/ownership-context.zsh" || exit 90
+      _sys_clean_step_homebrew
+    '
+    [ "$status" -eq 0 ] || ownership_failure
+    [[ "$output" == *"Homebrew not installed, skipping."* ]] || ownership_failure
+    run grep -F 'brew cleanup' "$OWN_LOG"
+    [ "$status" -eq 1 ]
+  done
+
+  export OWN_WSL_TOOL=""
+  run run_zsh '
+    source "$HOME/ownership-context.zsh" || exit 90
+    [[ "$(_sys_clean_plan deep)" == *"Homebrew cleanup|brew cleanup --prune=all"* ]] || exit 91
+    _sys_clean_step_homebrew
+  '
+  [ "$status" -eq 0 ] || ownership_failure
+  grep -Fqx 'brew cleanup --prune=all' "$OWN_LOG"
 }
 
 @test "sys active ownership: canonical Homebrew AWS and Starship executables use their formula owner" {
@@ -371,6 +449,7 @@ ownership_failure() {
 }
 
 @test "sys active ownership: a writable Homebrew manager cannot run ownership probes" {
+  use_test_accounts shared
   mkdir -p "$OWN_PREFIX/Cellar/starship/1.0/bin"
   cp "$HOME/tool-program" "$OWN_PREFIX/Cellar/starship/1.0/bin/starship"
   chmod -- 700 "$OWN_PREFIX/Cellar/starship/1.0/bin/starship"
@@ -394,6 +473,7 @@ MOCK
 }
 
 @test "sys active ownership: a writable Cargo manager cannot run its ownership inventory" {
+  use_test_accounts shared
   cp "$HOME/tool-program" "$HOME/.cargo/bin/starship"
   chmod -- 700 "$HOME/.cargo/bin/starship"
   chmod -- 770 "$TEST_MOCK_BIN/cargo"

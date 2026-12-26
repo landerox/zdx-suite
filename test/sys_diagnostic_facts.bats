@@ -196,7 +196,7 @@ f507_receipts() {
 
 f507_package_mocks() {
   f507_mock npm <<'MOCK' || return 1
-[[ $# == 3 && "$1" == list && "$2" == -g && "$3" == --depth=0 ]] || exit 97
+[[ "$*" == 'list -g --depth=0 --no-json --no-long --no-parseable' ]] || exit 97
 if [[ "${F507_PACKAGE_COUNT:-0}" == empty-stdout ]]; then exit "$F507_LIST_RETURN"; fi
 if [[ "${F507_PACKAGE_COUNT:-0}" == overflow ]]; then
   cat "$F507_ROOT/oversized-output"
@@ -228,7 +228,7 @@ f507_package_row() {
   export F507_COUNTS=1 F507_PACKAGE_COUNT="$count" F507_LIST_RETURN="$code"
   f507_observe "$label" "$(f507_info_pair_program)" || return 1
   # Both report modes must have actually reached the selected finite producers.
-  f507_receipts npm "$code" 2 list -g --depth=0 || return 2
+  f507_receipts npm "$code" 2 list -g --depth=0 --no-json --no-long --no-parseable || return 2
   f507_receipts pipx "$code" 2 list --short || return 3
   f507_receipts uname 0 2 -r || return 4
   f507_info_pair_assert || return 5
@@ -275,6 +275,33 @@ f507_package_row() {
   [ "$failures" -eq 0 ]
 }
 
+@test "sys diagnostic facts: npm's own output settings never change the package count" {
+  # As in npm, an option overrides its setting and each setting has a layout.
+  f507_mock npm <<'MOCK'
+layout=tree
+for name in json long parseable; do
+  setting="npm_config_$name"
+  if [[ "${!setting:-}" == true && " $* " != *" --no-$name "* ]]; then layout="$name"; fi
+done
+case "$layout" in
+  tree) printf '%s\n' /fixture/lib '+-- one@1.0.0' '`-- two@2.0.0' ;;
+  json) printf '%s\n' '{' '  "name": "lib",' '  "dependencies": {' \
+    '    "one": {"version": "1.0.0"},' '    "two": {"version": "2.0.0"}' '  }' '}' ;;
+  long) printf '%s\n' /fixture/lib '| ' '+-- one@1.0.0' '|   First package' \
+    '`-- two@2.0.0' '    Second package' ;;
+  parseable) printf '/fixture/lib%s\n' '' /node_modules/one /node_modules/two ;;
+esac
+MOCK
+  local setting
+  for setting in json long parseable; do
+    export "npm_config_$setting=true"
+    f507_observe "npm-$setting" '_sys_diag_npm_global_count'
+    unset "npm_config_$setting"
+    f507_primary 0
+    printf '%s: %s\n' "$setting" "$(cat "$F507_CASE/stdout")"
+    [ "$(cat "$F507_CASE/stdout")" = 2 ]
+  done
+}
 
 @test "sys diagnostic facts: unavailable predicates and refused tools omit package keys while bounded failure stays unknown" {
   command -v jq >/dev/null || skip 'jq is required for JSON assertions'

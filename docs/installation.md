@@ -14,15 +14,48 @@ Do not pipe a script to Bash or pass it as a command string.
 
 ## Source review and prerequisites
 
-For the signed 0.1.0 release, first establish the maintainer's signing
-identity independently and configure Git to trust the verified key.
-The commands below stop if cloning, verification or checkout fails.
+For the signed 0.1.1 release, clone the checkout, trust the maintainer's signing
+keys for that checkout, then verify the tag and switch to it. Stop if cloning,
+key setup, verification or checkout fails.
 
 ```sh
 git clone https://github.com/landerox/zdx-suite.git "$HOME/zdx-suite" &&
-  cd "$HOME/zdx-suite" &&
-  git verify-tag 0.1.0 &&
-  git switch --detach 'refs/tags/0.1.0^{commit}'
+  cd "$HOME/zdx-suite"
+```
+
+Run the block below once per checkout, from inside it. It makes one request to
+`api.github.com` for the public SSH signing keys of the `landerox` account.
+If `~/.config/git/zdx-allowed-signers` does not exist, the block writes the keys
+there. An existing file is kept, so delete it before you fetch the keys again,
+for example after a key rotation. The block sets `gpg.ssh.allowedSignersFile`
+in this checkout's `.git/config` only, so your global Git configuration stays
+unchanged. It needs `curl` and `jq`.
+
+```sh
+(
+  signers="$HOME/.config/git/zdx-allowed-signers"
+  test -e "$signers" || {
+    mkdir -p "${signers%/*}" &&
+      keys=$(curl -fsSL https://api.github.com/users/landerox/ssh_signing_keys) &&
+      lines=$(printf '%s\n' "$keys" | jq -r '.[] | "landerox " + .key') &&
+      test -n "$lines" &&
+      printf '%s\n' "$lines" > "$signers.tmp" &&
+      mv "$signers.tmp" "$signers"
+  } &&
+  git config --local gpg.ssh.allowedSignersFile "$signers"
+)
+```
+
+This trust comes from GitHub. Anyone who controls the `landerox` account can add
+a key to it, so this check does not confirm the key independently of GitHub.
+For an independent check, compare the key with a copy obtained through another
+channel before you rely on it.
+
+Verify and switch only if Git reports a good `git` signature for `landerox`:
+
+```sh
+git verify-tag 0.1.1 &&
+  git switch --detach 'refs/tags/0.1.1^{commit}'
 ```
 
 Review the checkout before running the installer or enabling the plugin.
@@ -32,9 +65,10 @@ against that commit. A local checksum alone cannot
 authenticate a download, and even an authentic release contains code that
 runs with your privileges. The installer does no Git or signature verification.
 
-Planning and installation require Zsh, Python 3.8 or newer and an existing
-Oh My Zsh installation. Only the compatibility launcher needs Bash. Git is
-useful for managing a checkout and fzf is needed for the interactive menus.
+Planning and installation require Zsh 5.8.1 or newer, Python 3.8 or newer and
+an existing Oh My Zsh installation. The clone, key setup and tag verification above need Git,
+`curl`, `jq` and `ssh-keygen` from OpenSSH. Only the compatibility launcher
+needs Bash. fzf is needed for the interactive menus.
 Each suite reports additional dependencies when needed.
 
 The installer checks executable `python3` files in absolute `PATH` directories
@@ -71,6 +105,10 @@ installer ignores `CDPATH` when it locates the checkout.
 | Initial user configuration | `$HOME/.config/zdx/config.zsh` |
 | Manual activation instructions | `${ZDOTDIR-$HOME}/.zshrc` |
 
+If Oh My Zsh is not at `$HOME/.oh-my-zsh`, export `ZSH` to its path before you
+run the installer. The official Oh My Zsh installer can place it in
+`$ZDOTDIR/ohmyzsh` when `ZDOTDIR` names a directory other than `$HOME`.
+
 With `ZDOTDIR` unset, Zsh reads `$HOME/.zshrc`. An explicitly empty
 `ZDOTDIR` selects `/.zshrc`. The installer uses this path only in the manual
 instructions. The optional configuration always lives under
@@ -84,12 +122,13 @@ Below HOME the Oh My Zsh and custom paths must use real directories.
 Outside HOME the installer accepts root-owned system aliases such as macOS
 `/var` and `/tmp`. It also accepts a user-owned link above the final component
 in a directory only the user or root can change.
-Plugin directories cannot occupy the path of a configuration or runtime
-file, even if that file has yet to be created.
+Plugin directories cannot occupy the path of a configuration, `.zshrc` or
+runtime file, even if that file has yet to be created.
 
-The canonical ancestors must belong to the user or root. Group or other
-write access fails validation except for a sticky, world-writable root-owned
-ancestor such as `/tmp`. On WSL, keep the checkout and private files in the
+The canonical ancestors must belong to the user or root, and no other account
+may be able to write them. A group without other members is allowed; see
+[Write access](development.md#write-access). The exception is a sticky,
+world-writable root-owned ancestor such as `/tmp`. On WSL, keep the checkout and private files in the
 Linux filesystem if a Windows drive lacks Unix metadata.
 
 The installer tests run on Linux in the Quality Gates workflow and on an Apple
@@ -127,11 +166,17 @@ directory must belong to the current user. Each file needs a valid
 Zsh can load in place of sourced code, even an older one. The plugin binds
 the completion declarations directly from their checked text.
 
-Each checked file must be a readable regular file with one hard link, no
-group or other write access and a size of at most 1 MiB. The installer
+Each checked file must be a readable regular file with one hard link and a
+size of at most 1 MiB. No other user may be able to write it or its
+directories. Files that only your own group can write pass, as after a clone
+under the umask 002 of Debian and Ubuntu. If the group has other members, the
+installer refuses the checkout and prints the `chmod` command that restricts
+it. See [Write access](development.md#write-access). The installer
 checks effective write and search access on the nearest existing parent
 for each required creation. Reusing an existing object requires no write
-access to its parent.
+access to its parent. On macOS the installer also needs read access to every
+existing directory on both paths, because macOS cannot open a directory only
+to search it.
 
 Execution displays the exact source, plugin entry, and configuration action
 before confirmation. A declined prompt returns `0` without writes. Without a
@@ -191,10 +236,16 @@ run `zdx --help` to inspect the launcher. Use `zdx sys --help` and
 
 ### Use ZDX without Oh My Zsh
 
-For commands alone, source the reviewed checkout's `functions.zsh` in your
-Zsh startup file. To include completions, initialize completion and then
-source `zdx-suite.plugin.zsh`. Use one loading method and adjust the path
-to your checkout. Skip `compinit` if your startup files already run it.
+For commands alone, add this line to your Zsh startup file, adjusted to your
+checkout. Then open a new shell and run `zdx --version` to check the load.
+
+```zsh
+source "$HOME/zdx-suite/functions.zsh"
+```
+
+To include completions, initialize completion and then source
+`zdx-suite.plugin.zsh` instead. Use one loading method. Skip `compinit` if your
+startup files already run it.
 
 ```zsh
 autoload -Uz compinit
@@ -203,6 +254,19 @@ source "$HOME/zdx-suite/zdx-suite.plugin.zsh"
 ```
 
 ## Updates and removal
+
+To update a checkout by hand, verify the new release tag before you switch to
+it. Replace `X.Y.Z` with the release version. The chain stops at the first
+failed check, so an unverified tag is never checked out. For a new checkout,
+run the signer setup above first.
+
+```sh
+git fetch --tags origin &&
+  git verify-tag X.Y.Z &&
+  git switch --detach 'refs/tags/X.Y.Z^{commit}'
+```
+
+Then open a new shell.
 
 Re-running the installer repairs only its local integration. It never pulls
 new commits. System's `update-zsh-plugins` recognizes an exact development link
@@ -215,10 +279,10 @@ directly in the Oh My Zsh plugin directory, System owns the supported plugin
 update workflow and its authorization. See [System](sys-menu.md) for its
 checkout and origin checks. Start a fresh shell after either update path.
 
-There is no installer removal command. Disable `zdx-suite` in the appropriate
-plugins array first. Review the plugin entry before removing a link or
-checkout manually, and keep user configuration unless you explicitly intend
-to delete it.
+There is no installer removal command. Remove `zdx-suite` from the
+`plugins=(...)` list in your `.zshrc` first. Review the plugin entry before
+removing a link or checkout manually, and keep user configuration unless you
+explicitly intend to delete it.
 
 ## Trust and validation limits
 

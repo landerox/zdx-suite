@@ -44,6 +44,22 @@ typeset -g DEV_ALLOW_EPHEMERAL="${DEV_ALLOW_EPHEMERAL-0}"
 # own documented --yes flag and always reset it before returning.
 typeset -g _DEV_AUTO_YES=0
 
+# The last verdict for each program that an availability check inspected: a
+# rejection reason, or empty. Hints read it instead of querying the host again,
+# because a second query could be interrupted or answer differently.
+typeset -gA _DEV_PROGRAM_VERDICTS
+
+# --- File descriptors -------------------------------------------------------
+# sysopen options for a file that exists: follow no link, do not wait on a FIFO
+# and leave no descriptor to a child. Zsh has nonblock since 5.9, so a
+# caller checks the file type before it opens the file.
+() {
+  emulate -L zsh
+  typeset -g _DEV_OPEN_OPTIONS=nofollow,cloexec
+  [[ "$ZSH_VERSION" != (5.<9->*|<6->.*) ]] || _DEV_OPEN_OPTIONS+=,nonblock
+  typeset -g +x _DEV_OPEN_OPTIONS
+}
+
 # --- Logging primitives -----------------------------------------------------
 
 _dev_color_enabled() {
@@ -203,6 +219,40 @@ _dev_step_result() {
   _dev_dim "${3:-}: ${4:-done}${5:+ — $5} ($REPLY)"
 }
 
+# >>> zdx-primitive catch-interrupt
+# Runs one command in the current shell. Ctrl-C ends that command at once, as
+# anywhere in Zsh, and gives it status 130 instead of ending its callers too.
+# Only a return from the always block resets the loop breaks that come with the
+# signal, and its status is ignored, so a variable carries the interruption.
+_dev_catch_interrupt() {
+  local -i zci_rc=0 zci_stopped=0
+  () {
+    { "$@" } always {
+      if (( TRY_BLOCK_INTERRUPT )); then
+        TRY_BLOCK_INTERRUPT=0
+        zci_stopped=1
+        return
+      fi
+    }
+  } "$@" || zci_rc=$?
+  (( zci_stopped )) && return 130
+  return $zci_rc
+}
+# <<< zdx-primitive catch-interrupt
+
+# >>> zdx-primitive pipe-producer
+# Runs the first command of a pipeline that ends in a shell function. Zsh 5.8.1
+# takes its exit status 130 or 131 for a signal and abandons the caller before
+# it reads pipestatus. There, 194 stands for 130 and 195 for 131.
+# Usage: _dev_pipe_producer <command> [arguments...] | <function>
+_dev_pipe_producer() {
+  local -i zpp_rc=0
+  "$@" || zpp_rc=$?
+  (( zpp_rc != 130 && zpp_rc != 131 )) || (( zpp_rc += 64 ))
+  return $zpp_rc
+}
+# <<< zdx-primitive pipe-producer
+
 # Runs one step in the current shell; reply=(outcome detail seconds). It never
 # redirects the step's input or output, so a child can still confirm its exact
 # targets on the terminal.
@@ -215,7 +265,7 @@ _dev_step_exec() {
   local _DEV_STEP_OUTCOME="" _DEV_STEP_DETAIL=""
   local -i _DEV_STEP_SHELL=$ZSH_SUBSHELL
   local -i _dev_step_started=$SECONDS _dev_step_rc=0
-  "$@" || _dev_step_rc=$?
+  _dev_catch_interrupt "$@" || _dev_step_rc=$?
   local _dev_step_outcome="${_DEV_STEP_OUTCOME:-done}"
   local _dev_step_detail="$_DEV_STEP_DETAIL"
   case $_dev_step_rc in
@@ -377,6 +427,33 @@ _dev_timed() {
   fi
 }
 
+# Runs one public step with the options of the caller of its aggregate, so an
+# override behaves as it does in a direct dispatch. The aggregate saved the
+# listing of `set +o` in _DEV_CALLER_OPTIONS on entry: a caller's local named
+# options would hide the parameter of that name. A subshell turns off job
+# control and the line editor. The listing comes from one and a captured step
+# runs in one, so both stay as they are. Only different options are assigned,
+# because zsh refuses to set some of them. The inner scope takes them, and
+# LOCAL_OPTIONS gives the aggregate its own back on return.
+# Usage: _dev_call_step <command> [arguments...]
+_dev_call_step() {
+  local _dev_line _dev_option
+  local -a _dev_set=() _dev_unset=()
+  for _dev_line in "${(@f)_DEV_CALLER_OPTIONS[1]}"; do
+    _dev_option="${_dev_line##* }"
+    case "$_dev_line" in
+      *" "(monitor|zle)) ;;
+      "set -o "*) [[ -o "$_dev_option" ]] || _dev_set+=("$_dev_option") ;;
+      "set +o "*) [[ ! -o "$_dev_option" ]] || _dev_unset+=("$_dev_option") ;;
+    esac
+  done
+  () {
+    [[ -z "${_dev_unset[*]}" ]] || unsetopt "${_dev_unset[@]}"
+    [[ -z "${_dev_set[*]}" ]] || setopt "${_dev_set[@]}"
+    "$@"
+  } "$@"
+}
+
 # --- Prompts ----------------------------------------------------------------
 
 # Confirmation gate for mutating work.
@@ -391,6 +468,8 @@ _dev_timed() {
 # terminal, 3 picker failure.
 _dev_confirm_ask() {
   local -a zcp_options=(--style picker --error _dev_error --capture _dev_fzf_capture)
+  # An fzf that ZDX must not run counts as missing here too.
+  _dev_have_command fzf || zcp_options=(--style line --error _dev_error)
   if (( ${+functions[_zdx_confirm_prompt]} )); then
     _zdx_confirm_prompt "${zcp_options[@]}" -- "$@"
   else
@@ -445,7 +524,7 @@ _dev_confirm_prompt() {
     [[ -t 0 && -t 2 ]] || return 2
   fi
 
-  if [[ "$zcp_style" == picker ]] && (( ${+commands[fzf]} )); then
+  if [[ "$zcp_style" == picker ]] && whence -p fzf &>/dev/null; then
     local REPLY="" zcp_answer=""
     local -i zcp_picker_rc=0
     "$zcp_capture_function" \
@@ -574,9 +653,9 @@ _dev_host_wsl_version() {
 _dev_path_on_windows_drive() {
   local target_path="${1:-}"
   [[ -n "$target_path" ]] || return 1
-  local resolved_path="${target_path:A}"
-  [[ "$target_path" == /mnt/[a-z] || "$target_path" == /mnt/[a-z]/* \
-    || "$resolved_path" == /mnt/[a-z] || "$resolved_path" == /mnt/[a-z]/* ]]
+  local resolved_path="${target_path:P}"
+  [[ "$target_path" == /mnt/[a-zA-Z] || "$target_path" == /mnt/[a-zA-Z]/* \
+    || "$resolved_path" == /mnt/[a-zA-Z] || "$resolved_path" == /mnt/[a-zA-Z]/* ]]
 }
 
 # True on macOS when <path> is the /usr/bin/git or /usr/bin/python3 Command
@@ -594,8 +673,11 @@ _dev_clt_placeholder() {
   [[ "$tool_name" == git || "$tool_name" == python3 ]] || return 1
   [[ "$tool_path" == "/usr/bin/$tool_name" || "$tool_path" -ef "/usr/bin/$tool_name" ]] \
     || return 1
+  local -i probe_status=0
   developer_dir=$(_dev_run_with_timeout 5 xcode-select -p </dev/null 2>/dev/null) \
-    || return 0
+    || probe_status=$?
+  (( probe_status == 130 || probe_status == 143 )) && return "$probe_status"
+  (( probe_status )) && return 0
   developer_dir="${developer_dir%%$'\n'*}"
   [[ -n "$developer_dir" && -d "$developer_dir" ]] && return 1
   return 0
@@ -603,49 +685,102 @@ _dev_clt_placeholder() {
 
 # Status 0 when the PATH program <path> for <name> must not be used, with the
 # reason in REPLY: `placeholder` for a macOS Command Line Tools placeholder,
-# or `windows` for a Windows program that WSL reaches through the appended
-# Windows PATH, such as npm's extension-less markdownlint launcher.
+# `windows` for a Windows program that WSL reaches through the appended
+# Windows PATH, such as npm's extension-less markdownlint launcher, or
+# `writable` for an fzf that any user can write. Status 130 or 143 means the
+# placeholder probe was interrupted.
 _dev_command_unusable() {
   local tool_name="${1:-}"
   local tool_path="${2:-}"
   REPLY=""
 
-  if _dev_clt_placeholder "$tool_name" "$tool_path"; then
+  local -i placeholder_status=0
+  _dev_clt_placeholder "$tool_name" "$tool_path" || placeholder_status=$?
+  (( placeholder_status > 1 )) && return "$placeholder_status"
+  if (( placeholder_status == 0 )); then
     REPLY="placeholder"
     return 0
   fi
-  if { _dev_path_on_windows_drive "$tool_path" || [[ "${tool_path:A:l}" == *.exe ]]; } \
+  if { _dev_path_on_windows_drive "$tool_path" \
+      || [[ "${tool_path:l}" == *.exe || "${tool_path:P:l}" == *.exe ]]; } \
     && _dev_host_wsl_version; then
     REPLY="windows"
     return 0
   fi
+  # ZDX hands its menu and confirmations to fzf, so a program that any user can
+  # write counts as missing, as in System.
+  if [[ "$tool_name" == fzf ]]; then
+    local -A picker_state=()
+    if ! zmodload -F zsh/stat b:zstat 2>/dev/null \
+      || ! zstat -H picker_state -- "$tool_path" 2>/dev/null \
+      || (( picker_state[mode] & 8#2 )); then
+      REPLY="writable"
+      return 0
+    fi
+  fi
   return 1
 }
 
-# Status-only availability of an external tool for detection. `command -v`
-# keeps its usual meaning, including caller-defined functions; a PATH program
-# that _dev_command_unusable rejects counts as missing. REPLY is preserved.
+# REPLY: the absolute path of the program that PATH selects for <name>. Status
+# 1 when none does. The commands table answers without a fork, but Zsh keeps a
+# program that moved in it and leaves out a program installed later.
+_dev_path_program() {
+  REPLY=""
+  # Zsh also leaves out relative entries, such as node_modules/.bin, and
+  # entries with .., and filling the table then changes what the caller runs.
+  # The table can name a directory, which whence passes over.
+  [[ ":$PATH:" == *:[^/]* || ":$PATH:" == */..[/:]* ]] \
+    || REPLY="${commands[$1]-}"
+  [[ -f "$REPLY" && -x "$REPLY" ]] || REPLY=$(whence -p -- "$1" 2>/dev/null)
+  [[ -n "$REPLY" ]] || return 1
+  [[ "$REPLY" == /* ]] || REPLY="${PWD%/}/${REPLY#./}"
+}
+
+# Status-only availability of an external tool for detection. ZDX runs tools
+# as programs, so a shell function or alias of the name does not count, except
+# for fzf, whose function wraps the pickers. A PATH program that
+# _dev_command_unusable rejects counts as missing. REPLY is preserved.
 _dev_have_command() {
   local tool_name="${1:-}"
   [[ -n "$tool_name" ]] || return 1
   command -v "$tool_name" &>/dev/null || return 1
 
-  local tool_path="${commands[$tool_name]-}"
-  [[ -n "$tool_path" ]] || return 0
-  local REPLY
-  _dev_command_unusable "$tool_name" "$tool_path" && return 1
-  return 0
+  local REPLY=""
+  if ! _dev_path_program "$tool_name"; then
+    [[ "$tool_name" == fzf ]] && (( ${+functions[fzf]} ))
+    return
+  fi
+  local tool_path="$REPLY"
+  local -i unusable_status=0
+  _dev_command_unusable "$tool_name" "$tool_path" || unusable_status=$?
+  (( unusable_status > 1 )) && return "$unusable_status"
+  _DEV_PROGRAM_VERDICTS[$tool_path]="$REPLY"
+  (( unusable_status == 1 ))
+}
+
+# REPLY: the absolute path of the installed program <name>, past any alias,
+# function or builtin, so a caller runs exactly what was checked. Status 1
+# when there is none or _dev_command_unusable rejects it.
+_dev_external_command() {
+  local tool_name="${1:-}"
+  REPLY=""
+  _dev_have_command "$tool_name" || return $?
+  _dev_path_program "$tool_name"
 }
 
 # Explains why an installed <name> cannot be used. Status 1 prints nothing:
 # the tool is absent or usable.
 _dev_command_unusable_hint() {
   local tool_name="${1:-}"
-  local tool_path="${commands[$tool_name]-}"
-  [[ -n "$tool_path" ]] || return 1
+  local REPLY=""
+  _dev_path_program "$tool_name" || return 1
+  local tool_path="$REPLY"
 
-  local REPLY
-  _dev_command_unusable "$tool_name" "$tool_path" || return 1
+  if (( ${+_DEV_PROGRAM_VERDICTS[$tool_path]} )); then
+    REPLY="${_DEV_PROGRAM_VERDICTS[$tool_path]}"
+  else
+    _dev_command_unusable "$tool_name" "$tool_path" || return 1
+  fi
   case "$REPLY" in
     windows)
       _dev_info \
@@ -657,6 +792,11 @@ _dev_command_unusable_hint() {
         "$tool_path is the Apple Command Line Tools placeholder; it was not run because it opens an installation dialog."
       _dev_info "Install Apple's tools with: xcode-select --install"
       ;;
+    writable)
+      _dev_info "Any user can write $tool_path, so ZDX does not run it."
+      _dev_info "Remove that permission with: chmod -- o-w ${(q-)tool_path}"
+      ;;
+    *) return 1 ;;
   esac
   return 0
 }
@@ -695,9 +835,11 @@ _dev_run_with_timeout() {
   local program="$1"
   shift
   if [[ "$program" != /* ]]; then
-    program=$(whence -p -- "$program" 2>/dev/null) || program=""
+    local REPLY=""
+    _dev_path_program "$program" || return 127
+    program="$REPLY"
   fi
-  [[ "$program" == /* && -x "$program" ]] || return 127
+  [[ -x "$program" ]] || return 127
 
   if (( ${+functions[_zdx_run_with_timeout]} )); then
     _zdx_run_with_timeout "$seconds" "$program" "$@"
@@ -819,15 +961,35 @@ _dev_require_command() {
   if [[ -n "${_DEV_DISPATCH_COMMAND:-}" ]] \
     && (( ! ${_DEV_DISPATCH_DEPS_CHECKED:-0} )); then
     _DEV_DISPATCH_DEPS_CHECKED=1
-    _dev_verify_deps "$_DEV_DISPATCH_COMMAND" || return 1
+    _dev_verify_deps "$_DEV_DISPATCH_COMMAND" || return $?
   fi
 
-  if ! _dev_have_command "$command_name"; then
-    _dev_error "$command_name not found."
+  local -i lookup_status=0
+  _dev_have_command "$command_name" || lookup_status=$?
+  (( lookup_status > 1 )) && return "$lookup_status"
+  if (( lookup_status )); then
+    # A function or alias alone explains why a name that answers is missing.
+    local REPLY=""
+    if command -v "$command_name" &>/dev/null \
+      && ! _dev_path_program "$command_name"; then
+      _dev_error "$command_name is not installed as a program."
+    else
+      _dev_error "$command_name not found."
+    fi
     _dev_command_unusable_hint "$command_name" \
       || _dev_info "Install $command_name with the package manager for this host."
     return 1
   fi
+}
+
+# _dev_require_command for a caller that runs the program: REPLY is its
+# absolute path, and a shell function of the same name does not count.
+_dev_require_external() {
+  local tool_name="$1"
+  _dev_require_command "$tool_name" || return $?
+  _dev_external_command "$tool_name" && return 0
+  _dev_error "$tool_name is not installed as a program."
+  return 1
 }
 
 _dev_require_file() {
@@ -858,8 +1020,9 @@ _dev_preview_exec_snapshot() {
       (( (state[mode] & 8#170000) == 8#120000 )) || return 1
     else
       [[ -f "$item" && -x "$item" ]] \
-        && (( (state[mode] & 8#170000) == 8#100000 \
-          && (state[mode] & 8#022) == 0 )) || return 1
+        && (( (state[mode] & 8#170000) == 8#100000 )) \
+        && _dev_owner_only_write "${state[uid]}" "${state[gid]}" \
+          "${state[mode]}" || return 1
     fi
     signature+="${item}:${state[device]}:${state[inode]}:${state[mode]}:${state[uid]}:${state[gid]}:${state[size]}:${state[mtime]}:${state[ctime]}:${state[link]-}"$'\n'
     directory="${item:h}"
@@ -869,7 +1032,8 @@ _dev_preview_exec_snapshot() {
       [[ -d "$directory" \
         && ( "${state[uid]}" == 0 || "${state[uid]}" == "$EUID" ) ]] \
         || return 1
-      if (( state[mode] & 8#022 )); then
+      if ! _dev_owner_only_write "${state[uid]}" "${state[gid]}" \
+        "${state[mode]}"; then
         [[ "${state[uid]}" == 0 ]] \
           && (( state[mode] & 8#1000 )) || return 1
       fi
@@ -890,6 +1054,7 @@ _dev_preview_exec_guard() {
   (( ${_DEV_PREVIEW_EXEC_TRUST:-0} )) || return 0
   emulate -L zsh
   setopt EXTENDED_GLOB
+  unsetopt force_float
   local executable="${1:-}" REPLY="" before="" after=""
   _dev_preview_exec_snapshot "$executable" || return 1
   before="$REPLY"
@@ -910,7 +1075,7 @@ _dev_preview_exec_guard() {
   local -i input_fd=-1 digest_status=1
   zmodload -F zsh/system b:sysopen 2>/dev/null || return 1
   zstat -LH named_state -- "$resolved" 2>/dev/null || return 1
-  sysopen -r -o nofollow,nonblock,cloexec -u input_fd \
+  sysopen -r -o "$_DEV_OPEN_OPTIONS" -u input_fd \
     -- "$resolved" 2>/dev/null || return 1
   {
     zstat -H open_state -f "$(( input_fd ))" 2>/dev/null || return 1
@@ -923,6 +1088,7 @@ _dev_preview_exec_guard() {
   } always {
     exec {input_fd}<&-
   }
+  (( digest_status == 130 || digest_status == 143 )) && return "$digest_status"
   (( digest_status == 0 )) || return 1
   digest="${raw_output%%[[:space:]]*}"
   [[ ${#digest} == 64 && "$digest" != *[^0-9a-f]* ]] || return 1
@@ -973,15 +1139,18 @@ _dev_require_venv() {
     return 1
   fi
 
-  local -i probe_rc=0
+  local -i probe_rc=0 unusable_status=0
+  local REPLY=""
   if [[ ! -d "$venv_bin" || -L "$venv_bin" \
     || "${venv_bin:A}" != "${venv_directory}/bin" \
-    || ! -x "$project_python" ]] \
-    || _dev_command_unusable python3 "$project_python" \
-    || ! _dev_preview_exec_guard "$project_python"; then
+    || ! -x "$project_python" ]]; then
     probe_rc=1
   else
-    _dev_run_with_timeout 5 "$project_python" -I -c \
+    _dev_command_unusable python3 "$project_python" || unusable_status=$?
+    (( unusable_status == 0 )) && probe_rc=1
+    (( unusable_status > 1 )) && probe_rc=$unusable_status
+    (( probe_rc )) || _dev_preview_exec_guard "$project_python" || probe_rc=$?
+    (( probe_rc )) || _dev_run_with_timeout 5 "$project_python" -I -c \
       'from pathlib import Path
 import sys
 
@@ -1028,8 +1197,11 @@ _dev_python_toml_capable() {
   [[ "$python_path" == /* && "$python_path" != *[[:cntrl:]]* \
     && -f "$python_path" && -x "$python_path" ]] || return 1
   local REPLY=""
-  _dev_command_unusable python3 "$python_path" && return 1
-  _dev_preview_exec_guard "$python_path" || return 1
+  local -i unusable_status=0
+  _dev_command_unusable python3 "$python_path" || unusable_status=$?
+  (( unusable_status == 0 )) && return 1
+  (( unusable_status == 1 )) || return "$unusable_status"
+  _dev_preview_exec_guard "$python_path" || return $?
   _dev_run_with_timeout 5 "$python_path" -I -S -c 'import tomllib' </dev/null &>/dev/null
 }
 
@@ -1060,7 +1232,10 @@ _dev_python_on_path() {
     _dev_python_path_candidates "$name"
     for candidate in "${reply[@]}"; do
       if [[ "${1:-}" == shallow ]]; then
-        _dev_command_unusable python3 "$candidate" && continue
+        rc=0
+        _dev_command_unusable python3 "$candidate" || rc=$?
+        (( rc == 130 || rc == 143 )) && return "$rc"
+        (( rc == 0 )) && continue
       else
         rc=0
         _dev_python_toml_capable "$candidate" || rc=$?
@@ -1084,7 +1259,7 @@ _dev_python_toml_resolve() {
   local -i remember=${+_DEV_RUN_PYTHON}
   if (( remember )) && [[ -n "$_DEV_RUN_PYTHON" ]]; then
     [[ "$_DEV_RUN_PYTHON" == "!" ]] && return 1
-    _dev_preview_exec_guard "$_DEV_RUN_PYTHON" || return 1
+    _dev_preview_exec_guard "$_DEV_RUN_PYTHON" || return $?
     REPLY="$_DEV_RUN_PYTHON"
     return 0
   fi
@@ -1102,27 +1277,32 @@ _dev_python_toml_resolve() {
     # uv's own installations are considered in normal execution. Preview
     # instead skips this finder; its literal offline request must not probe
     # the placeholder or acquire an interpreter.
-    local uv_path="${commands[uv]-}"
-    local -i can_find=1
+    _dev_path_program uv
+    local uv_path="$REPLY"
+    local -i can_find=1 placeholder_status=0
+    _dev_path_program python3
+    _dev_clt_placeholder python3 "$REPLY" || placeholder_status=$?
+    (( placeholder_status > 1 )) && return "$placeholder_status"
     if (( ${_DEV_PREVIEW_EXEC_TRUST:-0} )); then
       # Preview may discover an installed interpreter, never download one.
       uv_find+=(--no-python-downloads --offline)
-      _dev_clt_placeholder python3 "${commands[python3]-}" && can_find=0
-    else
-      _dev_clt_placeholder python3 "${commands[python3]-}" \
-        && uv_find+=(--python-preference only-managed)
+      (( placeholder_status )) || can_find=0
+    elif (( ! placeholder_status )); then
+      uv_find+=(--python-preference only-managed)
     fi
-    if (( can_find )) && [[ "$uv_path" == /* ]] && _dev_preview_exec_guard "$uv_path"; then
+    rc=1
+    if (( can_find )) && [[ "$uv_path" == /* ]]; then
       rc=0
+      _dev_preview_exec_guard "$uv_path" || rc=$?
+    fi
+    if (( rc == 0 )); then
       candidate_path=$(_dev_run_with_timeout 5 "$uv_path" \
         "${uv_find[@]}" '>=3.11' </dev/null 2>/dev/null) || rc=$?
-      (( rc == 130 || rc == 143 )) && return "$rc"
-      if (( rc == 0 )) && _dev_preview_exec_guard "$uv_path"; then
-        _dev_python_toml_capable "$candidate_path" || rc=$?
-        (( rc == 130 || rc == 143 )) && return "$rc"
-        (( rc == 0 )) && selected="$candidate_path"
-      fi
     fi
+    (( rc == 0 )) && { _dev_preview_exec_guard "$uv_path" || rc=$? }
+    (( rc == 0 )) && { _dev_python_toml_capable "$candidate_path" || rc=$? }
+    (( rc == 130 || rc == 143 )) && return "$rc"
+    (( rc == 0 )) && selected="$candidate_path"
   fi
 
   if [[ -z "$selected" ]]; then
@@ -1199,7 +1379,7 @@ _dev_require_python_toml() {
 _dev_read_python_pin() {
   emulate -L zsh
   setopt LOCAL_OPTIONS EXTENDED_GLOB
-  unsetopt multibyte
+  unsetopt multibyte force_float
   local pin_file="${1:-.python-version}"
   REPLY=""
 
@@ -1216,7 +1396,7 @@ _dev_read_python_pin() {
   local -A opened=() named=()
   local -i pin_fd=-1
   local pin_content="" field
-  sysopen -r -o nofollow,nonblock,cloexec -u pin_fd -- "$pin_file" 2>/dev/null || {
+  sysopen -r -o "$_DEV_OPEN_OPTIONS" -u pin_fd -- "$pin_file" 2>/dev/null || {
     _dev_error "Could not open $pin_file safely."
     return 1
   }
@@ -1405,7 +1585,7 @@ _dev_project_repository_roots() {
 
   local repository_markers=""
   repository_markers=$(
-    _dev_find warn . \
+    _dev_pipe_producer _dev_find warn . \
       -mindepth 1 \
       -maxdepth "$depth" \
       \( -type d \( \
@@ -1421,8 +1601,12 @@ _dev_project_repository_roots() {
       | _dev_project_limit_nul_stream \
         "Nested repository marker inventory" "$limit"
     local -a pipeline_status=("${pipestatus[@]}")
+    (( ${pipeline_status[(Ie)194]} )) && return 130
+    (( ${pipeline_status[(Ie)143]} )) && return 143
     (( pipeline_status[1] == 0 && pipeline_status[2] == 0 ))
   ) || {
+    local -i scan_status=$?
+    (( scan_status == 130 || scan_status == 143 )) && return "$scan_status"
     _dev_error "Could not discover nested repository boundaries."
     return 2
   }
@@ -1443,6 +1627,7 @@ _dev_project_repository_roots() {
 # Sets `reply` to the find exclusion expression shared by project probes and
 # inventories. Nested repository paths are treated as literal find patterns.
 _dev_project_exclusions() {
+  local REPLY
   local -a repository_roots=("$@")
   _dev_project_state_exclusion || return 2
   local -a state_exclusion=("${reply[@]}")
@@ -1466,8 +1651,9 @@ _dev_project_exclusions() {
   return 0
 }
 
-# Bounded project probe. Status 0 means a match, 1 means no match, and 2 means
-# discovery failed. Callers must not turn an I/O error into a clean no-op.
+# Bounded project probe. Status 0 means a match, 1 means no match, 2 means
+# discovery failed, and 130 or 143 that it was interrupted. Callers must not
+# turn an I/O error into a clean no-op.
 _dev_project_has_files() {
   _dev_project_has_files_within "$_DEV_PROJECT_CONTENT_DEPTH" "$@"
 }
@@ -1499,7 +1685,10 @@ _dev_project_has_files_within() {
   name_expression[-1]=()
 
   local -a reply=()
-  _dev_project_repository_roots 512 "$depth" || return 2
+  local -i scan_status=0
+  _dev_project_repository_roots 512 "$depth" || scan_status=$?
+  (( scan_status == 130 || scan_status == 143 )) && return "$scan_status"
+  (( scan_status )) && return 2
   local -a repository_roots=("${reply[@]}")
   _dev_project_exclusions "${repository_roots[@]}" || return 2
   local -a exclusions=("${reply[@]}")
@@ -1510,6 +1699,7 @@ _dev_project_has_files_within() {
     -type f \( "${name_expression[@]}" \) \
     -print -quit)
   local -i find_status=$?
+  (( find_status == 130 || find_status == 143 )) && return "$find_status"
   if (( find_status != 0 )); then
     _dev_error "Could not probe project files."
     return 2
@@ -1544,7 +1734,10 @@ _dev_project_files() {
   done
   name_expression[-1]=()
 
-  _dev_project_repository_roots "$maximum_records" || return 1
+  local -i scan_status=0
+  _dev_project_repository_roots "$maximum_records" || scan_status=$?
+  (( scan_status == 130 || scan_status == 143 )) && return "$scan_status"
+  (( scan_status )) && return 1
   local -a repository_roots=("${reply[@]}")
   _dev_project_exclusions "${repository_roots[@]}" || return 1
   local -a exclusions=("${reply[@]}")
@@ -1552,13 +1745,18 @@ _dev_project_files() {
   local -i limit=$(( 10#$maximum_records ))
   local discovered=""
   discovered=$(
-    _dev_find quiet . -maxdepth "$_DEV_PROJECT_CONTENT_DEPTH" \
+    _dev_pipe_producer _dev_find quiet . \
+      -maxdepth "$_DEV_PROJECT_CONTENT_DEPTH" \
       "${exclusions[@]}" \
       -type f \( "${name_expression[@]}" \) -print0 \
       | _dev_project_limit_nul_stream "Project file inventory" "$limit"
     local -a pipeline_status=("${pipestatus[@]}")
+    (( ${pipeline_status[(Ie)194]} )) && return 130
+    (( ${pipeline_status[(Ie)143]} )) && return 143
     (( pipeline_status[1] == 0 && pipeline_status[2] == 0 ))
   ) || {
+    scan_status=$?
+    (( scan_status == 130 || scan_status == 143 )) && return "$scan_status"
     _dev_error "Could not enumerate project files."
     return 1
   }
@@ -1848,7 +2046,7 @@ _dev_exact_project_python_tool_runner() {
   # __main__. This avoids trusting a project wrapper whose shebang might
   # resolve python through PATH. Native tools and packages without __main__
   # fall back to their exact in-environment executable below.
-  _dev_preview_exec_guard "$project_python" || return 1
+  _dev_preview_exec_guard "$project_python" || return $?
   local -i probe_status=0
   if _dev_run_with_timeout 5 "$project_python" -I -c \
     'from pathlib import Path
@@ -1879,7 +2077,7 @@ for location in spec.submodule_search_locations:
     if main_file.is_file() and inside_environment(main_file):
         raise SystemExit(0)
 raise SystemExit(1)' \
-    "$module_name" "$venv_directory" 2>/dev/null; then
+    "$module_name" "$venv_directory" &>/dev/null; then
     (( quiet )) \
       || _dev_info \
         "Using $module_name from the isolated project virtual environment."
@@ -1890,7 +2088,13 @@ raise SystemExit(1)' \
     (( probe_status == 130 || probe_status == 143 )) && return "$probe_status"
   fi
 
-  if [[ -f "$tool_executable" && -x "$tool_executable" ]]; then
+  # A project executable gets the same WSL check as one found on PATH.
+  local REPLY=""
+  if [[ -f "$tool_executable" && -x "$tool_executable" ]] \
+    && _dev_command_unusable "$tool_name" "$tool_executable"; then
+    (( quiet )) \
+      || _dev_warn ".venv/bin/$tool_name is a Windows program and was not used."
+  elif [[ -f "$tool_executable" && -x "$tool_executable" ]]; then
     resolved_executable="${tool_executable:A}"
     if [[ -f "$resolved_executable" && -x "$resolved_executable" \
       && "$resolved_executable" == "${venv_directory}/"* ]] \
@@ -1929,8 +2133,8 @@ if not separator:
 expected = ("#!" + sys.argv[2]).encode()
 raise SystemExit(
     first_line != expected and not first_line.startswith(expected + b" ")
-)' "$resolved_executable" "$project_python" 2>/dev/null; then
-      _dev_preview_exec_guard "$resolved_executable" || return 1
+)' "$resolved_executable" "$project_python" &>/dev/null; then
+      _dev_preview_exec_guard "$resolved_executable" || return $?
       (( quiet )) \
         || _dev_info "Using the exact project executable: .venv/bin/$tool_name"
       reply=("$resolved_executable")
@@ -2007,7 +2211,7 @@ for candidate in candidates:
         raise SystemExit(0)
     except (OSError, RuntimeError, ValueError):
         continue
-raise SystemExit(1)' "$module_name" "${PWD:A}/.venv" 2>/dev/null
+raise SystemExit(1)' "$module_name" "${PWD:A}/.venv" &>/dev/null
 }
 
 # Sets `reply` to the command prefix for a Python tool.
@@ -2034,17 +2238,18 @@ _dev_python_tool_runner() {
     return $?
   fi
 
-  if _dev_have_command "$tool_name"; then
+  local REPLY=""
+  if _dev_external_command "$tool_name"; then
     _dev_info "Using the installed $tool_name binary."
-    reply=("$tool_name")
+    reply=("$REPLY")
     return 0
   fi
   _dev_command_unusable_hint "$tool_name"
 
   if _dev_ephemeral_allowed; then
-    if _dev_have_command uvx; then
+    if _dev_external_command uvx; then
       _dev_warn "Running $tool_name through uvx: this downloads remote code."
-      reply=(uvx "$tool_name")
+      reply=("$REPLY" "$tool_name")
       return 0
     fi
 
@@ -2100,7 +2305,7 @@ for candidate in candidates:
         raise SystemExit(0)
     except (OSError, RuntimeError, ValueError):
         continue
-raise SystemExit(1)' "$module_name" "${PWD:A}/.venv" 2>/dev/null; then
+raise SystemExit(1)' "$module_name" "${PWD:A}/.venv" &>/dev/null; then
     _dev_info "Using $module_name from the isolated project virtual environment."
     reply=("$project_python" -I -m "$module_name")
     return 0
@@ -2139,27 +2344,77 @@ _dev_node_tool_runner() {
 
   _dev_validate_allow_ephemeral || return 1
 
-  if [[ -x "./node_modules/.bin/${tool_name}" ]]; then
-    _dev_info "Using the project dependency (node_modules/.bin/$tool_name)."
-    reply=("./node_modules/.bin/${tool_name}")
-    return 0
+  local REPLY=""
+  local project_bin="${PWD:A}/node_modules/.bin/${tool_name}"
+  if [[ -f "$project_bin" && -x "$project_bin" ]]; then
+    # A project launcher gets the same WSL check as one found on PATH.
+    if _dev_command_unusable "$tool_name" "$project_bin"; then
+      _dev_warn \
+        "node_modules/.bin/$tool_name is a Windows program and was not used."
+    else
+      _dev_info "Using the project dependency (node_modules/.bin/$tool_name)."
+      reply=("$project_bin")
+      return 0
+    fi
   fi
 
-  if _dev_have_command "$tool_name"; then
+  if _dev_external_command "$tool_name"; then
     _dev_info "Using the installed $tool_name binary."
-    reply=("$tool_name")
+    reply=("$REPLY")
     return 0
   fi
   _dev_command_unusable_hint "$tool_name"
 
-  if _dev_have_command npx && _dev_ephemeral_allowed; then
+  if _dev_external_command npx && _dev_ephemeral_allowed; then
+    local npx_path="$REPLY"
     _dev_warn "Running $package_name through npx: this downloads remote code."
-    reply=(npx --yes "$package_name")
+    reply=("$npx_path" --yes "$package_name")
     return 0
   fi
 
   _dev_refuse_ephemeral "$tool_name" "npm install --save-dev $package_name"
 }
+
+# >>> zdx-primitive owner-only-write
+# Private: true when only its owner and root can write an object with this
+# owner, group and mode. Group write access passes only on an object of the
+# current user, and only for a group that lets no other account in:
+# - Linux: the current user is its only member. Debian, Ubuntu and Fedora give
+#   every user such a group and the umask 002, so new files are group-writable.
+#   /etc/passwd and /etc/group must name both, which excludes network accounts.
+# - macOS: admin (80), the group of Homebrew's directories. Its members can
+#   already become root.
+# Access control lists are not read. Usage: _dev_owner_only_write UID GID MODE
+_dev_owner_only_write() {
+  emulate -L zsh
+  setopt extended_glob
+  local uid="${1-}" gid="${2-}" mode="${3-}"
+  [[ "$uid" == <-> && "$gid" == <-> && "$mode" == <-> ]] || return 1
+  (( (mode & 8#22) != 0 )) || return 0
+  (( (mode & 8#22) == 8#20 && uid == EUID && EUID != 0 )) || return 1
+  case "${OSTYPE:-}" in
+    darwin*) (( gid == 80 )); return ;;
+    linux*) ;;
+    *) return 1 ;;
+  esac
+  [[ -r /etc/passwd && -r /etc/group ]] || return 1
+  local -a accounts=(${(f)"$(</etc/passwd)"}) entries=() names=() members=()
+  local -a malformed=()
+  names=(${(M)accounts:#[^:]#:[^:]#:${EUID}(|:*)})
+  members=(${(M)accounts:#[^:]#:[^:]#:[^:]#:${gid}(|:*)})
+  entries=(${(M)${(f)"$(</etc/group)"}:#[^:]#:[^:]#:${gid}(|:*)})
+  # A record that lacks its name or a field, or has one too many, proves nothing.
+  accounts=($names $members)
+  malformed=(${accounts:#[^:]##(:[^:]#)(#c6)} ${entries:#[^:]##(:[^:]#)(#c3)})
+  (( ${#names} && ${#entries} && ! ${#malformed} )) || return 1
+  # Its members are the accounts that have it as primary group and those listed.
+  names=(${names%%:*})
+  members=(${members%%:*} ${(s:,:)${(j:,:)entries##*:}})
+  (( ${#members} )) || return 1
+  members=(${members:|names})
+  (( ${#members} == 0 ))
+}
+# <<< zdx-primitive owner-only-write
 
 # Rechecks the canonical temporary root's ancestors without changing the
 # shared trusted-alias resolver. Writable parents must be root-owned sticky
@@ -2186,9 +2441,10 @@ _dev_temp_ancestors_trusted() {
       _dev_error "A temporary-root ancestor has an untrusted owner: ${(V)ancestor}"
       return 1
     fi
-    if (( (ancestor_metadata[mode] & 8#22) != 0 \
-      && (ancestor_metadata[uid] != root_metadata[uid] \
-        || (ancestor_metadata[mode] & 8#1000) == 0) )); then
+    if (( ancestor_metadata[uid] != root_metadata[uid] \
+      || (ancestor_metadata[mode] & 8#1000) == 0 )) \
+      && ! _dev_owner_only_write "${ancestor_metadata[uid]}" \
+        "${ancestor_metadata[gid]}" "${ancestor_metadata[mode]}"; then
       _dev_error "A temporary-root ancestor is writable by others: ${(V)ancestor}"
       return 1
     fi
@@ -2216,7 +2472,9 @@ _dev_temp_root_identity() {
     _dev_error "Could not inspect TMPDIR: ${(V)literal}"
     return 1
   fi
-  if (( metadata[uid] == EUID && (metadata[mode] & 8#22) == 0 )); then
+  if (( metadata[uid] == EUID )) \
+    && _dev_owner_only_write "${metadata[uid]}" "${metadata[gid]}" \
+      "${metadata[mode]}"; then
     :
   elif (( metadata[uid] == 0 && (metadata[mode] & 8#1000) != 0 \
     && (metadata[mode] & 8#2) != 0 )); then
@@ -2375,9 +2633,11 @@ _dev_command_batch_safe() {
 # Shallow Node tool availability for menu annotations. Authoritative runner
 # resolution remains inside the public command after argument parsing.
 _dev_node_tool_available() {
-  local tool_name="$1"
+  local tool_name="$1" REPLY=""
+  local project_bin="${PWD:A}/node_modules/.bin/${tool_name}"
 
-  [[ -x "./node_modules/.bin/${tool_name}" ]] && return 0
+  [[ -f "$project_bin" && -x "$project_bin" ]] \
+    && ! _dev_command_unusable "$tool_name" "$project_bin" && return 0
   _dev_have_command "$tool_name" && return 0
   [[ "$DEV_ALLOW_EPHEMERAL" == "1" ]] && _dev_have_command npx
 }
@@ -2451,8 +2711,10 @@ _dev_menu_probe_project_executable() {
     && -f "$candidate" && -x "$candidate" ]] || return 1
 
   resolved_candidate="${candidate:A}"
+  local REPLY=""
   [[ -f "$resolved_candidate" && -x "$resolved_candidate" \
-    && "$resolved_candidate" == "${venv_directory}/"* ]]
+    && "$resolved_candidate" == "${venv_directory}/"* ]] \
+    && ! _dev_command_unusable "$tool_name" "$candidate"
 }
 
 _dev_menu_project_executable_available() {
@@ -2583,8 +2845,12 @@ _dev_verify_deps() {
   deps=$(_dev_cmd_deps "$command_name")
   [[ -z "$deps" ]] && return 0
 
+  local -i lookup_status=0
   for dep in ${(s:,:)deps}; do
-    _dev_have_command "$dep" || missing+=("$dep")
+    lookup_status=0
+    _dev_have_command "$dep" || lookup_status=$?
+    (( lookup_status > 1 )) && return "$lookup_status"
+    (( lookup_status )) && missing+=("$dep")
   done
 
   (( ${#missing[@]} == 0 )) && return 0
@@ -2710,14 +2976,14 @@ _dev_fzf_rc_is_cancel() {
 }
 
 # Validates a picker temporary root: an absolute, canonical, non-symlink
-# directory owned by the current user without group/world write access, or a
-# root-owned sticky shared directory such as /tmp. REPLY holds the result.
+# directory of the current user that no other user can write, or a root-owned
+# sticky shared directory such as /tmp. REPLY holds the result.
 # REPLY is the canonical directory for an absolute, already-normalized path.
 # Every link met while resolving it, including the links that a target
 # reaches (at most 40), is accepted only as a root-owned system alias, such as
 # macOS /var and /tmp, or above the final directory when the current user owns
-# it inside a directory owned by root or the current user that group and other
-# users cannot write. This mirrors the core _zdx_resolve_trusted_dir so the
+# it inside a directory owned by root or the current user that no other user
+# can write. This mirrors the core _zdx_resolve_trusted_dir so the
 # suite stays sourceable on its own; picker, update-workspace, and PyPI-cache
 # roots all resolve TMPDIR through it.
 _dev_resolve_trusted_dir() {
@@ -2755,7 +3021,8 @@ _dev_resolve_trusted_dir() {
       parent_state=()
       zstat -LH parent_state -- "${resolved:-/}" 2>/dev/null || return 1
       (( parent_state[uid] == root_state[uid] || parent_state[uid] == EUID )) \
-        && (( (parent_state[mode] & 8#22) == 0 )) || return 1
+        && _dev_owner_only_write "${parent_state[uid]}" \
+          "${parent_state[gid]}" "${parent_state[mode]}" || return 1
     fi
     link_text="${link_state[link]-}"
     [[ -n "$link_text" ]] || return 1
@@ -2763,9 +3030,15 @@ _dev_resolve_trusted_dir() {
     pending=("${(@s:/:)link_text}" "${pending[@]}")
   done
   [[ -n "$resolved" ]] || resolved=/
-  [[ "$resolved" == "${requested:A}" && -d "$resolved" && ! -L "$resolved" ]] \
-    || return 1
-  REPLY="$resolved"
+  local canonical="${requested:A}"
+  if [[ "$resolved" != "$canonical" ]]; then
+    # A volume that ignores letter case, such as APFS, reports its stored
+    # spelling. Accept only that difference, and only for the same directory.
+    () { local LC_ALL=C; [[ "${resolved:l}" == "${canonical:l}" ]] } \
+      && [[ "$resolved" -ef "$canonical" ]] || return 1
+  fi
+  [[ -d "$resolved" && ! -L "$resolved" ]] || return 1
+  REPLY="$canonical"
 }
 
 # REPLY is the canonical temporary root; the ownership and sticky checks
@@ -2787,8 +3060,9 @@ _dev_temp_parent_safe() {
   local -A root_state=() parent_state=()
   zstat -LH root_state -- / 2>/dev/null \
     && zstat -LH parent_state -- "$temp_parent" 2>/dev/null || return 1
-  if (( parent_state[uid] == EUID \
-    && (parent_state[mode] & 8#22) == 0 )); then
+  if (( parent_state[uid] == EUID )) \
+    && _dev_owner_only_write "${parent_state[uid]}" "${parent_state[gid]}" \
+      "${parent_state[mode]}"; then
     :
   elif (( parent_state[uid] == root_state[uid] \
     && (parent_state[mode] & 8#1000) != 0 \
@@ -2797,6 +3071,7 @@ _dev_temp_parent_safe() {
   else
     return 1
   fi
+  _dev_temp_ancestors_trusted "$temp_parent" || return 1
   REPLY="$temp_parent"
 }
 
@@ -2895,6 +3170,7 @@ _dev_picker_capture() {
 
   local zpc_capture_dir="" zpc_capture_file="" zpc_selection="" zpc_chunk=""
   local zpc_directory_identity="" zpc_file_identity=""
+  local zpc_read_options=nofollow,cloexec
   local -i zpc_write_fd=-1 zpc_read_fd=-1 zpc_picker_rc=125 zpc_operation_rc=125
   local -i zpc_read_rc=0 zpc_read_bytes=0 zpc_chunk_bytes=0 zpc_cleanup_failed=0
   local -A zpc_directory_state=() zpc_file_state=()
@@ -2970,7 +3246,10 @@ _dev_picker_capture() {
       "$zpc_error_function" "The $zpc_noun picker result changed or exceeded its limit."
       return 125
     fi
-    if ! sysopen -r -o nofollow,cloexec -u zpc_read_fd \
+    # Zsh before 5.9 cannot open without waiting. The picker inherits the write
+    # end above, which therefore keeps blocking mode.
+    [[ "$ZSH_VERSION" != (5.<9->*|<6->.*) ]] || zpc_read_options+=,nonblock
+    if ! sysopen -r -o "$zpc_read_options" -u zpc_read_fd \
       -- "$zpc_capture_file" 2>/dev/null; then
       "$zpc_error_function" "Could not read the $zpc_noun picker result safely."
       return 125
@@ -3154,36 +3433,40 @@ _dev_run_task_batch() {
     fi
   done
 
-  _dev_print_step_summary "Task Summary" "${summary_records[@]}"
-  _dev_count_noun "$total" task
-  if (( interrupted_status )); then
-    _dev_error \
-      "Tasks were interrupted (status $interrupted_status); later tasks did not run."
-    return $interrupted_status
-  fi
-  if (( failures == 0 )); then
-    if (( skipped_tasks && ! passed_tasks )); then
-      _dev_count_noun "$skipped_tasks" task
-      _dev_info "$REPLY skipped."
-    elif (( skipped_tasks )); then
-      _dev_count_noun "$passed_tasks" task
-      local passed_label="$REPLY"
-      _dev_count_noun "$skipped_tasks" task
-      _dev_info "$passed_label completed; $REPLY skipped."
-    elif (( total == 1 )); then
-      _dev_success "The only task completed successfully."
-    else
-      _dev_success "All $REPLY completed successfully."
+  # Tasks keep the caller's options; the summary of their results does not.
+  () {
+    emulate -L zsh
+    _dev_print_step_summary "Task Summary" "${summary_records[@]}"
+    _dev_count_noun "$total" task
+    if (( interrupted_status )); then
+      _dev_error \
+        "Tasks were interrupted (status $interrupted_status); later tasks did not run."
+      return $interrupted_status
     fi
-    return 0
-  fi
-  _dev_error "$failures of $REPLY failed."
-  _dev_info "Run a failing task directly:"
-  local failed_task
-  for failed_task in "${(@u)failed_tasks}"; do
-    _dev_dim "dev-menu $failed_task"
-  done
-  return 1
+    if (( failures == 0 )); then
+      if (( skipped_tasks && ! passed_tasks )); then
+        _dev_count_noun "$skipped_tasks" task
+        _dev_info "$REPLY skipped."
+      elif (( skipped_tasks )); then
+        _dev_count_noun "$passed_tasks" task
+        local passed_label="$REPLY"
+        _dev_count_noun "$skipped_tasks" task
+        _dev_info "$passed_label completed; $REPLY skipped."
+      elif (( total == 1 )); then
+        _dev_success "The only task completed successfully."
+      else
+        _dev_success "All $REPLY completed successfully."
+      fi
+      return 0
+    fi
+    _dev_error "$failures of $REPLY failed."
+    _dev_info "Run a failing task directly:"
+    local failed_task
+    for failed_task in "${(@u)failed_tasks}"; do
+      _dev_dim "dev-menu $failed_task"
+    done
+    return 1
+  }
 }
 
 # --- Dispatch (case-based; arms ARE the allowlist) --------------------------
@@ -3321,7 +3604,10 @@ _dev_brew_owner() {
 
   if _dev_have_command brew; then
     local path_prefix=""
-    path_prefix=$(command brew --prefix 2>/dev/null) || path_prefix=""
+    local -i prefix_status=0
+    path_prefix=$(command brew --prefix 2>/dev/null) || prefix_status=$?
+    (( prefix_status == 130 || prefix_status == 143 )) && return "$prefix_status"
+    (( prefix_status )) && path_prefix=""
     path_prefix="${path_prefix%%$'\n'*}"
     if [[ "$path_prefix" == /* && "$path_prefix" != *[[:cntrl:]]* ]]; then
       path_prefix="${path_prefix:A}"
@@ -3348,7 +3634,7 @@ _dev_brew_manager_label() {
   local resolved_path="${1:-}"
   local formula="${2:-}"
   local REPLY=""
-  _dev_brew_owner "$resolved_path" "$formula" || return 1
+  _dev_brew_owner "$resolved_path" "$formula" || return $?
   if [[ "$REPLY" == "path" ]]; then
     print -r -- "brew"
   else
@@ -3357,33 +3643,23 @@ _dev_brew_manager_label() {
 }
 
 _dev_terraform_resolved_path() {
-  local terraform_bin
-  _dev_have_command terraform || return 1
-  terraform_bin=$(command -v terraform 2>/dev/null) || return 1
-  local resolved_path="${terraform_bin:A}"
-  [[ "$terraform_bin" == /* && -f "$resolved_path" \
-    && -x "$resolved_path" ]] || return 1
-  print -r -- "$resolved_path"
+  local REPLY=""
+  _dev_external_command terraform || return 1
+  print -r -- "${REPLY:P}"
 }
 
 _dev_tfenv_resolved_path() {
-  local tfenv_bin
-  _dev_have_command tfenv || return 1
-  tfenv_bin=$(command -v tfenv 2>/dev/null) || return 1
-  local resolved_path="${tfenv_bin:A}"
-  [[ "$tfenv_bin" == /* && -f "$resolved_path" \
-    && -x "$resolved_path" && "${resolved_path:t}" == "tfenv" ]] || return 1
+  local REPLY=""
+  _dev_external_command tfenv || return 1
+  local resolved_path="${REPLY:P}"
+  [[ "${resolved_path:t}" == "tfenv" ]] || return 1
   print -r -- "$resolved_path"
 }
 
 _dev_tflint_resolved_path() {
-  local tflint_bin
-  _dev_have_command tflint || return 1
-  tflint_bin=$(command -v tflint 2>/dev/null) || return 1
-  local resolved_path="${tflint_bin:A}"
-  [[ "$tflint_bin" == /* && -f "$resolved_path" \
-    && -x "$resolved_path" ]] || return 1
-  print -r -- "$resolved_path"
+  local REPLY=""
+  _dev_external_command tflint || return 1
+  print -r -- "${REPLY:P}"
 }
 
 _dev_detect_terraform_manager() {
@@ -3403,15 +3679,25 @@ _dev_detect_terraform_manager() {
     return 0
   fi
 
-  [[ -n "$resolved_path" ]] \
-    && _dev_brew_manager_label "$resolved_path" terraform \
-    && return 0
+  # Status 1 is "not owned"; 130 and 143 from a query stop the inspection.
+  local -i query_status=1
+  if [[ -n "$resolved_path" ]]; then
+    query_status=0
+    _dev_brew_manager_label "$resolved_path" terraform || query_status=$?
+    (( query_status == 1 )) || return "$query_status"
+  fi
 
   local dpkg_status=""
-  dpkg_status=$(command dpkg-query -W -f='${Status}' terraform 2>/dev/null)
-  if [[ "$dpkg_status" == "install ok installed" ]]; then
+  query_status=0
+  dpkg_status=$(command dpkg-query -W -f='${Status}' terraform 2>/dev/null) \
+    || query_status=$?
+  (( query_status == 130 || query_status == 143 )) && return "$query_status"
+  if (( ! query_status )) && [[ "$dpkg_status" == "install ok installed" ]]; then
     local dpkg_ownership=""
-    dpkg_ownership=$(command dpkg-query -S "$resolved_path" 2>/dev/null)
+    dpkg_ownership=$(command dpkg-query -S "$resolved_path" 2>/dev/null) \
+      || query_status=$?
+    (( query_status == 130 || query_status == 143 )) && return "$query_status"
+    (( query_status )) && dpkg_ownership=""
     local ownership_line package_field owned_path
     for ownership_line in "${(@f)dpkg_ownership}"; do
       package_field="${ownership_line%%: *}"
@@ -3434,9 +3720,11 @@ _dev_detect_tflint_manager() {
   local resolved_path=""
   resolved_path=$(_dev_tflint_resolved_path 2>/dev/null)
 
-  [[ -n "$resolved_path" ]] \
-    && _dev_brew_manager_label "$resolved_path" tflint \
-    && return 0
+  if [[ -n "$resolved_path" ]]; then
+    local -i query_status=0
+    _dev_brew_manager_label "$resolved_path" tflint || query_status=$?
+    (( query_status == 1 )) || return "$query_status"
+  fi
 
   print -r -- "manual"
 }

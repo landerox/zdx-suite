@@ -7,10 +7,12 @@
 # Sourcing defines functions only. --dry-run previews; --yes applies the plan.
 #
 
-if [[ -n ${_ZDX_AGENT_INSTALL_SOURCED:-} ]]; then
+if [[ -n ${_ZDX_AGENT_INSTALL_SOURCED:-} ]] \
+  && (( ${+functions[_zdx_agent_install_main]} )); then
+  typeset -g +x _ZDX_AGENT_INSTALL_SOURCED
   return 0 2>/dev/null || exit 0
 fi
-typeset -g +x _ZDX_AGENT_INSTALL_ROOT=${${(%):-%x}:A:h:h}
+typeset -g _ZDX_AGENT_INSTALL_ROOT=${${(%):-%x}:A:h:h}
 
 _zdx_agent_install_dir() {
   emulate -L zsh
@@ -34,15 +36,17 @@ _zdx_agent_install_config() {
     [[ ! -L $destination && -f $destination && -O $destination ]] || return 1
     local -A metadata=()
     zstat -LH metadata -- "$destination" 2>/dev/null || return 1
-    (( metadata[nlink] == 1 && (metadata[mode] & 8#22) == 0 \
-      && metadata[size] <= 1048576 )) || return 1
+    (( metadata[nlink] == 1 && metadata[size] <= 1048576 )) \
+      && _zdx_agent_owner_only_write "${metadata[uid]}" "${metadata[gid]}" \
+        "${metadata[mode]}" || return 1
     original_identity="${metadata[device]}:${metadata[inode]}:${metadata[mode]}"
     original_digest=$(command git hash-object --no-filters -- "$destination") || return 1
     input=$(<"$destination")
   fi
-  print -r -- "$input" | jq -e 'type == "object" and ((.hooks // {}) | type == "object") and
+  # Without slurping, jq judges only the last of several documents in a file.
+  print -r -- "$input" | jq -es 'length == 1 and (.[0] | type == "object" and ((.hooks // {}) | type == "object") and
     ([((.hooks // {}) | to_entries[]) | (.value | type == "array") and
-      all(.value[]; type == "object" and (.hooks | type == "array"))] | all)' >/dev/null || return 1
+      all(.value[]; type == "object" and (.hooks | type == "array"))] | all))' >/dev/null || return 1
   print -ru2 -- "Agent setup: merge $client hooks into $destination"
   [[ $apply == yes ]] || return 0
   _zdx_agent_install_dir "$dir" || return 1
@@ -163,7 +167,8 @@ _zdx_agent_install_main() {
   print -ru2 -- 'Agent setup: registered. In a new Codex session, review and trust the definitions with /hooks. Start a fresh Claude Code session as well.'
 }
 
-typeset -g +x _ZDX_AGENT_INSTALL_SOURCED=1
+typeset -g _ZDX_AGENT_INSTALL_SOURCED=1
+typeset -g +x _ZDX_AGENT_INSTALL_SOURCED _ZDX_AGENT_INSTALL_ROOT
 if [[ ${ZSH_EVAL_CONTEXT:-} != *:file ]]; then
   _zdx_agent_install_main "$@"
   exit $?
